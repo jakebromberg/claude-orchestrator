@@ -1,4 +1,7 @@
 import type { Issue, OrchestratorHooks } from "./types.js";
+import { type WorktreeSlotOptions } from "./worktree-slots.js";
+/** Run git with an argument vector (no shell) in `cwd`; the seam `DeriveWorktreeHooksOptions.runGit` replaces. */
+export type RunGit = (args: string[], cwd: string) => string;
 /** The subset of hooks this helper provides. Spread into a config's overrides. */
 export type WorktreeHooks = Pick<OrchestratorHooks, "getWorktreePath" | "getBranchName" | "setUpWorktree" | "removeWorktree">;
 export interface DeriveWorktreeHooksOptions {
@@ -33,7 +36,13 @@ export interface DeriveWorktreeHooksOptions {
     /** Branch name for an issue's worktree. Default: `orchestrator/<slug>`. */
     getBranchName?: (issue: Issue) => string;
     /** Run git with an argument vector (no shell). Defaults to `execFileSync`. */
-    runGit?: (args: string[], cwd: string) => string;
+    runGit?: RunGit;
+    /**
+     * Warm worktree slots. A repo whose default branch has `scripts/worktree-slot.sh` gets its worktree from that script
+     * (`acquire`, `release`) and falls back to a fresh worktree when no slot is free; `false` turns it off. See
+     * {@link WorktreeSlotOptions}, in particular `pid`: by default a slot stays held until `release`.
+     */
+    slots?: false | WorktreeSlotOptions;
     existsSync?: (p: string) => boolean;
     /** Create a directory (recursively). Defaults to `fs.mkdirSync(p, {recursive}`. */
     mkdirSync?: (p: string) => void;
