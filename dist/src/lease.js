@@ -734,25 +734,31 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked) {
                     if (ticketId !== undefined) {
                         writeTicket(opts, cls, { seq, id: ticketId, pid: process.pid, label: command, gated, capacity, ceiling: cls.ceiling(opts), ready: ready && !behindGated, fits, waitedMs, ...(meta.priority === "high" && { priority: "high" }), ...(overridden && { override: true }), ...(usable !== undefined && { weight: myWeight }) });
                         if (blocked) {
-                            // Read-only: nothing below feeds back into the admission above. `fits` with the tickets ahead removed, spelled as `fits` is (including its relative slack).
-                            const liveWeight = live.reduce((sum, x) => sum + weightOf(x), 0);
-                            const head = [...others].sort(byAdmission)[0];
-                            const detail = describeBlock({
-                                fits,
-                                ready,
-                                gate,
-                                behindGated,
-                                step: snap.step,
-                                weighed: usable !== undefined,
-                                budget,
-                                taken,
-                                wouldFitLiveOnly: liveWeight + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length === 0 && snap.step > 0),
-                                aheadCount: ahead.length,
-                                heaviest: Math.max(0, ...[...live, ...ahead].map(weightOf)),
-                                ...(head && { head: { seq: head.seq, ...(usable !== undefined && { weight: weightOf(head) }), ...(head.ready !== undefined && { ready: head.ready }), ...(head.fits !== undefined && { fits: head.fits }) } }),
-                            });
-                            if (blocked.record(waitedMs, detail))
-                                blockedEvent = { id: ticketId, ...detail };
+                            // Logging only, so a throw here (the outer catch would read it as an I/O error and fail open) must never change the refusal.
+                            try {
+                                // Read-only: nothing below feeds back into the admission above. `fits` with the tickets ahead removed, spelled as `fits` is (including its relative slack).
+                                const liveWeight = live.reduce((sum, x) => sum + weightOf(x), 0);
+                                const head = [...others].sort(byAdmission)[0];
+                                const detail = describeBlock({
+                                    fits,
+                                    ready,
+                                    gate,
+                                    behindGated,
+                                    step: snap.step,
+                                    weighed: usable !== undefined,
+                                    budget,
+                                    taken,
+                                    wouldFitLiveOnly: liveWeight + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length === 0 && snap.step > 0),
+                                    aheadCount: ahead.length,
+                                    heaviest: Math.max(0, ...[...live, ...ahead].map(weightOf)),
+                                    ...(head && { head: { seq: head.seq, ...(usable !== undefined && { weight: weightOf(head) }), ...(head.ready !== undefined && { ready: head.ready }), ...(head.fits !== undefined && { fits: head.fits }) } }),
+                                });
+                                if (blocked.record(waitedMs, detail))
+                                    blockedEvent = { id: ticketId, ...detail };
+                            }
+                            catch {
+                                // The poll's reasons are not recorded; its decision stands.
+                            }
                         }
                     }
                     r = { kind: "full", ...snap };
@@ -908,7 +914,7 @@ async function pollForLease(opts, cls, meta, wait, ticketId) {
         busySince = r.kind === "busy" ? (busySince ?? now()) : undefined;
         const code = r.kind === "error" ? diskFullCode(r.error) : undefined;
         if (code !== undefined) {
-            emit(opts, cls, { type: "timeout", refused: "disk-full", waitedMs });
+            emit(opts, cls, { type: "timeout", refused: "disk-full", waitedMs, ...blocked.summary(waitedMs) });
             return { refused: "disk-full", waitedMs, level: r.level, live: 0, code };
         }
         if (r.level !== "critical") {
@@ -919,7 +925,7 @@ async function pollForLease(opts, cls, meta, wait, ticketId) {
         }
         const status = r.kind === "error" ? { level: r.level, capacity: r.capacity, step: r.step, signals: r.signals, live: [] } : statusOf(opts, cls, r);
         const refuse = (refused, level, live) => {
-            emit(opts, cls, { type: "timeout", refused, waitedMs, ...(refused === "stopped" && { level }) });
+            emit(opts, cls, { type: "timeout", refused, waitedMs, ...(refused === "stopped" && { level }), ...blocked.summary(waitedMs) });
             return { refused, waitedMs, level, live };
         };
         if (wait.stopWhen?.(status)) {
