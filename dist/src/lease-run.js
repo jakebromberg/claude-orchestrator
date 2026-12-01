@@ -148,8 +148,12 @@ export async function runLeased(args, d) {
         }
     };
     // Installed before acquiring: a signal's default action would otherwise kill the wrapper between the holder file's
-    // write and the spawn, leaving a slot that no child holds. A handler can only run while waiting (nothing is held, so
-    // the signal is re-raised to kill the wrapper as before) or once the child exists, never in between.
+    // write and the spawn, leaving a slot that no child holds. A handler can only run while waiting or once the child exists,
+    // never in between. While waiting, a simulator command may already hold the simulator slot (it waits for its heavy slot
+    // holding it), so the handler aborts the wait first, which gives that slot back synchronously, and then re-raises the signal
+    // to kill the wrapper as before.
+    const waiting = new AbortController();
+    let abortedBy;
     let child;
     let signalled;
     let grace;
@@ -158,6 +162,8 @@ export async function runLeased(args, d) {
     const handlers = FORWARDED.map((sig) => {
         const forward = () => {
             if (child === undefined) {
+                abortedBy ??= sig;
+                waiting.abort();
                 unhook();
                 d.signals.kill(d.signals.pid, sig);
                 return;
@@ -180,8 +186,15 @@ export async function runLeased(args, d) {
     const simulator = runsOnSimulator(command);
     const got = await d.acquire(hookSlot ? { ...opts, inheritedHolderId: hookSlot } : opts, { command, label: args.label, cwd: d.cwd, gated: args.gated, suspendable: suspendable || undefined, ...(high && { priority: "high" }), ...(weight !== undefined && { weight }), ...(simulator && { simulator: true }) }, {
         maxWaitMs,
+        signal: waiting.signal,
         onWait: throttledProgress((s) => d.err(`lease: waiting ${seconds(s.waitedMs)}s for ${s.slot === "simulator" ? "the simulator slot" : "a slot"} (pressure=${s.level}, ${s.live.length}/${s.capacity} live)`), { skipFirst: true }),
     });
+    if (abortedBy !== undefined && ("leased" in got || got.refused === "stopped")) {
+        // The aborted wait's own outcome; reached only when the re-raised signal did not end the process.
+        if ("leased" in got)
+            got.release();
+        return 128 + (constants.signals[abortedBy] ?? 0);
+    }
     if (!("leased" in got)) {
         unhook();
         d.err(formatRefusal(got, d.leaseStatus(opts)));

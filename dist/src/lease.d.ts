@@ -179,6 +179,8 @@ interface HolderRecord {
     claimedAt?: number;
     /** Bytes; absent means the unmatched weight. */
     weight?: number;
+    /** A simulator holder only: the heavy holder its command runs under (the inherited `CO_LEASE_HOLDER`), whose heavy slot a command under this holder's id borrows. */
+    parent?: string;
 }
 /** A live holder as `leaseStatus` reports it. */
 export interface HolderInfo extends HolderRecord {
@@ -344,6 +346,8 @@ type LeaseWait = {
         slot?: "simulator";
     }): void;
     stopWhen?(s: LeaseStatus): boolean;
+    /** Aborting it ends the wait with a `stopped` refusal at the next poll, and gives back, at once and synchronously, the simulator slot a simulator command holds while it waits for its heavy slot. */
+    signal?: AbortSignal;
 };
 /**
  * Releases a detached holder by id from any process; idempotent. Returns whether a holder file was removed, and emits
