@@ -20,6 +20,7 @@ import { existsSync as fsExistsSync, mkdirSync as fsMkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { GIT_TIMEOUT_MS } from "./sync-budget.js";
+import { isSlotPath, WorktreeSlots } from "./worktree-slots.js";
 function defaultRepoOf(issue) {
     const repo = issue.repo;
     if (!repo) {
@@ -77,8 +78,19 @@ export function deriveWorktreeHooks(options = {}) {
     function repoDirOf(issue) {
         return path.join(reposDir, repoOf(issue));
     }
-    function worktreePathOf(issue) {
+    function freshPathOf(issue) {
         return path.join(worktreeRoot(repoDirOf(issue)), issue.slug);
+    }
+    const slots = options.slots === false ? undefined : new WorktreeSlots(options.slots, runGit);
+    /** The slot or worktree that has the issue's branch checked out, else where a fresh worktree goes. */
+    function worktreePathOf(issue) {
+        const repoDir = repoDirOf(issue);
+        if (slots?.hasScript(repoDir)) {
+            const found = slots.find(repoDir, getBranchName(issue));
+            if (found !== undefined)
+                return found;
+        }
+        return freshPathOf(issue);
     }
     return {
         getWorktreePath(issue) {
@@ -95,6 +107,15 @@ export function deriveWorktreeHooks(options = {}) {
             const wtRoot = worktreeRoot(repoDir);
             const wtPath = path.join(wtRoot, issue.slug);
             const branch = getBranchName(issue);
+            // A repo with the script takes a warm slot; a branch already checked out somewhere, or a fresh worktree already
+            // in place, is reused as it always was, and only a refused acquire falls through to the fresh worktree below.
+            if (slots?.hasScript(repoDir) && !existsSync(wtPath)) {
+                if (slots.find(repoDir, branch) !== undefined)
+                    return;
+                const slot = await slots.acquire(repoDir, { branch, label: issue.slug, base, fallbackPath: wtPath });
+                if (slot !== undefined)
+                    return;
+            }
             mkdirSync(wtRoot);
             // A prior run may have left the worktree in place — reuse it. (Callers
             // that need per-run setup, e.g. installing dependencies, should wrap this
@@ -130,15 +151,22 @@ export function deriveWorktreeHooks(options = {}) {
         },
         async removeWorktree(issue) {
             const repoDir = repoDirOf(issue);
-            const wtPath = path.join(worktreeRoot(repoDir), issue.slug);
+            const wtPath = worktreePathOf(issue);
             if (!existsSync(wtPath))
                 return;
+            const branch = getBranchName(issue);
+            // A slot is reset and kept warm, never deleted, and `release` refuses work that has not landed.
+            if (slots && wtPath !== freshPathOf(issue) && isSlotPath(wtPath)) {
+                await slots.release(repoDir, wtPath, branch);
+                return;
+            }
             try {
                 runGit(["worktree", "remove", wtPath, "--force"], repoDir);
             }
             catch {
                 // Best effort — a leftover worktree dir shouldn't fail the run.
             }
+            slots?.forget(repoDir, branch);
         },
     };
 }
