@@ -502,7 +502,7 @@ describe("hook events", () => {
       expect(code).toBe(0);
       expect(out).toBe(denied("lease: no slot after 450s (pressure=normal, capacity 1, 1 live: 7002 npm test); rerun the command — this is not a test failure"));
       expect(holders()).toEqual(["hook-other.json"]);
-      expect(events).toContainEqual({ type: "timeout", refused: "max-wait", waitedMs: 450_000, class: "heavy" });
+      expect(events).toContainEqual(expect.objectContaining({ type: "timeout", refused: "max-wait", waitedMs: 450_000, class: "heavy", blockedMs: expect.any(Object) }));
     });
 
     it("denies at critical, whatever the lease directory", async () => {

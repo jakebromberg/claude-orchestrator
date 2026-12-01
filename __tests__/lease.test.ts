@@ -863,7 +863,8 @@ describe("lease", () => {
       expect(r).toEqual({ refused: "max-wait", waitedMs: 5_000, level: "normal", live: 1 });
       expect(fake.sleeps.reduce((a, b) => a + b, 0)).toBe(5_000);
       expect(onWait).toHaveBeenCalledWith(expect.objectContaining({ capacity: 1 }));
-      expect(events).toContainEqual({ type: "timeout", refused: "max-wait", waitedMs: 5_000, class: "heavy" });
+      // The one live holder fills the one slot for the whole wait, and a backfill would not have fit either.
+      expect(events).toContainEqual({ type: "timeout", refused: "max-wait", waitedMs: 5_000, class: "heavy", blockedMs: { memory: 5_000 }, backfillMs: 0 });
     });
 
     it("stops on the first poll where stopWhen holds and a fresh read confirms it", async () => {
@@ -1447,8 +1448,8 @@ describe("lease", () => {
       await acquireLease(opts(), meta, { stopWhen: (s) => s.level === "critical" });
       await acquireLease(opts(), meta, { maxWaitMs: 0 });
       expect(events.filter((e) => e.type === "timeout")).toStrictEqual([
-        { type: "timeout", refused: "stopped", waitedMs: 0, level: "critical", class: "heavy" },
-        { type: "timeout", refused: "max-wait", waitedMs: 0, class: "heavy" },
+        { type: "timeout", refused: "stopped", waitedMs: 0, level: "critical", class: "heavy", blockedMs: { memory: 0, step0: 0 }, backfillMs: 0 },
+        { type: "timeout", refused: "max-wait", waitedMs: 0, class: "heavy", blockedMs: { memory: 0, step0: 0 }, backfillMs: 0 },
       ]);
     });
 

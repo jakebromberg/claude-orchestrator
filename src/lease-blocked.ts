@@ -18,7 +18,7 @@ export interface GateFailures {
   suspended: boolean;
 }
 
-/** The first ticket ahead of a waiter in admission order, as that ticket's owner last recorded itself; `weight` is bytes, in weight mode only. */
+/** The first ticket ahead of a waiter in admission order among the fresh tickets that count as ahead (a stale ticket, and one whose owner could not be admitted, is never the head), as that ticket's owner last recorded itself; `weight` is bytes, in weight mode only. */
 export interface BlockedHead {
   seq: number;
   weight?: number;
@@ -53,7 +53,7 @@ export interface BlockInputs {
 export interface BlockedDetail {
   reasons: BlockedReason[];
   aheadCount: number;
-  /** A backfill that ignored the tickets ahead would have admitted this waiter. */
+  /** The waiter would have fit against the live holders alone, ignoring the tickets ahead. It is not by itself a backfill's admission: a gate, `behindGated` or step 0 would still hold it (see `holdsBackfill`). */
   wouldFitLiveOnly: boolean;
   head?: BlockedHead;
   /** Bytes; weight mode only. */
@@ -73,7 +73,8 @@ export function describeBlock(i: BlockInputs): BlockedDetail {
     suspended: !i.ready && i.gate?.suspended === true,
     behindGated: i.behindGated,
     ahead: i.aheadCount > 0,
-    exclusive: i.weighed && i.heaviest > i.budget,
+    // Step 0 zeroes the budget, so every holder would read as exclusive there; `step0` already says why.
+    exclusive: i.weighed && i.step > 0 && i.heaviest > i.budget,
     step0: i.step === 0,
   };
   return {
@@ -88,37 +89,47 @@ export function describeBlock(i: BlockInputs): BlockedDetail {
 /** At most this many `blocked` events per ticket; the `acquire` summary still counts every interval. */
 export const MAX_BLOCKED_EVENTS = 20;
 
-/** The `acquire` event's summary of a wait: milliseconds held per reason, and how many of them a backfill would have admitted the waiter. */
+/** The reasons a backfill that skipped the tickets ahead would still wait on: a gate (a backfilled start passes the same gates), the older gated tickets, and critical pressure. */
+const HOLDS_BACKFILL: readonly BlockedReason[] = ["cpu", "spacing", "suspended", "behindGated", "step0"];
+
+/** Whether a backfill would have admitted a waiter at a poll: it fit against the live holders alone and none of `HOLDS_BACKFILL` held the poll. */
+export const backfillable = (detail: Pick<BlockedDetail, "reasons" | "wouldFitLiveOnly">): boolean => detail.wouldFitLiveOnly && !detail.reasons.some((r) => HOLDS_BACKFILL.includes(r));
+
+/**
+ * The summary the `acquire` and `timeout` events carry for a ticket that was refused at least once: milliseconds held per reason, and
+ * `backfillMs`, the milliseconds of polls that were `backfillable`. The time before the first refused poll (a busy mutex or an error
+ * on the first polls) is in neither, so the figures can sum to less than `waitedMs`.
+ */
 export interface BlockedSummary {
   blockedMs: Partial<Record<BlockedReason, number>>;
-  wouldFitLiveOnlyMs: number;
+  backfillMs: number;
 }
 
 /**
- * One ticket's record of its refused polls. `record` returns whether the poll's reason set differs from the last one's, which
- * is when an event is written (up to `MAX_BLOCKED_EVENTS`); each interval between two recorded polls is credited to the earlier
+ * One ticket's record of its refused polls. `record` returns whether the poll's reason set or its `wouldFitLiveOnly` differs from the last
+ * one's, which is when an event is written (up to `MAX_BLOCKED_EVENTS`); each interval between two recorded polls is credited to the earlier
  * poll's reasons, so a poll that found the mutex busy, which records nothing, stays inside the interval it fell in. Times are the
  * `waitedMs` `attempt()` is given, on the lease's own clock.
  */
 export class BlockedTracker {
-  private last: { at: number; key: string; reasons: BlockedReason[]; fitsLiveOnly: boolean } | undefined;
+  private last: { at: number; key: string; reasons: BlockedReason[]; backfill: boolean } | undefined;
   private readonly ms: Partial<Record<BlockedReason, number>> = {};
-  private fitMs = 0;
+  private backfillMs = 0;
   private written = 0;
 
   private credit(waitedMs: number): void {
     if (!this.last) return;
     const span = Math.max(0, waitedMs - this.last.at);
     for (const r of this.last.reasons) this.ms[r] = (this.ms[r] ?? 0) + span;
-    if (this.last.fitsLiveOnly) this.fitMs += span;
+    if (this.last.backfill) this.backfillMs += span;
     this.last.at = waitedMs;
   }
 
   record(waitedMs: number, detail: Pick<BlockedDetail, "reasons" | "wouldFitLiveOnly">): boolean {
     this.credit(waitedMs);
-    const key = detail.reasons.join(",");
+    const key = `${detail.reasons.join(",")}|${detail.wouldFitLiveOnly}`;
     const changed = this.last?.key !== key;
-    this.last = { at: waitedMs, key, reasons: detail.reasons, fitsLiveOnly: detail.wouldFitLiveOnly };
+    this.last = { at: waitedMs, key, reasons: detail.reasons, backfill: backfillable(detail) };
     if (!changed || this.written >= MAX_BLOCKED_EVENTS) return false;
     this.written++;
     return true;
@@ -128,6 +139,6 @@ export class BlockedTracker {
   summary(waitedMs: number): BlockedSummary | undefined {
     if (!this.last) return undefined;
     this.credit(waitedMs);
-    return { blockedMs: { ...this.ms }, wouldFitLiveOnlyMs: this.fitMs };
+    return { blockedMs: { ...this.ms }, backfillMs: this.backfillMs };
   }
 }
