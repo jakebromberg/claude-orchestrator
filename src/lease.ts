@@ -311,6 +311,8 @@ type Snapshot = HeadroomReading & { capacity: number };
 interface HolderHandle extends LeaseHandle {
   /** Rewrites a detached holder's `expiresAt`; does nothing on a released or reaped holder, or one with a heartbeat. */
   setExpiresAt?(expiresAt: number): void;
+  /** Set on a handle that borrows a holder this call did not write: its release frees nothing. */
+  borrowed?: true;
 }
 
 type Attempt =
@@ -474,8 +476,8 @@ interface Ticket {
   waitedMs?: number;
 }
 
-/** A high ticket goes ahead of every normal one; within a rank the older `seq` goes first. */
-const ticketRank = (t: Pick<Ticket, "priority">): number => (t.priority === "high" ? 0 : 1);
+/** A simulator ticket whose owner holds heavy goes ahead of every other, whatever the priorities, so a holder that yielded to it can never queue ahead of it again; then a high ticket goes ahead of every normal one; within a rank the older `seq` goes first. */
+const ticketRank = (t: Pick<Ticket, "priority" | "holdsHeavy">): number => (t.holdsHeavy ? 0 : t.priority === "high" ? 1 : 2);
 const byAdmission = (a: Ticket, b: Ticket): number => ticketRank(a) - ticketRank(b) || a.seq - b.seq;
 
 function parseTicket(text: string): Ticket | null {
@@ -881,8 +883,8 @@ function createHolder(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, com
   };
 }
 
-function borrowedHandle(id: string, level: PressureLevel, capacity: number, live: number): LeaseHandle {
-  return { id, leased: true, admission: { waitedMs: 0, level, live, capacity }, childEnv: () => ({ CO_LEASE_HOLDER: id }), setChildPid() {}, release() {} };
+function borrowedHandle(id: string, level: PressureLevel, capacity: number, live: number): HolderHandle {
+  return { id, leased: true, borrowed: true, admission: { waitedMs: 0, level, live, capacity }, childEnv: () => ({ CO_LEASE_HOLDER: id }), setChildPid() {}, release() {} };
 }
 
 /**
@@ -976,7 +978,7 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
         const ticketCapacity = (t: Ticket): number => (t.ceiling === undefined ? (t.capacity ?? Infinity) : cls.capacity(ticketStep(t), t.ceiling));
         const counts = (t: Ticket): boolean => (usable === undefined ? ticketCapacity(t) > live.length : ticketStep(t) > 0);
         // Ahead means earlier in admission order: a higher priority, or the same priority and an older `seq`. Without a ticket every other ticket is ahead.
-        const mineRank = ticketRank({ priority: meta.priority === "high" ? "high" : undefined });
+        const mineRank = ticketRank({ priority: meta.priority === "high" ? "high" : undefined, holdsHeavy: from?.holdsHeavy });
         const isAhead = (t: Ticket): boolean => ticketId === undefined || ticketRank(t) < mineRank || (ticketRank(t) === mineRank && t.seq < seq);
         const others = line.filter((t) => t.eligible && t.id !== ticketId && isAhead(t) && counts(t));
         const ahead = others.filter((t) => t.ready !== false);
@@ -1192,10 +1194,10 @@ async function acquireWithSimulator(opts: LeaseOptions, meta: HolderMeta, wait: 
   const { simulator: _simulator, ...heavyMeta } = meta;
   const { detached } = meta;
   const inherited = opts.inheritedHolderId;
+  // What this command holds in heavy when it starts; its simulator ticket says so. It is read again once the simulator slot is taken, since the parent can end while the command waits.
   const heavyFrom = heavyHolderOf(opts, inherited);
   const borrowsSimulator = inherited !== undefined && liveOf(opts, SIMULATOR).some((h) => h.id === inherited);
   const holderId = detached?.id ?? (borrowsSimulator ? inherited : `${process.pid}-${randomBytes(4).toString("hex")}`);
-  const heavyOpts: LeaseOptions = { ...opts, inheritedHolderId: heavyFrom };
   const deadline = (): number => Math.min(startMs + (wait.maxWaitMs ?? Infinity) + DETACHED_WAIT_GRACE_MS, now() + DETACHED_TTL_MAX_MS);
   const simMeta: HolderMeta = {
     command: meta.command,
@@ -1213,10 +1215,13 @@ async function acquireWithSimulator(opts: LeaseOptions, meta: HolderMeta, wait: 
       const simulator = await acquire(opts, SIMULATOR, simMeta, { ...wait, onWait: onSimulatorWait }, detached?.id, { startMs, holderId, ...(heavyFrom !== undefined && { parent: heavyFrom, holdsHeavy: true as const }) });
       if (!("leased" in simulator)) return { ...simulator, slot: "simulator" };
       // The simulator class failed open: the command still takes its heavy slot.
+      const heavyNow = heavyHolderOf(opts, inherited);
+      const heavyOpts: LeaseOptions = { ...opts, inheritedHolderId: heavyNow };
       if (!simulator.leased) return await acquire(heavyOpts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId });
       held = simulator;
       let yielded = false;
-      const yieldWhen = heavyFrom !== undefined ? undefined : (): boolean => (yielded = simulatorWaiterHoldsHeavy(opts));
+      // Only a holder this call wrote has a slot to give back, and only one that holds no heavy slot of its own waits on one.
+      const yieldWhen = heavyNow !== undefined || simulator.borrowed ? undefined : (): boolean => (yielded = simulatorWaiterHoldsHeavy(opts));
       let heavy: HolderHandle | LeaseRefusal | undefined;
       try {
         heavy = await acquire(heavyOpts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId, yieldWhen });
@@ -1224,8 +1229,17 @@ async function acquireWithSimulator(opts: LeaseOptions, meta: HolderMeta, wait: 
         if (!heavy || !("leased" in heavy)) simulator.release();
       }
       if (!("leased" in heavy)) {
-        if (yielded) continue;
-        return heavy;
+        if (!yielded) return heavy;
+        // Yielded: the budget ends it, and the next try waits one poll so the waiter it yielded to is admitted first.
+        const waitedMs = now() - startMs;
+        if (wait.maxWaitMs !== undefined && waitedMs >= wait.maxWaitMs) {
+          const { level } = snapshot(opts, SIMULATOR);
+          emit(opts, SIMULATOR, { type: "timeout", refused: "max-wait", waitedMs, level });
+          return { refused: "max-wait", waitedMs, level, live: liveOf(opts, SIMULATOR).length, slot: "simulator" };
+        }
+        const pollMs = opts.pollMs ?? POLL_MS;
+        await (opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))))(wait.maxWaitMs === undefined ? pollMs : Math.min(pollMs, wait.maxWaitMs - waitedMs));
+        continue;
       }
       if (detached) simulator.setExpiresAt?.(detached.expiresAt);
       let released = false;
