@@ -169,6 +169,14 @@ export class WorktreeSlots {
     }
   }
 
+  /** Report a worktree on `branch` that is neither a slot nor where a fresh worktree goes, and so is not the engine's to remove. */
+  leaveAlone(repoDir: string, wtPath: string, branch: string): void {
+    this.warn(
+      `[worktree-slots] ${repoDir}: ${wtPath} has ${branch} checked out but is neither a slot nor the engine's own ` +
+        `worktree path; leaving it alone`,
+    );
+  }
+
   /** Forget what is remembered about `branch`'s worktree, once it is gone. */
   forget(repoDir: string, branch: string): void {
     this.claimed.delete(`${repoDir}\0${branch}`);
