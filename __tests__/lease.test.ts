@@ -1540,16 +1540,17 @@ describe("lease", () => {
         signals,
         live: [],
         sessions: { capacity: 2, live: [] },
+        simulator: { capacity: 1, live: [] },
       });
     });
 
-    it.each<[PressureLevel, number, number, number]>([
-      ["normal", 4, 2, 6],
-      ["warning", 1, 1, 1],
-      ["critical", 0, 0, 0],
-    ])("derives the step from a lone %s level as %i, with no signals", (lv, step, capacity, sessionCapacity) => {
+    it.each<[PressureLevel, number, number, number, number]>([
+      ["normal", 4, 2, 6, 1],
+      ["warning", 1, 1, 1, 1],
+      ["critical", 0, 0, 0, 0],
+    ])("derives the step from a lone %s level as %i, with no signals", (lv, step, capacity, sessionCapacity, simulatorCapacity) => {
       level = lv;
-      expect(leaseStatus(opts())).toEqual({ level: lv, capacity, step, signals: null, live: [], sessions: { capacity: sessionCapacity, live: [] } });
+      expect(leaseStatus(opts())).toEqual({ level: lv, capacity, step, signals: null, live: [], sessions: { capacity: sessionCapacity, live: [] }, simulator: { capacity: simulatorCapacity, live: [] } });
     });
 
     it("records the step on the acquire event, from either source", () => {

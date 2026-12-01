@@ -806,7 +806,7 @@ describe("runLeased", () => {
           leaseStatus,
         });
         expect(runStatus(real)).toBe(0);
-        expect(JSON.parse(out.join(""))).toEqual({ level: "normal", capacity: 2, live: [] });
+        expect(JSON.parse(out.join(""))).toEqual({ level: "normal", capacity: 2, live: [], simulator: { capacity: 1, live: [] } });
         expect(existsSync(dir)).toBe(false);
       } finally {
         rmSync(tmp, { recursive: true, force: true });

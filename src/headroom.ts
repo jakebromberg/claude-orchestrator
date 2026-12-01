@@ -74,6 +74,11 @@ export function sessionHeadroomCapacity(step: number, ceiling: number): number {
   return step >= MAX_STEP ? ceiling : Math.min(ceiling, SESSION_ROW[step] ?? 0);
 }
 
+/** Simulator slots at `step`: one at every step above 0, none at step 0 (`critical`). */
+export function simulatorCapacity(step: number): number {
+  return step >= 1 ? 1 : 0;
+}
+
 /** A band's step is clamped to 0..`MAX_STEP`, so a mistyped table cannot exceed the ceiling or go negative. */
 function targetStep({ level, freePct = 0 }: MemorySignals, table: StepTable): number {
   if (level === "critical") return 0;
