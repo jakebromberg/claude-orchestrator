@@ -222,14 +222,11 @@ describe("what the hooks remember is forgotten with the worktree", () => {
     return { git, hooks };
   }
 
-  it.each([
-    { name: "a slot released", at: SLOT_PATH },
-    { name: "a worktree git removed", at: "/elsewhere/wt" },
-  ])("looks the branch up again after $name", async ({ at }) => {
-    const state = { list: porcelain({ path: at, branch: BRANCH }) };
-    const rig = liveRig(state, [at]);
+  it("looks the branch up again after a slot is released", async () => {
+    const state = { list: porcelain({ path: SLOT_PATH, branch: BRANCH }) };
+    const rig = liveRig(state, [SLOT_PATH]);
     const issue = makeIssue();
-    expect(rig.hooks.getWorktreePath(issue)).toBe(at);
+    expect(rig.hooks.getWorktreePath(issue)).toBe(SLOT_PATH);
 
     await rig.hooks.removeWorktree(issue);
     state.list = porcelain();
@@ -306,6 +303,24 @@ describe("removal releases a slot", () => {
     expect(rig.warnings[0]).toContain("uncommitted changes");
     expect(rig.warnings[0]).toContain(SLOT_PATH);
   });
+});
+
+describe("removal touches only what the engine could have made (issue #332)", () => {
+  it.each(["/elsewhere/wt", "/Users/me/fix-agent/PhaseMatrix", `${REPO_DIR}-worktrees/other-slug`])(
+    "leaves a worktree at %s, which has the branch checked out, neither removed nor released, and says so once",
+    async (foreign) => {
+      const rig = makeRig({ script: "S", list: porcelain({ path: foreign, branch: BRANCH }), present: [foreign] });
+      const issue = makeIssue();
+
+      expect(rig.hooks.getWorktreePath(issue)).toBe(foreign);
+      await rig.hooks.removeWorktree(issue);
+
+      expect(rig.git.some((c) => c.args[0] === "worktree" && c.args[1] === "remove")).toBe(false);
+      expect(rig.scripts).toEqual([]);
+      expect(rig.warnings).toHaveLength(1);
+      expect(rig.warnings[0]).toContain(foreign);
+    },
+  );
 });
 
 describe("a repo without the script behaves exactly as before", () => {
