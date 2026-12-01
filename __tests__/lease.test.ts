@@ -1491,6 +1491,24 @@ describe("lease", () => {
     });
   });
 
+  describe("a disk-full refusal after refused polls", () => {
+    let restore = () => {};
+    afterEach(() => restore());
+
+    it("carries the summary of the polls before it", async () => {
+      const full = { policy: { heavyCeiling: 1, heavyWarning: 1 } };
+      tryAcquireLease(opts(full), meta); // fills the one slot
+      fake.onSleep = () => {
+        restore = failFsCall("openSync", (p) => p.endsWith(".mutex"), "ENOSPC");
+      };
+      const got = await acquireLease(opts(full), meta);
+      expect(got).toMatchObject({ refused: "disk-full" });
+      expect(events.filter((e) => e.type === "timeout")).toEqual([
+        { type: "timeout", refused: "disk-full", waitedMs: fake.sleeps[0], class: "heavy", blockedMs: { memory: fake.sleeps[0] }, backfillMs: 0 },
+      ]);
+    });
+  });
+
   describe("headroom", () => {
     const reading = (step: number, level: PressureLevel = "normal", signals: HeadroomReading["signals"] = null): HeadroomReading => ({ level, step, signals });
     const wide = { heavyCeiling: 6, heavyWarning: 1 };

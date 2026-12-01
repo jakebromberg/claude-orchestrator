@@ -171,6 +171,13 @@ describe("blocked reasons", () => {
     expect(wire("blocked")[0].head).toMatchObject({ seq: 2, weight: 2 * GB, ready: false });
   });
 
+  it("never takes a stale ticket for the head, though it is older", async () => {
+    plantTicket(lease, "stale", 1, { capacity: 4, ceiling: 4, ready: true, weight: GB }, { ageMs: 60_000 });
+    ahead(5, 4 * GB);
+    await refusedOnce();
+    expect(wire("blocked")[0].head).toMatchObject({ seq: 5, weight: 4 * GB });
+  });
+
   describe("in count mode", () => {
     it("leaves out every byte figure and keeps the reasons", async () => {
       const count = scriptedHeadroomSampler({ level: "normal", step: 3, signals: { level: "normal" } });
