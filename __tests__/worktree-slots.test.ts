@@ -11,13 +11,13 @@ import type { Issue } from "../src/types.js";
 // Issue #332: a repo whose default branch has scripts/worktree-slot.sh gets its worktree from the script.
 
 const REPOS = "/repos/WXYC";
-const REPO_DIR = `${REPOS}/PhaseMatrix`;
-const SLOT_PATH = "/slots/slot-2/PhaseMatrix";
+const REPO_DIR = `${REPOS}/App`;
+const SLOT_PATH = "/slots/slot-2/App";
 const FRESH_PATH = `${REPO_DIR}-worktrees/my-slug`;
 const BRANCH = "orchestrator/my-slug";
 
 function makeIssue(slug = "my-slug", number = 1): Issue {
-  const base = { number, slug, dependsOn: [], description: "d", repo: "WXYC/PhaseMatrix" };
+  const base = { number, slug, dependsOn: [], description: "d", repo: "owner/App" };
   return { ...base, wave: 1, ref: refOf(base), deps: [] };
 }
 
@@ -255,7 +255,7 @@ describe("what counts as an existing worktree", () => {
     expect(addCalls(rig)).toEqual([]);
   });
 
-  it.each(["", "not a path", "relative/slot-1/PhaseMatrix"])("falls back when the script prints %j, which is no slot path", async (printed) => {
+  it.each(["", "not a path", "relative/slot-1/App"])("falls back when the script prints %j, which is no slot path", async (printed) => {
     const rig = makeRig({ script: "S", runScript: async () => `${printed}\n` });
     const issue = makeIssue();
 
@@ -306,7 +306,7 @@ describe("removal releases a slot", () => {
 });
 
 describe("removal touches only what the engine could have made (issue #332)", () => {
-  it.each(["/elsewhere/wt", "/Users/me/fix-agent/PhaseMatrix", `${REPO_DIR}-worktrees/other-slug`])(
+  it.each(["/elsewhere/wt", "/Users/me/fix-agent/App", `${REPO_DIR}-worktrees/other-slug`])(
     "leaves a worktree at %s, which has the branch checked out, neither removed nor released, and says so once",
     async (foreign) => {
       const rig = makeRig({ script: "S", list: porcelain({ path: foreign, branch: BRANCH }), present: [foreign] });
@@ -351,25 +351,25 @@ describe("a repo without the script behaves exactly as before", () => {
 
 describe("isSlotPath", () => {
   it.each([
-    { p: "/Users/me/Developer/PhaseMatrix-worktrees/slot-1/PhaseMatrix", slot: true },
-    { p: "/slots/slot-12/PhaseMatrix", slot: true },
-    { p: "/repos/PhaseMatrix-worktrees/my-slug", slot: false },
-    { p: "/repos/PhaseMatrix-worktrees/slot-1", slot: false },
-    { p: "/repos/PhaseMatrix-worktrees/slot-x/PhaseMatrix", slot: false },
-    { p: "/slots/slot-1/PhaseMatrix/nested", slot: false },
+    { p: "/Users/me/Developer/App-worktrees/slot-1/App", slot: true },
+    { p: "/slots/slot-12/App", slot: true },
+    { p: "/repos/App-worktrees/my-slug", slot: false },
+    { p: "/repos/App-worktrees/slot-1", slot: false },
+    { p: "/repos/App-worktrees/slot-x/App", slot: false },
+    { p: "/slots/slot-1/App/nested", slot: false },
   ])("$p is a slot: $slot", ({ p, slot }) => {
     expect(isSlotPath(p)).toBe(slot);
   });
 });
 
-// The default runners, against a real repository and a stub script standing in for PhaseMatrix's.
+// The default runners, against a real repository and a stub script standing in for a repo's.
 describe("default runners against a fixture repository", () => {
   const STUB = `#!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >> "$PM_SLOT_ROOT/calls.log"
 case $1 in
   acquire)
-    p=$PM_SLOT_ROOT/slot-1/PhaseMatrix
+    p=$PM_SLOT_ROOT/slot-1/App
     [ -d "$p" ] || { echo "worktree-slot: every slot is held or unusable:" >&2; exit 1; }
     git -C "$p" checkout -q -b "\${@: -1}" origin/main
     echo "$p"
@@ -402,15 +402,15 @@ esac
     }
     git(seed, "push", "-q", origin, "main");
     mkdirSync(reposDir);
-    const repoDir = path.join(reposDir, "PhaseMatrix");
+    const repoDir = path.join(reposDir, "App");
     git(root, "clone", "-q", origin, repoDir);
     git(repoDir, "remote", "set-head", "origin", "-a");
     // A checkout that has not pulled the script: only origin/HEAD has it.
     if (withScript) git(repoDir, "reset", "-q", "--hard", "HEAD~1");
     // Slot 1 is a warm worktree.
     mkdirSync(path.join(slotRoot, "slot-1"), { recursive: true });
-    git(repoDir, "worktree", "add", "-q", "--detach", path.join(slotRoot, "slot-1/PhaseMatrix"), "origin/main");
-    return { root, reposDir, repoDir, slotRoot, slotPath: path.join(slotRoot, "slot-1/PhaseMatrix") };
+    git(repoDir, "worktree", "add", "-q", "--detach", path.join(slotRoot, "slot-1/App"), "origin/main");
+    return { root, reposDir, repoDir, slotRoot, slotPath: path.join(slotRoot, "slot-1/App") };
   }
 
   const calls = (f: { slotRoot: string }) => readFileSync(path.join(f.slotRoot, "calls.log"), "utf-8").trim().split("\n");
