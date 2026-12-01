@@ -451,6 +451,8 @@ esac
 
   it("creates the usual worktree for a repo that has the script when slots are off", async () => {
     const f = fixture(true);
+    const priorRoot = process.env.PM_SLOT_ROOT;
+    process.env.PM_SLOT_ROOT = f.slotRoot; // slots: false has no env option, so a script that ran would find its slot
     try {
       const hooks = deriveWorktreeHooks({ reposDir: f.reposDir, slots: false });
       const issue = makeIssue("fixture-slug");
@@ -463,6 +465,8 @@ esac
       await hooks.removeWorktree(issue);
       expect(existsSync(fresh)).toBe(false);
     } finally {
+      if (priorRoot === undefined) delete process.env.PM_SLOT_ROOT;
+      else process.env.PM_SLOT_ROOT = priorRoot;
       rmSync(f.root, { recursive: true, force: true });
     }
   });
