@@ -203,6 +203,73 @@ describe("every slot held: fall back to a fresh worktree", () => {
   });
 });
 
+describe("what the hooks remember is forgotten with the worktree", () => {
+  /** A rig whose `worktree list` is read from `state.list` at each call. */
+  function liveRig(state: { list: string }, present: string[]) {
+    const git: { args: string[]; cwd: string }[] = [];
+    const existing = new Set([REPO_DIR, ...present]);
+    const hooks = deriveWorktreeHooks({
+      reposDir: REPOS,
+      runGit: (args, cwd) => {
+        git.push({ args, cwd });
+        if (args.includes("rev-parse")) return "origin/main\n";
+        return args[0] === "worktree" && args[1] === "list" ? state.list : "";
+      },
+      existsSync: (p) => existing.has(p),
+      mkdirSync: () => {},
+      slots: { readScript: () => "S", runScript: async () => "", warn: () => {} },
+    });
+    return { git, hooks };
+  }
+
+  it.each([
+    { name: "a slot released", at: SLOT_PATH },
+    { name: "a worktree git removed", at: "/elsewhere/wt" },
+  ])("looks the branch up again after $name", async ({ at }) => {
+    const state = { list: porcelain({ path: at, branch: BRANCH }) };
+    const rig = liveRig(state, [at]);
+    const issue = makeIssue();
+    expect(rig.hooks.getWorktreePath(issue)).toBe(at);
+
+    await rig.hooks.removeWorktree(issue);
+    state.list = porcelain();
+
+    expect(rig.hooks.getWorktreePath(issue)).toBe(FRESH_PATH);
+  });
+});
+
+describe("what counts as an existing worktree", () => {
+  it("does not take the primary checkout's branch for the issue's worktree", async () => {
+    const rig = makeRig({ script: "S", list: `worktree ${REPO_DIR}\nHEAD abc\nbranch refs/heads/${BRANCH}\n` });
+    const issue = makeIssue();
+
+    expect(rig.hooks.getWorktreePath(issue)).toBe(FRESH_PATH);
+    await rig.hooks.setUpWorktree(issue);
+
+    expect(rig.scripts).toHaveLength(1);
+  });
+
+  it("reuses a fresh worktree already in place without asking for a slot", async () => {
+    const rig = makeRig({ script: "S", present: [FRESH_PATH] });
+
+    await rig.hooks.setUpWorktree(makeIssue());
+
+    expect(rig.scripts).toEqual([]);
+    expect(addCalls(rig)).toEqual([]);
+  });
+
+  it.each(["", "not a path", "relative/slot-1/PhaseMatrix"])("falls back when the script prints %j, which is no slot path", async (printed) => {
+    const rig = makeRig({ script: "S", runScript: async () => `${printed}\n` });
+    const issue = makeIssue();
+
+    await rig.hooks.setUpWorktree(issue);
+
+    expect(rig.warnings).toHaveLength(1);
+    expect(addCalls(rig)).toHaveLength(1);
+    expect(rig.hooks.getWorktreePath(issue)).toBe(FRESH_PATH);
+  });
+});
+
 describe("removal releases a slot", () => {
   it("runs release on the slot path, without --force, and never git worktree remove", async () => {
     const rig = makeRig({ script: "S", present: [SLOT_PATH] });
@@ -377,6 +444,24 @@ esac
       expect(existsSync(fresh)).toBe(true);
       expect(warnings).toHaveLength(1);
       expect(warnings[0]).toContain("every slot is held");
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
+  it("creates the usual worktree for a repo that has the script when slots are off", async () => {
+    const f = fixture(true);
+    try {
+      const hooks = deriveWorktreeHooks({ reposDir: f.reposDir, slots: false });
+      const issue = makeIssue("fixture-slug");
+      const fresh = path.join(`${f.repoDir}-worktrees`, "fixture-slug");
+
+      await hooks.setUpWorktree(issue);
+
+      expect(hooks.getWorktreePath(issue)).toBe(fresh);
+      expect(existsSync(path.join(f.slotRoot, "calls.log"))).toBe(false);
+      await hooks.removeWorktree(issue);
+      expect(existsSync(fresh)).toBe(false);
     } finally {
       rmSync(f.root, { recursive: true, force: true });
     }
