@@ -38,6 +38,19 @@ const RECORDED_GRID = [
   "00000000000000000000000000000000000000000000000000000000",
   "00000000000000000000000000000000000000000000000000000000",
 ].join("");
+/** Recorded on 7590f75 like the weight-mode grid, with one slot at step 4 so a single live holder fills it. */
+const RECORDED_COUNT = [
+  "00000000000000000000000000000000000000000000000000000000",
+  "00000000000000000000000000000000000000000000000000000000",
+  "00000000000000000000000000000000000000000000000000000000",
+  "00000000000000000000000000000000000000000000000000000000",
+  "00000000000000000000000000000000000000000000000000000000",
+  "11010111010000000000000000000000000000001111111111110000",
+  "00111111000000111111000000111111000000111111000000000000",
+  "00000000000000000000000000000000000000000000000000000000",
+  "00000000000000000000000000000000000000000000000000000000",
+  "00000000000000000000000000000000000000000000000000000000",
+].join("");
 const RECORDED_QUEUE = "gated-a@18000 gated-b@9000 plain-c@0";
 
 type Row = {
@@ -52,20 +65,21 @@ type Row = {
   spaced: boolean;
 };
 
-const reading = (step: number): HeadroomReading => ({
+/** Weight mode carries the machine's memory; count mode (no `memsizeBytes`, as for a machine whose memory is unknown) admits by holder count. */
+const reading = (step: number, weighed = true): HeadroomReading => ({
   level: step === 0 ? "critical" : "normal",
   step,
-  signals: { level: step === 0 ? "critical" : "normal", memsizeBytes: MEMSIZE, freePct: 62.5 },
+  signals: { level: step === 0 ? "critical" : "normal", ...(weighed && { memsizeBytes: MEMSIZE, freePct: 62.5 }) },
 });
 
 /** Every combination, with the CPU and spacing axes only where a gate reads them. */
-function grid(): Row[] {
+function grid(weighed: boolean): Row[] {
   const rows: Row[] = [];
   for (const step of [0, 4])
     for (const gated of [false, true])
       for (const live of ["none", "small", "big", "suspended"] as const)
         for (const ahead of ["none", "ungated-4gb", "gated-ready", "gated-notready", "exclusive"] as const)
-          for (const weight of [GB, 4 * GB])
+          for (const weight of weighed ? [GB, 4 * GB] : [GB])
             for (const high of [false, true])
               for (const busy of gated ? [0.1, 0.9, null] : [0.1])
                 for (const spaced of gated ? [true, false] : [true]) rows.push({ step, gated, high, weight, live, ahead, busy, spaced });
@@ -83,10 +97,14 @@ describe("the lease's admission decisions, recorded", () => {
     rmSync(tmp, { recursive: true, force: true });
   });
 
-  const decide = async (row: Row, n: number): Promise<"0" | "1"> => {
-    const lease = scriptedLease(join(tmp, `lease-${n}`), { policy: { heavyCeiling: 4, heavyWarning: 1 }, alive: [process.pid, 4242] });
+  /**
+   * 1 admitted, 0 refused, E a refusal that came from an error poll. An error poll at critical does not fail open and `maxWaitMs: 0` refuses it, so
+   * it reads as 0 too; `stopWhen` sees the status an error poll builds (no weights in weight mode, no live holders) and tells it apart.
+   */
+  const decide = async (row: Row, n: number, weighed: boolean): Promise<"0" | "1" | "E"> => {
+    const lease = scriptedLease(join(tmp, `lease-${n}`), { policy: { heavyCeiling: weighed ? 4 : 1, heavyWarning: 1 }, alive: [process.pid, 4242] });
     const ticks = { idle: 10_000, total: 20_000 };
-    const opts: LeaseOptions = lease.opts({ headroom: scriptedHeadroomSampler(reading(row.step)), cpuTimes: () => ticks });
+    const opts: LeaseOptions = lease.opts({ headroom: scriptedHeadroomSampler(reading(row.step, weighed)), cpuTimes: () => ticks });
     mkdirSync(lease.dir, { recursive: true, mode: 0o700 });
     if (row.busy !== null) plantCpu(lease, row.busy, { idle: ticks.idle - Math.round((1 - row.busy) * 1_000), total: ticks.total - 1_000 }, { ageMs: 5_000 });
     if (!row.spaced) {
@@ -99,21 +117,36 @@ describe("the lease's admission decisions, recorded", () => {
     if (row.ahead === "gated-notready") plantTicket(lease, "a", 1, { gated: true, capacity: 4, ceiling: 4, ready: false, weight: GB });
     if (row.ahead === "exclusive") plantTicket(lease, "a", 1, { capacity: 4, ceiling: 4, ready: true, weight: 1000 * GB });
     const meta: HolderMeta = { command: "npm test", cwd: "/w", weight: row.weight, gated: row.gated, ...(row.high && { priority: "high" as const }) };
-    const r = await acquireLease(opts, meta, { maxWaitMs: 0 });
+    let errored = false;
+    const r = await acquireLease(opts, meta, {
+      maxWaitMs: 0,
+      stopWhen: (status) => {
+        errored = weighed ? status.weights === undefined : row.live !== "none" && status.live.length === 0;
+        return false;
+      },
+    });
     if ("leased" in r) {
       (r as LeaseHandle).release();
       return "1";
     }
-    return "0";
+    return errored ? "E" : "0";
   };
 
   it("keeps every admit and refuse of a grid of single attempts", async () => {
-    const rows = grid();
+    const rows = grid(true);
     let out = "";
-    for (const [n, row] of rows.entries()) out += await decide(row, n);
+    for (const [n, row] of rows.entries()) out += await decide(row, n, true);
     expect(rows.length).toBe(1120);
     expect(out).toBe(RECORDED_GRID);
   }, 120_000); // 1,120 temp directories take seconds, and far longer under the load of a full run, so the default 5 s would fail it for time alone.
+
+  it("keeps every admit and refuse of the same grid in count mode, one holder filling the capacity", async () => {
+    const rows = grid(false);
+    let out = "";
+    for (const [n, row] of rows.entries()) out += await decide(row, n, false);
+    expect(rows.length).toBe(560);
+    expect(out).toBe(RECORDED_COUNT);
+  }, 120_000);
 
   it("keeps the order and the wait of three waiters admitted one at a time behind a holder", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
