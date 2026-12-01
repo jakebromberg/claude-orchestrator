@@ -22,6 +22,10 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { GIT_TIMEOUT_MS } from "./sync-budget.js";
 import type { Issue, OrchestratorHooks } from "./types.js";
+import type { WorktreeSlotOptions } from "./worktree-slots.js";
+
+/** Run git with an argument vector (no shell) in `cwd`; the seam `DeriveWorktreeHooksOptions.runGit` replaces. */
+export type RunGit = (args: string[], cwd: string) => string;
 
 /** The subset of hooks this helper provides. Spread into a config's overrides. */
 export type WorktreeHooks = Pick<
@@ -63,7 +67,12 @@ export interface DeriveWorktreeHooksOptions {
 
   // --- I/O seams (injected in tests) ---
   /** Run git with an argument vector (no shell). Defaults to `execFileSync`. */
-  runGit?: (args: string[], cwd: string) => string;
+  runGit?: RunGit;
+  /**
+   * Warm worktree slots. A repo whose default branch has `scripts/worktree-slot.sh` gets its worktree from that script
+   * (`acquire`, `release`); `false` turns it off. Not yet wired.
+   */
+  slots?: false | WorktreeSlotOptions;
   existsSync?: (p: string) => boolean;
   /** Create a directory (recursively). Defaults to `fs.mkdirSync(p, {recursive}`. */
   mkdirSync?: (p: string) => void;
