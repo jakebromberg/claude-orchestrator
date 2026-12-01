@@ -19,6 +19,7 @@ import { isWithinWindow, tryLockOnce } from "./file-lock.js";
 import { headroomCapacity, heavyBudget, MAX_STEP, RAMP_MS, sessionHeadroomCapacity, type FreeBudget } from "./headroom.js";
 import { defaultHeadroomSampler, levelView, type HeadroomReading, type HeadroomSampler } from "./headroom-sampler.js";
 import { ensureOwnSubdir, isOwnDir, readLeaseRecord, readOwnFile } from "./lease-dir.js";
+import { BlockedTracker, describeBlock, type BlockedDetail, type BlockedReason, type GateFailures } from "./lease-blocked.js";
 import { leaseEventSink } from "./lease-events.js";
 import {
   DEFAULT_RESERVE_PCT,
@@ -86,7 +87,22 @@ const HOLDER_ID = /^[\w-]{1,160}$/;
 type ReapReason = "stale-heartbeat" | "orphan-bound" | "corrupt" | "dead-session" | "expired";
 
 export type LeaseEvent = (
-  | { type: "acquire"; id: string; waitedMs: number; level: PressureLevel; step: number; live: number; capacity: number; override?: true; weights?: Weights & { weight: number } }
+  | {
+      type: "acquire";
+      id: string;
+      waitedMs: number;
+      level: PressureLevel;
+      step: number;
+      live: number;
+      capacity: number;
+      override?: true;
+      weights?: Weights & { weight: number };
+      /** Only on a ticket that was refused at least once: the milliseconds each reason held it, and how many of them a backfill would have admitted it (`wouldFitLiveOnly`). Each interval between two refused polls goes to the earlier poll's reasons. */
+      blockedMs?: Partial<Record<BlockedReason, number>>;
+      wouldFitLiveOnlyMs?: number;
+    }
+  /** A refused poll of a ticketed waiter whose reason set differs from its previous poll's (at most 20 per ticket); `waitedMs` is the wait so far. */
+  | ({ type: "blocked"; id: string; waitedMs: number; level: PressureLevel; step: number } & BlockedDetail)
   | { type: "release"; id: string; heldMs: number; exitCode?: number }
   | { type: "reap"; id: string; reason: ReapReason }
   /** `level` is the confirmed level of a `stopped` refusal. */
@@ -413,6 +429,10 @@ interface Ticket {
   weight?: number;
   /** Written only by a high waiter; a ticket from a build that predates it, and one whose value is anything but `"high"`, is normal. */
   priority?: "high";
+  /** Whether the owner's last refused poll fit the budget (`attempt()`'s `fits`): the owner's own answer, since the reserve it was judged against comes from the owner's environment. Logged and read only for `blocked` events. */
+  fits?: boolean;
+  /** How long the owner had waited at its last poll, on its own clock. */
+  waitedMs?: number;
 }
 
 /** A high ticket goes ahead of every normal one; within a rank the older `seq` goes first. */
@@ -425,7 +445,7 @@ function parseTicket(text: string): Ticket | null {
     if (!(Number.isFinite(t?.seq) && typeof t.id === "string" && isPid(t.pid))) return null;
     // A field of the wrong type reads as absent, so such a ticket counts instead of comparing as a string.
     const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
-    return { ...t, capacity: num(t.capacity), ceiling: num(t.ceiling), ready: typeof t.ready === "boolean" ? t.ready : undefined, override: t.override === true, weight: positive(t.weight), priority: t.priority === "high" ? "high" : undefined };
+    return { ...t, capacity: num(t.capacity), ceiling: num(t.ceiling), ready: typeof t.ready === "boolean" ? t.ready : undefined, override: t.override === true, weight: positive(t.weight), priority: t.priority === "high" ? "high" : undefined, fits: typeof t.fits === "boolean" ? t.fits : undefined, waitedMs: num(t.waitedMs) };
   } catch {
     return null;
   }
@@ -508,11 +528,14 @@ export function writeMark(dir: string, name: string, nowMs: number): void {
   writeFileAtomic(join(dir, name), "", { mtimeMs: nowMs });
 }
 
-/** The gates of a gated ticket. `cpuBusy` always runs, since each poll keeps `cpu.json`'s delta fresh; a `lastAdmit` mark from the future reads as elapsed. */
-function gatesPass(opts: LeaseOptions, live: HolderInfo[], nowMs: number): boolean {
+/**
+ * The gates of a gated ticket, each true when it failed; the ticket passes them when none did. Called only for a gated waiter, and `cpuBusy` always runs,
+ * since each poll keeps `cpu.json`'s delta fresh; a `lastAdmit` mark from the future reads as elapsed, and an unknown CPU share fails.
+ */
+function gateFailures(opts: LeaseOptions, live: HolderInfo[], nowMs: number): GateFailures {
   const busy = cpuBusy(opts, nowMs);
   const spaced = markElapsed(opts.dir, "lastAdmit", nowMs, GATE_SPACING_MS);
-  return busy !== null && busy < GATE_CPU_BUSY && spaced && !live.some((h) => h.suspended);
+  return { cpu: !(busy !== null && busy < GATE_CPU_BUSY), spacing: !spaced, suspended: live.some((h) => h.suspended) };
 }
 
 const byAge = (a: HolderInfo, b: HolderInfo): number => a.startedAt - b.startedAt || (a.id < b.id ? -1 : 1);
@@ -849,13 +872,14 @@ function weigh(opts: LeaseOptions, cls: LeaseClass, { step, capacity = 0, signal
  * only when it fits and no ticket counts as ahead, and writes none. Caller code (`warn`, `onEvent`) runs only after the mutex is released,
  * so a slow callback cannot outlive its staleness window.
  */
-function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs: number, ticketId?: string): Attempt {
+function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs: number, ticketId?: string, blocked?: BlockedTracker): Attempt {
   const snap = snapshot(opts, cls);
   const { level, capacity } = snap;
   const overridden = (opts.headroom ?? opts.level).overridden?.() === true;
   const command = recordedCommand(meta);
   const reaped: { id: string; reason: ReapReason }[] = [];
   let orphan: HolderInfo | undefined;
+  let blockedEvent: BlockedDetail & { id: string } | undefined;
   let r: Attempt;
   try {
     ensureOwnSubdir(opts.dir, cls.holders);
@@ -918,7 +942,8 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
         // FIFO holds among gated tickets, and the next gated start's 20 s spacing goes to the highest priority, then the oldest.
         const behindGated = gated && others.some((t) => t.gated);
         // No-wedge: with nothing live, the oldest gated ticket is admitted past its gates, except at step 0 (capacity 0 already refuses there; the clause keeps the rule true if a policy ever gives step 0 a slot).
-        const ready = !gated || gatesPass(opts, live, nowMs) || (live.length === 0 && snap.step > 0);
+        const gate = gated ? gateFailures(opts, live, nowMs) : undefined;
+        const ready = gate === undefined || !(gate.cpu || gate.spacing || gate.suspended) || (live.length === 0 && snap.step > 0);
         if (ready && !behindGated && fits && (ticketId !== undefined || ahead.length === 0)) {
           if (gated) writeMark(opts.dir, "lastAdmit", nowMs);
           r = { kind: "admitted", handle: createHolder(opts, cls, meta, command, admission) };
@@ -928,7 +953,29 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
             // The holder exists, so the admission stands; a ticket that stays is removed when the waiter returns, or reaped once it exits.
           }
         } else {
-          if (ticketId !== undefined) writeTicket(opts, cls, { seq, id: ticketId, pid: process.pid, label: command, gated, capacity, ceiling: cls.ceiling(opts), ready: ready && !behindGated, ...(meta.priority === "high" && { priority: "high" as const }), ...(overridden && { override: true }), ...(usable !== undefined && { weight: myWeight }) });
+          if (ticketId !== undefined) {
+            writeTicket(opts, cls, { seq, id: ticketId, pid: process.pid, label: command, gated, capacity, ceiling: cls.ceiling(opts), ready: ready && !behindGated, fits, waitedMs, ...(meta.priority === "high" && { priority: "high" as const }), ...(overridden && { override: true }), ...(usable !== undefined && { weight: myWeight }) });
+            if (blocked) {
+              // Read-only: nothing below feeds back into the admission above. `fits` with the tickets ahead removed, spelled as `fits` is (including its relative slack).
+              const liveWeight = live.reduce((sum, x) => sum + weightOf(x), 0);
+              const head = [...others].sort(byAdmission)[0];
+              const detail = describeBlock({
+                fits,
+                ready,
+                gate,
+                behindGated,
+                step: snap.step,
+                weighed: usable !== undefined,
+                budget,
+                taken,
+                wouldFitLiveOnly: liveWeight + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length === 0 && snap.step > 0),
+                aheadCount: ahead.length,
+                heaviest: Math.max(0, ...[...live, ...ahead].map(weightOf)),
+                ...(head && { head: { seq: head.seq, ...(usable !== undefined && { weight: weightOf(head) }), ...(head.ready !== undefined && { ready: head.ready }), ...(head.fits !== undefined && { fits: head.fits }) } }),
+              });
+              if (blocked.record(waitedMs, detail)) blockedEvent = { id: ticketId, ...detail };
+            }
+          }
           r = { kind: "full", ...snap };
         }
       }
@@ -942,7 +989,8 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
     if (reason === "orphan-bound") warn(opts, `lease: reaping holder ${id}: its child outlived the 2 h orphan bound`);
     emit(opts, cls, { type: "reap", id, reason });
   }
-  if (r.kind === "admitted" && !r.borrowed) emit(opts, cls, { type: "acquire", id: r.handle.id!, ...r.handle.admission, step: snap.step });
+  if (blockedEvent) emit(opts, cls, { type: "blocked", waitedMs, level, step: snap.step, ...blockedEvent });
+  if (r.kind === "admitted" && !r.borrowed) emit(opts, cls, { type: "acquire", id: r.handle.id!, ...r.handle.admission, step: snap.step, ...blocked?.summary(waitedMs) });
   if (orphan) continueDeadOwner(opts, orphan);
   return r;
 }
@@ -1075,9 +1123,10 @@ async function pollForLease(opts: LeaseOptions, cls: LeaseClass, meta: HolderMet
   const { now = Date.now, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)), pollMs = POLL_MS } = opts;
   const start = now();
   let busySince: number | undefined;
+  const blocked = new BlockedTracker();
   for (;;) {
     const waitedMs = now() - start;
-    const r = attempt(opts, cls, meta, waitedMs, ticketId);
+    const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked);
     if (r.kind === "admitted") return r.handle;
     busySince = r.kind === "busy" ? (busySince ?? now()) : undefined;
     const code = r.kind === "error" ? diskFullCode(r.error) : undefined;

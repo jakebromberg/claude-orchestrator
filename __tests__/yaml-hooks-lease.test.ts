@@ -224,7 +224,8 @@ describe("leased postSessionCheck", () => {
       expect(result.summary).toBe("post-check: skipped because memory pressure is critical (critical, 0 live); the check did not run and will not be retried");
       expect(result.summary).not.toContain("lease: no slot after");
       expect(result.summary).not.toContain("rerun");
-      expect(events).toMatchObject([{ type: "timeout", refused: "stopped", level: "critical" }]);
+      // The waiter's one reason set (it never changed over its polls) is one blocked event, then the refusal.
+      expect(events).toMatchObject([{ type: "blocked", reasons: ["memory", "step0"], level: "critical" }, { type: "timeout", refused: "stopped", level: "critical" }]);
     });
 
     it("keeps waiting while a lease holder is live, even with no engine session", async () => {

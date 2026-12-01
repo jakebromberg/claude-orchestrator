@@ -119,27 +119,27 @@ describe("blocked reasons", () => {
     expect((event.reasons as string[]).some((r) => r !== "ahead")).toBe(true);
   });
 
-  it("names the waiter's ticket in the event and writes the same answer to the ticket", async () => {
-    live(5 * GB);
-    await refusedOnce();
-    const event = wire("blocked")[0];
-    const ticket = JSON.parse(readFileSync(join(lease.dir, "waiting", `${event.id}.json`), "utf8"));
-    expect(ticket).toMatchObject({ fits: false, waitedMs: 0, weight: 3 * GB });
-  });
-
-  it("writes fits true to the ticket of a waiter held only by a gate, and the time waited on the next poll", async () => {
-    live(GB);
-    cpu(0.9);
+  /** The waiter's own ticket at each refused poll, read on `onWait` (the ticket is removed when the wait ends). */
+  const ticketsWhileWaiting = async (meta: Partial<HolderMeta>): Promise<Wire[]> => {
     const seen: Wire[] = [];
-    await acquireLease(at(4), { command: "npm test", cwd: "/w", weight: GB, gated: true }, {
+    await acquireLease(at(4), { command: "npm test", cwd: "/w", weight: 3 * GB, ...meta }, {
       maxWaitMs: 4_000,
       onWait: () => {
-        const dirName = join(lease.dir, "waiting");
-        for (const f of readdirSync(dirName)) seen.push(JSON.parse(readFileSync(join(dirName, f), "utf8")));
+        const waiting = join(lease.dir, "waiting");
+        for (const f of readdirSync(waiting)) seen.push(JSON.parse(readFileSync(join(waiting, f), "utf8")));
       },
     });
+    return seen;
+  };
+
+  it.each<[string, () => void, Partial<HolderMeta>, boolean]>([
+    ["memory refuses it", () => live(5 * GB), {}, false],
+    ["only a gate refuses it", () => (live(GB), cpu(0.9)), { gated: true, weight: GB }, true],
+  ])("writes fits to the ticket, and the time waited at each poll, when %s", async (_name, setup, meta, fits) => {
+    setup();
+    const seen = await ticketsWhileWaiting(meta);
     expect(seen.length).toBeGreaterThan(1);
-    expect(seen.map((t) => t.fits)).toEqual(seen.map(() => true));
+    expect(seen.map((t) => t.fits)).toEqual(seen.map(() => fits));
     expect(seen[0].waitedMs).toBe(0);
     expect(seen[1].waitedMs).toBe(lease.clock.sleeps[0]);
   });
@@ -203,9 +203,9 @@ describe("blocked reasons", () => {
         const n = lease.clock.sleeps.length;
         if (n === 2) {
           rmSync(join(lease.dir, "holders", "4242-live.json"), { force: true });
-          ahead(1, 4 * GB);
+          ahead(0, 4 * GB); // seq 0: the waiter took seq 1 at its first poll, so this one is older.
         }
-        if (n === 3) rmSync(join(lease.dir, "waiting", "t1.json"), { force: true });
+        if (n === 3) rmSync(join(lease.dir, "waiting", "t0.json"), { force: true });
       };
       const h = (await acquireLease(at(4), { command: "npm test", cwd: "/w", weight: 3 * GB })) as LeaseHandle;
       h.release();
@@ -226,8 +226,8 @@ describe("blocked reasons", () => {
         // The holder keeps beating, as a live one does, so it is not reaped as stale over the 2 minutes of this wait.
         const holder = join(lease.dir, "holders", "4242-live.json");
         if (existsSync(holder)) utimesSync(holder, lease.clock.ms / 1000, lease.clock.ms / 1000);
-        rmSync(join(lease.dir, "waiting", "t1.json"), { force: true });
-        if (n < 40 && n % 2 === 1) ahead(1, GB);
+        rmSync(join(lease.dir, "waiting", "t0.json"), { force: true });
+        if (n < 40 && n % 2 === 1) ahead(0, GB);
         if (n === 40) rmSync(join(lease.dir, "holders", "4242-live.json"), { force: true });
       };
       const h = (await acquireLease(at(4), { command: "npm test", cwd: "/w", weight: 3 * GB })) as LeaseHandle;
