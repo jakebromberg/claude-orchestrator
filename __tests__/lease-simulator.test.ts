@@ -384,6 +384,105 @@ describe("simulator holder class", () => {
     });
   });
 
+  describe("a yield", () => {
+    const tick = (): Promise<void> => new Promise((r) => setImmediate(r));
+    /** Options whose clock throws after `limit` reads, so a retry loop that never sleeps ends the test with an error instead of hanging it. */
+    const guarded = (l: ScriptedLease, over: Partial<LeaseOptions> = {}, limit = 20_000): LeaseOptions => {
+      let reads = 0;
+      return l.opts({ now: () => (++reads > limit ? (() => { throw new Error("spinning: the clock was read too often"); })() : l.clock.now()), ...over });
+    };
+    const heavyFull = (l: ScriptedLease, ids: string[]): void => {
+      for (const id of ids) {
+        l.alive.add(4242);
+        plantHolder(l, id, { pid: 4242, expiresAt: l.clock.ms + 600_000 });
+      }
+    };
+    const simAcquires = (l: ScriptedLease): number => l.events.filter((e) => e.type === "acquire" && e.class === "simulator").length;
+
+    it("is never taken by a command that only borrowed the simulator slot, which has nothing to give back", { timeout: 10_000 }, async () => {
+      const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 2, heavyWarning: 2 } });
+      heavyFull(one, ["x", "y"]);
+      plantHolder(one, "fresh", { pid: 4242, parent: "gone" }, { sub: "simulator" });
+      plantTicket(one, "nested", 5, { holdsHeavy: true }, { sub: "simulator-waiting" });
+      const r = await acquireLease(guarded(one, { inheritedHolderId: "fresh" }), sim, { maxWaitMs: 30_000 });
+      expect(r).toMatchObject({ refused: "max-wait" });
+      expect(r).not.toHaveProperty("slot");
+      expect(one.events.filter((e) => e.type === "release")).toEqual([]);
+      expect(readdirSync(join(one.dir, "simulator"))).toEqual(["fresh.json"]);
+    });
+
+    it("ranks a ticket that holds heavy ahead of every ticket that does not, whatever their priorities", () => {
+      plantTicket(lease, "high", 1, { label: "high", priority: "high" }, { sub: "simulator-waiting" });
+      plantTicket(lease, "nested", 2, { label: "nested", holdsHeavy: true }, { sub: "simulator-waiting" });
+      plantTicket(lease, "plain", 3, { label: "plain" }, { sub: "simulator-waiting" });
+      expect(leaseStatus(opts()).simulator?.waiting?.map((t) => t.label)).toEqual(["nested", "high", "plain"]);
+    });
+
+    it("lets the nested waiter in after a high-priority holder yields to it, with at most two simulator acquires", { timeout: 10_000 }, async () => {
+      const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
+      heavyFull(one, ["parent"]);
+      const q = acquireLease(guarded(one), { ...sim, label: "q", priority: "high" }, { maxWaitMs: 600_000 }).catch((e: Error) => e);
+      while (!existsSync(join(one.dir, "simulator")) || readdirSync(join(one.dir, "simulator")).length === 0) await tick();
+      let acquiresWhenAdmitted = -1;
+      const c = acquireLease(guarded(one, { inheritedHolderId: "parent" }), { ...sim, label: "c" }, { maxWaitMs: 600_000 }).then((h) => {
+        acquiresWhenAdmitted = simAcquires(one);
+        return h as LeaseHandle;
+      });
+      const child = await c;
+      expect(isHandle(child)).toBe(true);
+      expect(acquiresWhenAdmitted).toBeLessThanOrEqual(2);
+      child.release();
+      rmSync(join(one.dir, "holders", "parent.json"));
+      const queued = await q;
+      expect(isHandle(queued as LeaseHandle)).toBe(true);
+      (queued as LeaseHandle).release();
+    });
+
+    it("sleeps before the command queues again", { timeout: 10_000 }, async () => {
+      const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
+      heavyFull(one, ["parent"]);
+      // A waiter that holds heavy but is not ready, so it is no one's `ahead` and the yielder is admitted again at once.
+      plantTicket(one, "nested", 5, { holdsHeavy: true, ready: false }, { sub: "simulator-waiting" });
+      const stamps: number[] = [];
+      const r = await acquireLease(guarded(one, { onEvent: (e) => { if (e.type === "acquire" && e.class === "simulator") stamps.push(one.clock.sleeps.length); } }), sim, { maxWaitMs: 30_000 });
+      expect(r).toMatchObject({ refused: "max-wait" });
+      expect(stamps.length).toBeGreaterThan(1);
+      for (let i = 1; i < stamps.length; i++) expect(stamps[i]!).toBeGreaterThan(stamps[i - 1]!);
+    });
+
+    it("ends with the wait's own refusal once maxWaitMs has passed, naming the simulator slot", { timeout: 10_000 }, async () => {
+      const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
+      heavyFull(one, ["parent"]);
+      plantTicket(one, "nested", 5, { holdsHeavy: true, ready: false }, { sub: "simulator-waiting" });
+      const start = one.clock.ms;
+      const r = await acquireLease(guarded(one), sim, { maxWaitMs: 20_000 });
+      expect(r).toMatchObject({ refused: "max-wait", slot: "simulator" });
+      expect((r as LeaseRefusal).waitedMs).toBeGreaterThanOrEqual(20_000);
+      expect(one.clock.ms - start).toBeLessThan(20_000 + 4_000);
+      expect(simAcquires(one)).toBeLessThanOrEqual(10);
+      expect(readdirSync(join(one.dir, "simulator"))).toEqual([]);
+      expect(readdirSync(join(one.dir, "simulator-waiting"))).toEqual(["nested.json"]);
+    });
+
+    it("is still taken when the parent's heavy holder vanished while the nested command waited for the simulator slot", { timeout: 10_000 }, async () => {
+      const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
+      heavyFull(one, ["parent", "other"]);
+      plantHolder(one, "w", { pid: 4242, expiresAt: one.clock.ms + 600_000 }, { sub: "simulator" });
+      plantTicket(one, "later", 99, { holdsHeavy: true }, { sub: "simulator-waiting" });
+      let during: string[] | undefined;
+      one.clock.onSleep = () => {
+        const n = one.clock.sleeps.length;
+        if (n === 1) rmSync(join(one.dir, "holders", "parent.json"));
+        if (n === 2) rmSync(join(one.dir, "simulator", "w.json"));
+        if (n === 8) during = readdirSync(join(one.dir, "simulator"));
+      };
+      const r = await acquireLease(guarded(one, { inheritedHolderId: "parent" }), sim, { maxWaitMs: 60_000 });
+      // Holding the simulator slot, waiting for a real heavy slot with a nested waiter behind it, it gave the slot up.
+      expect(during).toEqual([]);
+      expect(r).toMatchObject({ refused: "max-wait" });
+    });
+  });
+
   describe("an unusable simulator directory", () => {
     it("still takes the heavy slot, running with the simulator slot unleased", async () => {
       mkdirSync(lease.dir, { recursive: true, mode: 0o700 });
