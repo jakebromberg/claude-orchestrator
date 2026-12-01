@@ -15,9 +15,12 @@ export declare function throttledProgress<S extends {
 }>(write: (s: S) => void, { skipFirst }?: {
     skipFirst?: boolean | undefined;
 }): (s: S) => void;
-/** The admitted line; the hook prints the same text as `additionalContext`. */
+/** The admitted line, with the simulator slot's share when the command took one; the hook prints the same text as `additionalContext`. */
 export declare function formatAdmitted(a: LeaseHandle["admission"]): string;
-/** The no-slot line; the hook denies with it as the reason. */
+/**
+ * The no-slot line; the hook denies with it as the reason. A refusal from the simulator slot (`slot: "simulator"`) names it and counts
+ * that slot's capacity and holders, from `status.simulator`; any other counts the heavy slot's.
+ */
 export declare function formatNoSlot(refusal: LeaseRefusal, status: LeaseStatus): string;
 /** The disk-full line; the hook denies with it and the CLI prints it. Unlike `formatNoSlot` it says not to rerun. */
 export declare function formatDiskFull(refusal: LeaseRefusal): string;

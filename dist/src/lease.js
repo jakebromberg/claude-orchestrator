@@ -9,6 +9,8 @@
  * alive and its `expiresAt` has not passed. The lease fails open on I/O errors and a long-busy mutex,
  * except at `critical`, where nothing new starts. It never spins. A second holder class, `sessions/`, is the machine-wide pool of an
  * engine's implementer sessions (`acquireSessionLease`), on the same tickets and holders with heartbeat-only liveness.
+ * A third, `simulator/`, is one slot (none at `critical`) that a command running tests or apps on an iOS simulator takes before
+ * its heavy slot, under the same holder id, so two simulator runs never overlap.
  */
 import { randomBytes } from "node:crypto";
 import { lstatSync, readdirSync, rmSync, statSync, unlinkSync, utimesSync } from "node:fs";
@@ -16,7 +18,7 @@ import { cpus } from "node:os";
 import { join } from "node:path";
 import { sweepDeadTemps, writeFileAtomic } from "./atomic-write.js";
 import { isWithinWindow, tryLockOnce } from "./file-lock.js";
-import { headroomCapacity, heavyBudget, MAX_STEP, RAMP_MS, sessionHeadroomCapacity } from "./headroom.js";
+import { headroomCapacity, heavyBudget, MAX_STEP, RAMP_MS, sessionHeadroomCapacity, simulatorCapacity } from "./headroom.js";
 import { defaultHeadroomSampler, levelView } from "./headroom-sampler.js";
 import { ensureOwnSubdir, isOwnDir, readLeaseRecord, readOwnFile } from "./lease-dir.js";
 import { BlockedTracker, describeBlock } from "./lease-blocked.js";
@@ -94,6 +96,15 @@ const SESSIONS = {
     ceiling: (opts) => opts.sessionSlots ?? DEFAULT_SESSION_SLOTS,
     capacity: sessionHeadroomCapacity,
     heartbeatOnly: true,
+};
+/** The iOS simulator slot: one holder at a time, none at step 0. Counted, never weighed; liveness is the heavy class's (a detached holder's `expiresAt`, a heartbeat, a recorded child PID). */
+const SIMULATOR = {
+    name: "simulator",
+    holders: "simulator",
+    waiting: "simulator-waiting",
+    ceiling: () => 1,
+    capacity: simulatorCapacity,
+    heartbeatOnly: false,
 };
 /** The machine step and its capacity for `cls`; with no `headroom` sampler, a step derived from the level (critical 0, warning `heavyWarning`, else 4). `fresh` bypasses every cache. */
 function snapshot(opts, cls, fresh = false) {
@@ -530,10 +541,10 @@ function recordedCommand({ command, label }) {
     const cut = CUT.exec(command);
     return (cut ? `${command.slice(0, cut.index + cut[0].length)}…` : command).slice(0, COMMAND_MAX);
 }
-function createHolder(opts, cls, meta, command, admission) {
+function createHolder(opts, cls, meta, command, admission, holderId) {
     const now = opts.now ?? Date.now;
     const { detached } = meta;
-    const id = detached?.id ?? `${process.pid}-${randomBytes(4).toString("hex")}`;
+    const id = holderId ?? detached?.id ?? `${process.pid}-${randomBytes(4).toString("hex")}`;
     const file = join(opts.dir, cls.holders, `${id}.json`);
     const rec = { id, pid: detached?.sessionPid ?? process.pid, command, cwd: meta.cwd, startedAt: now(), level: admission.level };
     if (detached)
@@ -582,6 +593,12 @@ function createHolder(opts, cls, meta, command, admission) {
             catch {
                 // The previous record still names this holder.
             }
+        },
+        setExpiresAt(expiresAt) {
+            if (released || rec.expiresAt === undefined || !unlessGone(() => statSync(file)))
+                return;
+            rec.expiresAt = expiresAt;
+            write();
         },
         setSuspended(on, resumedAt) {
             if (released || !unlessGone(() => statSync(file)))
@@ -639,9 +656,9 @@ function weigh(opts, cls, { step, capacity = 0, signals }, live) {
  * is live or ahead and the step is above 0 (a command heavier than the budget runs alone, and a head-of-line waiter blocks
  * lighter ones behind it), and a refused one writes or refreshes its ticket. Without a `ticketId` (`tryAcquireLease`) it is admitted
  * only when it fits and no ticket counts as ahead, and writes none. Caller code (`warn`, `onEvent`) runs only after the mutex is released,
- * so a slow callback cannot outlive its staleness window.
+ * so a slow callback cannot outlive its staleness window. `holderId`, when set, names the holder it writes (the simulator and heavy holders of one command share it).
  */
-function attempt(opts, cls, meta, waitedMs, ticketId, blocked) {
+function attempt(opts, cls, meta, waitedMs, ticketId, blocked, holderId) {
     const snap = snapshot(opts, cls);
     const { level, capacity } = snap;
     const overridden = (opts.headroom ?? opts.level).overridden?.() === true;
@@ -721,7 +738,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked) {
                 if (ready && !behindGated && fits && (ticketId !== undefined || ahead.length === 0)) {
                     if (gated)
                         writeMark(opts.dir, "lastAdmit", nowMs);
-                    r = { kind: "admitted", handle: createHolder(opts, cls, meta, command, admission) };
+                    r = { kind: "admitted", handle: createHolder(opts, cls, meta, command, admission, holderId) };
                     try {
                         if (mine)
                             removeTicket(opts, cls, mine.id);
@@ -849,10 +866,10 @@ function liveOf(opts, cls) {
         return [];
     }
 }
-/** The heavy class's eligible tickets in admission order (high priority first, then `seq`), read without the mutex and without removing any (status deletes nothing); an I/O error reads as none. */
-function waitingOf(opts) {
+/** The eligible tickets of `cls` in admission order (high priority first, then `seq`), read without the mutex and without removing any (status deletes nothing); an I/O error reads as none. */
+function waitingOf(opts, cls) {
     try {
-        const waiting = scanTickets(opts, HEAVY, false).filter((t) => t.eligible).sort(byAdmission).map(({ seq, label, gated, ready, priority }) => ({ seq, label, gated, ...(ready !== undefined && { ready }), ...(priority && { priority }) }));
+        const waiting = scanTickets(opts, cls, false).filter((t) => t.eligible).sort(byAdmission).map(({ seq, label, gated, ready, priority }) => ({ seq, label, gated, ...(ready !== undefined && { ready }), ...(priority && { priority }) }));
         return waiting.length > 0 ? { waiting } : {};
     }
     catch {
@@ -874,7 +891,7 @@ const statusOf = (opts, cls, snap) => {
  */
 export async function acquireLease(opts, meta, wait = {}) {
     checkDetached(meta);
-    return acquire(opts, HEAVY, meta, wait, meta.detached?.id);
+    return meta.simulator ? acquireWithSimulator(opts, meta, wait) : acquire(opts, HEAVY, meta, wait, meta.detached?.id);
 }
 /**
  * `acquireLease` for one implementer session of an engine, from the machine-wide pool of the session row (`sessions/`,
@@ -887,10 +904,77 @@ export function acquireSessionLease(opts, meta, wait = {}) {
     // Rebuilt field by field, so a caller's `detached`, `gated` or `weight` can never reach the session class.
     return acquire(opts, SESSIONS, { command: meta.command, cwd: meta.cwd, ...(meta.label !== undefined && { label: meta.label }) }, wait);
 }
-async function acquire(opts, cls, meta, wait, id) {
+/** How long past the longest wait a detached simulator holder stays live while it waits for its heavy slot: the 60 s grace of hook mode. */
+const DETACHED_WAIT_GRACE_MS = 60_000;
+/**
+ * A simulator command's acquire: the simulator slot first, then a heavy slot, both under one holder id and one wait budget (`maxWaitMs`
+ * counts from the start across the two). The order is a total order on the classes, so a holder of either never waits on a holder that
+ * waits on it, and a command waiting for a heavy slot holds the simulator slot, so a second simulator command cannot pass it. A refusal
+ * from the simulator slot carries `slot: "simulator"`; one from the heavy slot gives the simulator slot back and names none. The id is the
+ * detached id, else the inherited holder's when that holder is live in either class (a nested call then borrows what its parent holds and
+ * takes only what it lacks), else a fresh one. A detached simulator holder is written to outlive the heavy wait and its expiry moves to the
+ * command's own once the heavy slot is taken. The simulator holder is not gated, suspendable or weighed: those belong to the heavy slot.
+ */
+async function acquireWithSimulator(opts, meta, wait) {
+    const now = opts.now ?? Date.now;
+    const startMs = now();
+    const { simulator: _simulator, ...heavyMeta } = meta;
+    const inherited = opts.inheritedHolderId;
+    const holderId = meta.detached?.id ?? (inherited && [HEAVY, SIMULATOR].some((cls) => liveOf(opts, cls).some((h) => h.id === inherited)) ? inherited : `${process.pid}-${randomBytes(4).toString("hex")}`);
+    const { detached } = meta;
+    const deadline = () => Math.min(startMs + (wait.maxWaitMs ?? Infinity) + DETACHED_WAIT_GRACE_MS, now() + DETACHED_TTL_MAX_MS);
+    const simMeta = {
+        command: meta.command,
+        cwd: meta.cwd,
+        ...(meta.label !== undefined && { label: meta.label }),
+        ...(meta.priority !== undefined && { priority: meta.priority }),
+        ...(detached && { detached: { id: detached.id, sessionPid: detached.sessionPid, get expiresAt() { return deadline(); } } }),
+    };
+    const simulator = await acquire(opts, SIMULATOR, simMeta, { ...wait, onWait: wait.onWait && ((s) => wait.onWait({ ...s, slot: "simulator" })) }, detached?.id, { startMs, holderId });
+    if (!("leased" in simulator))
+        return { ...simulator, slot: "simulator" };
+    if (!simulator.leased)
+        return simulator;
+    let heavy;
+    try {
+        heavy = await acquire(opts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId });
+    }
+    finally {
+        if (!heavy || !("leased" in heavy))
+            simulator.release();
+    }
+    if (!("leased" in heavy))
+        return heavy;
+    if (detached)
+        simulator.setExpiresAt?.(detached.expiresAt);
+    let released = false;
+    return {
+        id: heavy.id,
+        leased: heavy.leased,
+        admission: { ...heavy.admission, simulator: { live: simulator.admission.live, capacity: simulator.admission.capacity } },
+        childEnv: () => heavy.childEnv(),
+        setChildPid(pid, pgid) {
+            simulator.setChildPid(pid);
+            heavy.setChildPid(pid, pgid);
+        },
+        ...(heavy.setSuspended && { setSuspended: (on, resumedAt) => heavy.setSuspended(on, resumedAt) }),
+        release(outcome) {
+            if (released)
+                return;
+            released = true;
+            try {
+                heavy.release(outcome);
+            }
+            finally {
+                simulator.release(outcome);
+            }
+        },
+    };
+}
+async function acquire(opts, cls, meta, wait, id, from = {}) {
     const ticketId = id ?? `${process.pid}-${randomBytes(4).toString("hex")}`;
     try {
-        return await pollForLease(opts, cls, meta, wait, ticketId);
+        return await pollForLease(opts, cls, meta, wait, ticketId, from);
     }
     finally {
         try {
@@ -901,14 +985,14 @@ async function acquire(opts, cls, meta, wait, id) {
         }
     }
 }
-async function pollForLease(opts, cls, meta, wait, ticketId) {
+async function pollForLease(opts, cls, meta, wait, ticketId, from) {
     const { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pollMs = POLL_MS } = opts;
-    const start = now();
+    const start = from.startMs ?? now();
     let busySince;
     const blocked = new BlockedTracker();
     for (;;) {
         const waitedMs = now() - start;
-        const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked);
+        const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked, from.holderId);
         if (r.kind === "admitted")
             return r.handle;
         busySince = r.kind === "busy" ? (busySince ?? now()) : undefined;
@@ -942,33 +1026,42 @@ async function pollForLease(opts, cls, meta, wait, ticketId) {
 }
 /**
  * Releases a detached holder by id from any process; idempotent. Returns whether a holder file was removed, and emits
- * one `release` event with `heldMs` only then. It removes only a valid detached record (one with `expiresAt`): a
+ * one `release` event with `heldMs` for each class it removed one from (heavy, then simulator, the reverse of the order a simulator command takes
+ * them). It removes only a valid detached record (one with `expiresAt`): a
  * wrapper's own holder and a corrupt file are left to their owner and the reaper. An id that is not 1 to 160 of
  * `[A-Za-z0-9_-]` names no holder, and a holders or lease directory that breaks the directory rule (a symlink, or
- * another user's) is not read, so neither can reach a file outside `holders/`.
+ * another user's) is not read, so neither can reach a file outside `holders/` or `simulator/`.
  */
 export function releaseHolder(opts, id) {
     if (!HOLDER_ID.test(id))
         return false;
-    const dir = join(opts.dir, HEAVY.holders);
     const ownDir = (d) => {
         const st = unlessGone(() => lstatSync(d));
         return st !== undefined && isOwnDir(st);
     };
-    if (!ownDir(opts.dir) || !ownDir(dir))
-        return false;
-    const file = join(dir, `${id}.json`);
-    const text = unlessGone(() => readOwnFile(file))?.text;
-    const rec = text === undefined ? null : parseHolder(text);
-    if (rec?.expiresAt === undefined || unlessGone(() => (unlinkSync(file), true)) === undefined)
-        return false;
-    emit(opts, HEAVY, { type: "release", id, heldMs: (opts.now ?? Date.now)() - rec.startedAt });
-    return true;
+    const remove = (cls) => {
+        const dir = join(opts.dir, cls.holders);
+        if (!ownDir(opts.dir) || !ownDir(dir))
+            return false;
+        const file = join(dir, `${id}.json`);
+        const text = unlessGone(() => readOwnFile(file))?.text;
+        const rec = text === undefined ? null : parseHolder(text);
+        if (rec?.expiresAt === undefined || unlessGone(() => (unlinkSync(file), true)) === undefined)
+            return false;
+        emit(opts, cls, { type: "release", id, heldMs: (opts.now ?? Date.now)() - rec.startedAt });
+        return true;
+    };
+    return [HEAVY, SIMULATOR].map(remove).some(Boolean);
 }
 /** Read-only: creates nothing, reaps nothing. Reports no live holders when the directory cannot be read. */
 export function leaseStatus(opts) {
     const snap = snapshot(opts, HEAVY);
-    return { ...statusOf(opts, HEAVY, snap), ...waitingOf(opts), sessions: { capacity: SESSIONS.capacity(snap.step, SESSIONS.ceiling(opts)), live: liveOf(opts, SESSIONS) } };
+    return {
+        ...statusOf(opts, HEAVY, snap),
+        ...waitingOf(opts, HEAVY),
+        sessions: { capacity: SESSIONS.capacity(snap.step, SESSIONS.ceiling(opts)), live: liveOf(opts, SESSIONS) },
+        simulator: { capacity: SIMULATOR.capacity(snap.step, SIMULATOR.ceiling(opts)), live: liveOf(opts, SIMULATOR), ...waitingOf(opts, SIMULATOR) },
+    };
 }
 /**
  * Production wiring: the real lease directory, the engine's own sampler and policy, and the `events.jsonl` sink. Creates nothing on disk.

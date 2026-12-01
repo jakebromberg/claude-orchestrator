@@ -69,20 +69,27 @@ export interface LeaseCliDeps {
     };
 }
 export declare function parseLeaseArgs(argv: string[]): LeaseArgs;
-/** What `status` prints: the heavy class's level, capacity, live holders, waiting tickets, weights and the memory the lease does not own. */
+/** A live holder as `status` prints it. */
+type HolderView = {
+    pid: number;
+    command: string;
+    ageSec: number;
+    override?: true;
+    suspended?: true;
+    priority?: "high";
+};
+/** What `status` prints: the heavy class's level, capacity, live holders, waiting tickets, weights and the memory the lease does not own, and the simulator slot's capacity, holders and waiting tickets. */
 export interface StatusView {
     level: LeaseStatus["level"];
     capacity: number;
-    live: {
-        pid: number;
-        command: string;
-        ageSec: number;
-        override?: true;
-        suspended?: true;
-        priority?: "high";
-    }[];
+    live: HolderView[];
     waiting?: NonNullable<LeaseStatus["waiting"]>;
     weights?: NonNullable<LeaseStatus["weights"]>;
+    simulator?: {
+        capacity: number;
+        live: HolderView[];
+        waiting?: NonNullable<LeaseStatus["waiting"]>;
+    };
     unowned?: UnownedMemory;
 }
 /** Reads the lease into the shape `status` prints; throws what `leaseOptions` or `leaseStatus` throws. */
@@ -99,3 +106,4 @@ export declare function cliLeaseDeps(err: (line: string) => void, base?: {
     env?: NodeJS.ProcessEnv;
     level?: PressureSampler;
 }): LeaseCliDeps;
+export {};

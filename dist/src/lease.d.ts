@@ -79,7 +79,7 @@ export type LeaseEvent = ({
     reason: string;
 }) & {
     /** The holder class the event is about; absent in a record an older writer wrote, which means `heavy`. */
-    class?: "heavy" | "sessions";
+    class?: "heavy" | "sessions" | "simulator";
 };
 /** Cumulative CPU tick counters over all cores. */
 export interface CpuTicks {
@@ -147,6 +147,12 @@ export interface HolderMeta {
     priority?: LeasePriority;
     /** Heavy class only: the bytes of memory the command is expected to use. Absent, or not a positive number, takes the unmatched weight (`usable / heavyCeiling`). Ignored while the machine's memory is unknown. */
     weight?: number;
+    /**
+     * `acquireLease` only: the command runs tests or apps on an iOS simulator, so it takes the simulator slot (one at a time, FIFO with the same priority
+     * rule) and then its heavy slot, both under one holder id, with one wait budget across the two. Only `command`, `label`, `cwd`, `priority` and `detached`
+     * reach the simulator class; `gated`, `suspendable` and `weight` belong to the heavy slot. `tryAcquireLease` ignores it.
+     */
+    simulator?: true;
 }
 interface HolderRecord {
     id: string;
@@ -203,14 +209,22 @@ export interface LeaseStatus {
         live: HolderInfo[];
     };
     /** Set by `leaseStatus` only, and only while a heavy ticket waits: the eligible tickets in admission order (high priority first, then `seq`). `ready` is absent on a ticket from a build that predates it, and `priority` on a normal one. */
-    waiting?: {
-        seq: number;
-        label: string;
-        gated: boolean;
-        ready?: boolean;
-        priority?: "high";
-    }[];
+    waiting?: WaitingTicket[];
+    /** Set by `leaseStatus` only: the simulator slot's capacity at the same reading, its live holders, and (only while a simulator ticket waits) its eligible tickets in admission order. */
+    simulator?: {
+        capacity: number;
+        live: HolderInfo[];
+        waiting?: WaitingTicket[];
+    };
 }
+/** A waiting ticket as `leaseStatus` reports it. */
+export type WaitingTicket = {
+    seq: number;
+    label: string;
+    gated: boolean;
+    ready?: boolean;
+    priority?: "high";
+};
 /**
  * A holder stays live only while this process's event loop runs its 30 s heartbeat, or while a child PID recorded
  * through `setChildPid` is alive. A caller that blocks the event loop for 90 s (`execSync`, `spawnSync`) without
@@ -220,7 +234,10 @@ export interface LeaseHandle {
     /** `null` for an unleased (fail-open) handle. */
     id: string | null;
     leased: boolean;
-    /** `live` counts this holder. `weights` is set in weight mode: this holder's bytes, with `used` counting it. */
+    /**
+     * `live` counts this holder. `weights` is set in weight mode: this holder's bytes, with `used` counting it. `simulator` is set when the command
+     * also took the simulator slot: that class's live holders counting this one, and its capacity.
+     */
     admission: {
         waitedMs: number;
         level: PressureLevel;
@@ -229,6 +246,10 @@ export interface LeaseHandle {
         override?: true;
         weights?: Weights & {
             weight: number;
+        };
+        simulator?: {
+            live: number;
+            capacity: number;
         };
     };
     /** Env for the child command; the holder id is never put in `process.env`. */
@@ -249,7 +270,10 @@ export interface LeaseRefusal {
     refused: "max-wait" | "stopped" | "disk-full";
     waitedMs: number;
     level: PressureLevel;
+    /** The live holders of the class that refused. */
     live: number;
+    /** `"simulator"` when the simulator slot refused (`live` counts its holders); absent when the heavy slot did. */
+    slot?: "simulator";
     /** The out-of-space error code of a `disk-full` refusal. */
     code?: string;
 }
@@ -312,19 +336,22 @@ export type SessionMeta = Pick<HolderMeta, "command" | "label" | "cwd">;
  * acquire, and it sees the session holders and capacity. Interactive sessions take no slot.
  */
 export declare function acquireSessionLease(opts: LeaseOptions, meta: SessionMeta, wait?: LeaseWait): Promise<LeaseHandle | LeaseRefusal>;
+/** `onWait`'s `slot` is `"simulator"` while the command waits for the simulator slot, and absent while it waits for a heavy one; `status` is then that class's. */
 type LeaseWait = {
     maxWaitMs?: number;
     onWait?(s: LeaseStatus & {
         waitedMs: number;
+        slot?: "simulator";
     }): void;
     stopWhen?(s: LeaseStatus): boolean;
 };
 /**
  * Releases a detached holder by id from any process; idempotent. Returns whether a holder file was removed, and emits
- * one `release` event with `heldMs` only then. It removes only a valid detached record (one with `expiresAt`): a
+ * one `release` event with `heldMs` for each class it removed one from (heavy, then simulator, the reverse of the order a simulator command takes
+ * them). It removes only a valid detached record (one with `expiresAt`): a
  * wrapper's own holder and a corrupt file are left to their owner and the reaper. An id that is not 1 to 160 of
  * `[A-Za-z0-9_-]` names no holder, and a holders or lease directory that breaks the directory rule (a symlink, or
- * another user's) is not read, so neither can reach a file outside `holders/`.
+ * another user's) is not read, so neither can reach a file outside `holders/` or `simulator/`.
  */
 export declare function releaseHolder(opts: LeaseOptions, id: string): boolean;
 /** Read-only: creates nothing, reaps nothing. Reports no live holders when the directory cannot be read. */
