@@ -13,6 +13,10 @@
  * `}`, with no quote, heredoc or comment tracking. A segment is heavy when, after its leading words are stripped,
  * its command word (quotes and path removed) and the rest match an anchored pattern. With the default patterns,
  * everything is linear. It is not a shell parser: no expansion, aliases or functions.
+ *
+ * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorCommand`, same two rules):
+ * `xcodebuild` with a `test` or `test-without-building` action and a destination that names an iOS simulator (or a bare `id=`, taken as
+ * one) or `-sdk iphonesimulator`, a repo's iOS test wrapper script (`scripts/ios-unit-tests.sh`), or `simctl boot`; a `platform=macOS` destination is not one.
  */
 
 import { homedir } from "node:os";
@@ -36,6 +40,10 @@ const GAP = "([^A-Za-z0-9]|\\\\[tnr])+";
 /** What may follow a command word in the hook JSON: the pre-filter's counterpart of the matcher's `(?![\w./-])`. */
 const END = "([^A-Za-z0-9_./-]|$)";
 
+/** A repo's own iOS test wrapper script, alone or run by a shell. */
+const IOS_TEST_SCRIPT = "(?:(?:ba|z)?sh )?scripts/ios-unit-tests\\.sh";
+const SIMCTL_BOOT = "(?:xcrun )?simctl boot";
+
 /**
  * `[word, pattern]`: `word` is an ERE found in every command `pattern` matches; the printed shell pre-filter greps the hook
  * JSON for it. A space in a word stands for any whitespace or quote run, since JSON writes a tab as `\t` and a continuation as `\\\n`.
@@ -55,6 +63,8 @@ const DEFAULT_PATTERNS: readonly (readonly [word: string, pattern: string])[] = 
   ["pip3? install", "pip3? install"],
   ["uv (sync|pip)", "uv (?:sync|pip install)"],
   ["xcodebuild", "(?:xcrun )?xcodebuild"],
+  [`scripts/ios-unit-tests\\.sh${END}`, IOS_TEST_SCRIPT],
+  [`simctl boot${END}`, SIMCTL_BOOT],
   ["swift (build|test)", "(?:xcrun )?swift (?:build|test)"],
   ["cargo (build|test|check|clippy)", "cargo (?:build|test|check|clippy)"],
   [`gradlew${END}`, "gradlew"],
@@ -113,15 +123,65 @@ const isRegex = (source: string): boolean => {
  * ignored; every pattern is anchored at the command word and followed by an end boundary (not `\w`, `.`, `/` or `-`).
  */
 export function isHeavyCommand(command: string, extraPatterns: readonly string[] = [], heavyQueueShim: () => boolean = () => false): boolean {
-  if (CLI.test(command) || (HEAVY_QUEUE_RUN.test(command) && heavyQueueShim())) return false;
+  if (namesLeaseCli(command, heavyQueueShim)) return false;
   const patterns = [...DEFAULT_PATTERNS.map(([, p]) => p), ...extraPatterns.filter(isRegex)];
   const heavy = new RegExp(`(?:${patterns.map((p) => `(?:${p})`).join("|")})(?![\\w./-])`, "y");
-  const parts = command.replace(/\\\n/g, " ").split(SEPARATOR);
-  return parts.some((segment, i) => i % 2 === 0 && isHeavySegment(segment, heavy, parts[i - 1]));
+  return anySegment(command, (text, from) => {
+    heavy.lastIndex = from;
+    return heavy.test(text);
+  });
 }
 
+/** Whether `command` mentions this CLI, or `heavy-queue run` while `heavyQueueShim()` says the shim is installed: such a command takes no slot from the hook, since the CLI takes its own. */
+const namesLeaseCli = (command: string, heavyQueueShim: () => boolean): boolean => CLI.test(command) || (HEAVY_QUEUE_RUN.test(command) && heavyQueueShim());
+
+/** Whether `matches` accepts the command word, tried from its start and after each `/` in it, of some segment of the raw split. */
+function anySegment(command: string, matches: SegmentMatch): boolean {
+  const parts = command.replace(/\\\n/g, " ").split(SEPARATOR);
+  return parts.some((segment, i) => i % 2 === 0 && segmentMatches(segment, matches, parts[i - 1]));
+}
+
+/** Tests the segment's text, from the command word at `from` (the whole rest of the segment, its whitespace as single spaces and a quoted token without its quotes). */
+type SegmentMatch = (text: string, from: number) => boolean;
+
+const SIMULATOR_COMMANDS = new RegExp(`(?:${IOS_TEST_SCRIPT}|${SIMCTL_BOOT})(?![\\w./-])`, "y");
+const XCODEBUILD = /(?:xcrun )?xcodebuild(?= |$)/y;
+/** The longest destination value read, so a run of `-destination` words costs a bounded slice each. */
+const DESTINATION_MAX = 200;
+
+/** Whether some `-destination` value of `args` names an iOS simulator (`iOS Simulator` anywhere in it, or a bare `id=` first) and no `platform=macOS`. A quoted value ends at its quote; an unquoted one at the next option, since an argv joined with spaces has lost its quotes. */
+function destinationNamesSimulator(args: string): boolean {
+  for (const m of args.matchAll(/ -destination(?=[= ])/g)) {
+    const from = m.index + m[0].length + 1;
+    const raw = args.slice(from, from + DESTINATION_MAX);
+    const quote = /^['"]/.exec(raw)?.[0];
+    const end = quote ? raw.indexOf(quote, 1) : raw.search(/ -[A-Za-z]/);
+    const value = raw.slice(quote ? 1 : 0, end < 0 ? undefined : end);
+    if (/platform=macOS/i.test(value)) continue;
+    if (/OS[\s\\]+Simulator/i.test(value) || value.startsWith("id=")) return true;
+  }
+  return false;
+}
+
+/** Whether the arguments after `xcodebuild` run tests on a simulator: a `test` or `test-without-building` action, and a simulator destination or `-sdk iphonesimulator`. */
+const xcodebuildOnSimulator = (args: string): boolean => /(?: |^)test(?:-without-building)?(?= |$)/.test(args) && (/ -sdk[= ]iphonesimulator/.test(args) || destinationNamesSimulator(args));
+
+const matchesSimulator: SegmentMatch = (text, from) => {
+  SIMULATOR_COMMANDS.lastIndex = from;
+  if (SIMULATOR_COMMANDS.test(text)) return true;
+  XCODEBUILD.lastIndex = from;
+  const xcodebuild = XCODEBUILD.exec(text);
+  return xcodebuild !== null && xcodebuildOnSimulator(text.slice(from + xcodebuild[0].length));
+};
+
+/** Whether `command` runs tests or apps on an iOS simulator, whatever else it names: a `claude-orchestrator-lease` mention does not hide it (`runLeased` classifies the command it was given). Errs toward a match. */
+export const runsOnSimulator = (command: string): boolean => anySegment(command, matchesSimulator);
+
+/** `runsOnSimulator` under the hook's exclusions, the same as `isHeavyCommand`'s: a command that names this CLI, or `heavy-queue run` while the shim is installed, is not one. */
+export const isSimulatorCommand = (command: string, heavyQueueShim: () => boolean = () => false): boolean => !namesLeaseCli(command, heavyQueueShim) && runsOnSimulator(command);
+
 /**
- * Strips the segment's leading words one whitespace token at a time, then tests the command word and the rest. A
+ * Strips the segment's leading words one whitespace token at a time, then tests the command word and the rest with `matches`. A
  * command word that fails is stripped too when it looks like the tail of a word split at a separator inside it: glued
  * to the `)`, `}` or backtick before the segment (`PYTHONPATH=$(pwd)/src pytest`), or holding an odd number of a quote
  * character (`FOO="a;b" npm test`). The heuristic can still make some prose heavy, which costs only a wait. In a
@@ -129,7 +189,7 @@ export function isHeavyCommand(command: string, extraPatterns: readonly string[]
  * by scanning once to the token that closes it; a multi-word value split at `;`, `|`, `&`, a newline, `(` or `{` still
  * hides the command, since the scan runs only after `)`, `}` or a backtick.
  */
-function isHeavySegment(segment: string, heavy: RegExp, after = ""): boolean {
+function segmentMatches(segment: string, matches: SegmentMatch, after = ""): boolean {
   const follows = /[)}`]/.test(after);
   // A tail that is only punctuation (`): make …`, `), make …`) is prose, not the rest of a word.
   const glued = follows && /^\S/.test(segment) && !/^[,.;:!?]+\s/.test(segment);
@@ -170,8 +230,7 @@ function isHeavySegment(segment: string, heavy: RegExp, after = ""): boolean {
     const text = [name, ...tokens.slice(i + 1).map((t) => t.replace(/^(["'])([^\s'"]+)\1$/, "$2"))].join(" ");
     // From the command word's start, then after each `/` in it (`./scripts/test.sh`, `.venv/bin/pytest`).
     for (let k = 0; k >= 0; k = name.indexOf("/", k) + 1 || -1) {
-      heavy.lastIndex = k;
-      if (heavy.test(text)) return true;
+      if (matches(text, k)) return true;
     }
     // At most one strip and one scan per segment, so each segment is tested at most three times and the work stays linear.
     if (!stripped && ((i === 0 && glued) || oddQuote(tokens[i]!))) {
@@ -286,7 +345,8 @@ async function handleEvent(stdin: string, io: HookIo): Promise<void> {
   const detached = { id, sessionPid, get expiresAt() { return now() + timeoutMs + GRACE_MS; } };
   const command = String(input.tool_input!.command);
   const weight = weightFor(command, cwd, env, () => {});
-  const got = await acquireLease(opts, { command, cwd, detached, ...(weight !== undefined && { weight }) }, { maxWaitMs: WAIT_MS });
+  const simulator = isSimulatorCommand(command, () => isHeavyQueueShim(io.heavyQueuePath ?? defaultHeavyQueuePath()));
+  const got = await acquireLease(opts, { command, cwd, detached, ...(weight !== undefined && { weight }), ...(simulator && { simulator: true as const }) }, { maxWaitMs: WAIT_MS });
   if (!("leased" in got)) io.out(decision({ permissionDecision: "deny", permissionDecisionReason: formatRefusal(got, leaseStatus(opts)) }));
   else if (got.leased) io.out(decision({ additionalContext: formatAdmitted(got.admission) }));
 }

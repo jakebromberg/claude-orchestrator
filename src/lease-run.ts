@@ -11,8 +11,9 @@ import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import type { PressureSampler } from "./memory-pressure.js";
 import { describeBoundedFailure } from "./bounded-failure.js";
+import { runsOnSimulator } from "./lease-hook.js";
 import { weightFor } from "./lease-weights.js";
-import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT_MS, resumeOldest, SUSPEND_MIN_RUN_MS, suspendNewest, type LeaseOptions, type LeasePriority, type LeaseStatus } from "./lease.js";
+import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT_MS, resumeOldest, SUSPEND_MIN_RUN_MS, suspendNewest, type HolderInfo, type LeaseOptions, type LeasePriority, type LeaseStatus } from "./lease.js";
 import { formatAdmitted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
 import { psAncestors, runsTool, signalGroup, XCODE_TOOLS } from "./ps.js";
 import { sampleUnowned, type UnownedMemory } from "./unowned-memory.js";
@@ -146,22 +147,28 @@ function ancestorHookSlot(opts: LeaseOptions, d: LeaseCliDeps): string | undefin
   }
 }
 
-/** What `status` prints: the heavy class's level, capacity, live holders, waiting tickets, weights and the memory the lease does not own. */
+/** A live holder as `status` prints it. */
+type HolderView = { pid: number; command: string; ageSec: number; override?: true; suspended?: true; priority?: "high" };
+
+/** What `status` prints: the heavy class's level, capacity, live holders, waiting tickets, weights and the memory the lease does not own, and the simulator slot's capacity, holders and waiting tickets. */
 export interface StatusView {
   level: LeaseStatus["level"];
   capacity: number;
-  live: { pid: number; command: string; ageSec: number; override?: true; suspended?: true; priority?: "high" }[];
+  live: HolderView[];
   waiting?: NonNullable<LeaseStatus["waiting"]>;
   weights?: NonNullable<LeaseStatus["weights"]>;
+  simulator?: { capacity: number; live: HolderView[]; waiting?: NonNullable<LeaseStatus["waiting"]> };
   unowned?: UnownedMemory;
 }
 
+const holderView = (h: HolderInfo): HolderView => ({ pid: h.pid, command: h.command, ageSec: h.ageSec, ...(h.override && { override: true as const }), ...(h.suspended && { suspended: true as const }), ...(h.priority && { priority: h.priority }) });
+
 /** Reads the lease into the shape `status` prints; throws what `leaseOptions` or `leaseStatus` throws. */
 export function statusView(d: Pick<LeaseCliDeps, "leaseStatus" | "unowned">, opts: LeaseOptions): StatusView {
-  const { level, capacity, live, weights, sessions, waiting } = d.leaseStatus(opts);
+  const { level, capacity, live, weights, sessions, waiting, simulator } = d.leaseStatus(opts);
   const unowned = d.unowned?.(opts, (sessions?.live ?? []).map((h) => h.pid), live.flatMap((h) => h.childPid ?? (h.expiresAt !== undefined ? h.pid : [])));
-  const holders = live.map((h) => ({ pid: h.pid, command: h.command, ageSec: h.ageSec, ...(h.override && { override: true as const }), ...(h.suspended && { suspended: true as const }), ...(h.priority && { priority: h.priority }) }));
-  return { level, capacity, live: holders, ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(unowned && { unowned }) };
+  const slot = simulator && { capacity: simulator.capacity, live: simulator.live.map(holderView), ...(simulator.waiting?.length && { waiting: simulator.waiting }) };
+  return { level, capacity, live: live.map(holderView), ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(slot && { simulator: slot }), ...(unowned && { unowned }) };
 }
 
 export function runStatus(d: LeaseCliDeps): number {
@@ -232,9 +239,11 @@ export async function runLeased(args: RunArgs, d: LeaseCliDeps): Promise<number>
   // A hook slot the session already holds is borrowed through `inheritedHolderId`, never waited for a second time.
   const hookSlot = opts.inheritedHolderId || ownHolder ? undefined : ancestorHookSlot(opts, d);
   const weight = weightFor(command, d.cwd, d.env, d.err);
-  const got = await d.acquire(hookSlot ? { ...opts, inheritedHolderId: hookSlot } : opts, { command, label: args.label, cwd: d.cwd, gated: args.gated, suspendable: suspendable || undefined, ...(high && { priority: "high" as const }), ...(weight !== undefined && { weight }) }, {
+  // Classified from the command it was given, even one that names this CLI: the wrapper takes the slot for the command it runs.
+  const simulator = runsOnSimulator(command);
+  const got = await d.acquire(hookSlot ? { ...opts, inheritedHolderId: hookSlot } : opts, { command, label: args.label, cwd: d.cwd, gated: args.gated, suspendable: suspendable || undefined, ...(high && { priority: "high" as const }), ...(weight !== undefined && { weight }), ...(simulator && { simulator: true as const }) }, {
     maxWaitMs,
-    onWait: throttledProgress((s) => d.err(`lease: waiting ${seconds(s.waitedMs)}s for a slot (pressure=${s.level}, ${s.live.length}/${s.capacity} live)`), { skipFirst: true }),
+    onWait: throttledProgress((s) => d.err(`lease: waiting ${seconds(s.waitedMs)}s for ${s.slot === "simulator" ? "the simulator slot" : "a slot"} (pressure=${s.level}, ${s.live.length}/${s.capacity} live)`), { skipFirst: true }),
   });
   if (!("leased" in got)) {
     unhook();
