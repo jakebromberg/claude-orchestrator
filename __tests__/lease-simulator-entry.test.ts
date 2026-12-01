@@ -216,7 +216,9 @@ describe("runLeased", () => {
       const signals = Object.assign(new EventEmitter(), { pid: 999, kill: vi.fn() });
       const d = deps({ leaseOptions: () => one.opts(), acquire: acquireLease, leaseStatus: (o) => leaseStatus(o), signals });
       const done = runLeased({ kind: "run", argv: ["scripts/ios-unit-tests.sh", "LOG"], maxWaitSec: 3600 }, d);
-      await vi.waitFor(() => expect(existsSync(join(one.dir, "simulator")) && readdirSync(join(one.dir, "simulator")).length).toBe(1));
+      // Waiting for the heavy slot: it holds the simulator holder and has slept once.
+      await vi.waitFor(() => expect(one.clock.sleeps.length).toBeGreaterThan(0));
+      expect(readdirSync(join(one.dir, "simulator"))).toHaveLength(1);
       signals.emit("SIGTERM");
       // Synchronously: the re-raised default action kills the process before anything async runs.
       expect(signals.kill).toHaveBeenCalledWith(999, "SIGTERM");

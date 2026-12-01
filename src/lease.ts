@@ -225,6 +225,8 @@ interface HolderRecord {
   claimedAt?: number;
   /** Bytes; absent means the unmatched weight. */
   weight?: number;
+  /** A simulator holder only: the heavy holder its command runs under (the inherited `CO_LEASE_HOLDER`), whose heavy slot a command under this holder's id borrows. */
+  parent?: string;
 }
 
 /** A live holder as `leaseStatus` reports it. */
@@ -415,7 +417,7 @@ function parseHolder(text: string): HolderRecord | null {
   try {
     const { priority, ...rec } = JSON.parse(text) ?? {};
     // A `priority` that is not the string "high" reads as absent, as on a ticket.
-    return isPid(rec?.pid) && (rec.childPid === undefined || isPid(rec.childPid)) && typeof rec.startedAt === "number" && (rec.expiresAt === undefined || Number.isFinite(rec.expiresAt)) ? { ...rec, weight: positive(rec.weight), resumedAt: positive(rec.resumedAt), claimedAt: positive(rec.claimedAt), ...(priority === "high" && { priority }) } : null;
+    return isPid(rec?.pid) && (rec.childPid === undefined || isPid(rec.childPid)) && typeof rec.startedAt === "number" && (rec.expiresAt === undefined || Number.isFinite(rec.expiresAt)) ? { ...rec, weight: positive(rec.weight), resumedAt: positive(rec.resumedAt), claimedAt: positive(rec.claimedAt), ...(priority === "high" && { priority }), parent: typeof rec.parent === "string" ? rec.parent : undefined } : null;
   } catch {
     return null;
   }
@@ -464,6 +466,8 @@ interface Ticket {
   weight?: number;
   /** Written only by a high waiter; a ticket from a build that predates it, and one whose value is anything but `"high"`, is normal. */
   priority?: "high";
+  /** A simulator ticket only: its owner already holds (or borrows) a heavy slot, so a simulator holder that is still waiting for heavy yields to it. */
+  holdsHeavy?: true;
   /** Whether the owner's last refused poll fit the budget (`attempt()`'s `fits`): the owner's own answer, since the reserve it was judged against comes from the owner's environment. Logged and read only for `blocked` events. */
   fits?: boolean;
   /** How long the owner had waited at its last poll, on its own clock. */
@@ -480,7 +484,7 @@ function parseTicket(text: string): Ticket | null {
     if (!(Number.isFinite(t?.seq) && typeof t.id === "string" && isPid(t.pid))) return null;
     // A field of the wrong type reads as absent, so such a ticket counts instead of comparing as a string.
     const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
-    return { ...t, capacity: num(t.capacity), ceiling: num(t.ceiling), ready: typeof t.ready === "boolean" ? t.ready : undefined, override: t.override === true, weight: positive(t.weight), priority: t.priority === "high" ? "high" : undefined, fits: typeof t.fits === "boolean" ? t.fits : undefined, waitedMs: num(t.waitedMs) };
+    return { ...t, capacity: num(t.capacity), ceiling: num(t.ceiling), ready: typeof t.ready === "boolean" ? t.ready : undefined, override: t.override === true, weight: positive(t.weight), priority: t.priority === "high" ? "high" : undefined, holdsHeavy: t.holdsHeavy === true ? true : undefined, fits: typeof t.fits === "boolean" ? t.fits : undefined, waitedMs: num(t.waitedMs) };
   } catch {
     return null;
   }
@@ -807,7 +811,7 @@ function recordedCommand({ command, label }: HolderMeta): string {
   return (cut ? `${command.slice(0, cut.index + cut[0].length)}…` : command).slice(0, COMMAND_MAX);
 }
 
-function createHolder(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, command: string, admission: LeaseHandle["admission"], holderId?: string): HolderHandle {
+function createHolder(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, command: string, admission: LeaseHandle["admission"], holderId?: string, parent?: string): HolderHandle {
   const now = opts.now ?? Date.now;
   const { detached } = meta;
   const id = holderId ?? detached?.id ?? `${process.pid}-${randomBytes(4).toString("hex")}`;
@@ -817,6 +821,7 @@ function createHolder(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, com
   if (admission.override) rec.override = true;
   if (meta.suspendable) rec.suspendable = true;
   if (meta.priority === "high") rec.priority = "high";
+  if (parent !== undefined) rec.parent = parent;
   if (positive(meta.weight) !== undefined) rec.weight = meta.weight;
   const write = (): void => writeFileAtomic(file, JSON.stringify(rec));
   write();
@@ -910,9 +915,9 @@ function weigh(opts: LeaseOptions, cls: LeaseClass, { step, capacity = 0, signal
  * is live or ahead and the step is above 0 (a command heavier than the budget runs alone, and a head-of-line waiter blocks
  * lighter ones behind it), and a refused one writes or refreshes its ticket. Without a `ticketId` (`tryAcquireLease`) it is admitted
  * only when it fits and no ticket counts as ahead, and writes none. Caller code (`warn`, `onEvent`) runs only after the mutex is released,
- * so a slow callback cannot outlive its staleness window. `holderId`, when set, names the holder it writes (the simulator and heavy holders of one command share it).
+ * so a slow callback cannot outlive its staleness window. `from` carries what the two acquires of a simulator command share: the id of the holder written, its `parent`, and whether its ticket `holdsHeavy`.
  */
-function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs: number, ticketId?: string, blocked?: BlockedTracker, holderId?: string): Attempt {
+function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs: number, ticketId?: string, blocked?: BlockedTracker, from?: Continuation): Attempt {
   const snap = snapshot(opts, cls);
   const { level, capacity } = snap;
   const overridden = (opts.headroom ?? opts.level).overridden?.() === true;
@@ -986,7 +991,7 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
         const ready = gate === undefined || !(gate.cpu || gate.spacing || gate.suspended) || (live.length === 0 && snap.step > 0);
         if (ready && !behindGated && fits && (ticketId !== undefined || ahead.length === 0)) {
           if (gated) writeMark(opts.dir, "lastAdmit", nowMs);
-          r = { kind: "admitted", handle: createHolder(opts, cls, meta, command, admission, holderId) };
+          r = { kind: "admitted", handle: createHolder(opts, cls, meta, command, admission, from?.holderId, from?.parent) };
           try {
             if (mine) removeTicket(opts, cls, mine.id);
           } catch {
@@ -994,7 +999,7 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
           }
         } else {
           if (ticketId !== undefined) {
-            writeTicket(opts, cls, { seq, id: ticketId, pid: process.pid, label: command, gated, capacity, ceiling: cls.ceiling(opts), ready: ready && !behindGated, fits, waitedMs, ...(meta.priority === "high" && { priority: "high" as const }), ...(overridden && { override: true }), ...(usable !== undefined && { weight: myWeight }) });
+            writeTicket(opts, cls, { seq, id: ticketId, pid: process.pid, label: command, gated, capacity, ceiling: cls.ceiling(opts), ready: ready && !behindGated, fits, waitedMs, ...(from?.holdsHeavy && { holdsHeavy: true as const }), ...(meta.priority === "high" && { priority: "high" as const }), ...(overridden && { override: true }), ...(usable !== undefined && { weight: myWeight }) });
             if (blocked) {
               // Logging only, so a throw here (the outer catch would read it as an I/O error and fail open) must never change the refusal.
               try {
@@ -1152,23 +1157,45 @@ export function acquireSessionLease(opts: LeaseOptions, meta: SessionMeta, wait:
 /** How long past the longest wait a detached simulator holder stays live while it waits for its heavy slot: the 60 s grace of hook mode. */
 const DETACHED_WAIT_GRACE_MS = 60_000;
 
+/** The heavy holder a simulator command runs under: the inherited id when it is live in the heavy class, else the `parent` that a live simulator holder of that id records when that parent is live there. */
+function heavyHolderOf(opts: LeaseOptions, inherited: string | undefined): string | undefined {
+  if (!inherited) return undefined;
+  const heavy = liveOf(opts, HEAVY);
+  if (heavy.some((h) => h.id === inherited)) return inherited;
+  const parent = liveOf(opts, SIMULATOR).find((h) => h.id === inherited)?.parent;
+  return parent !== undefined && heavy.some((h) => h.id === parent) ? parent : undefined;
+}
+
 /**
- * A simulator command's acquire: the simulator slot first, then a heavy slot, both under one holder id and one wait budget (`maxWaitMs`
- * counts from the start across the two). The order is a total order on the classes, so a holder of either never waits on a holder that
- * waits on it, and a command waiting for a heavy slot holds the simulator slot, so a second simulator command cannot pass it. A refusal
- * from the simulator slot carries `slot: "simulator"`; one from the heavy slot gives the simulator slot back and names none. The id is the
- * detached id, else the inherited holder's when that holder is live in either class (a nested call then borrows what its parent holds and
- * takes only what it lacks), else a fresh one. A detached simulator holder is written to outlive the heavy wait and its expiry moves to the
- * command's own once the heavy slot is taken. The simulator holder is not gated, suspendable or weighed: those belong to the heavy slot.
+ * A simulator command's acquire: the simulator slot first, then a heavy slot, one wait budget (`maxWaitMs` counts from the start across the
+ * two). A command waiting for a heavy slot holds the simulator slot, so a second simulator command cannot pass it. A refusal from the
+ * simulator slot carries `slot: "simulator"`; one from the heavy slot gives the simulator slot back and names none.
+ *
+ * Ids. A simulator holder always has an id of its own: the detached id, else a fresh one, except that a command whose inherited id is
+ * already a live simulator holder borrows it. A command that inherits a heavy holder's id (its parent holds heavy only) therefore waits
+ * for the slot like any other, writes `simulator/<fresh>.json` with `parent` set to the heavy holder, borrows the parent's heavy slot, and
+ * hands the fresh id to its children, which borrow both slots (heavy through `parent`). Siblings that inherit only the parent's id do not
+ * share a record, so one finishing cannot free the slot under another.
+ *
+ * Deadlock. The classes are not a total order for a command that already holds heavy (a nested call): it takes simulator after heavy,
+ * while an unrelated command takes simulator before heavy and may hold the slot while it waits for the heavy slot the parent fills. So
+ * the unrelated command, which has not started its command, yields: a simulator ticket marked `holdsHeavy` makes a simulator holder that
+ * is still waiting for heavy release the simulator slot and queue again (wound-wait), and the holder of heavy goes first.
+ *
+ * A detached simulator holder is written to outlive the heavy wait and its expiry moves to the command's own once the heavy slot is
+ * taken. A simulator class that fails open (an I/O error in its directory) does not skip the heavy slot. `wait.signal` aborting gives the
+ * simulator slot back at once. The simulator holder is not gated, suspendable or weighed: those belong to the heavy slot.
  */
 async function acquireWithSimulator(opts: LeaseOptions, meta: HolderMeta, wait: LeaseWait): Promise<LeaseHandle | LeaseRefusal> {
   const now = opts.now ?? Date.now;
   const startMs = now();
   const { simulator: _simulator, ...heavyMeta } = meta;
-  const inherited = opts.inheritedHolderId;
-  const holderId =
-    meta.detached?.id ?? (inherited && [HEAVY, SIMULATOR].some((cls) => liveOf(opts, cls).some((h) => h.id === inherited)) ? inherited : `${process.pid}-${randomBytes(4).toString("hex")}`);
   const { detached } = meta;
+  const inherited = opts.inheritedHolderId;
+  const heavyFrom = heavyHolderOf(opts, inherited);
+  const borrowsSimulator = inherited !== undefined && liveOf(opts, SIMULATOR).some((h) => h.id === inherited);
+  const holderId = detached?.id ?? (borrowsSimulator ? inherited : `${process.pid}-${randomBytes(4).toString("hex")}`);
+  const heavyOpts: LeaseOptions = { ...opts, inheritedHolderId: heavyFrom };
   const deadline = (): number => Math.min(startMs + (wait.maxWaitMs ?? Infinity) + DETACHED_WAIT_GRACE_MS, now() + DETACHED_TTL_MAX_MS);
   const simMeta: HolderMeta = {
     command: meta.command,
@@ -1177,44 +1204,73 @@ async function acquireWithSimulator(opts: LeaseOptions, meta: HolderMeta, wait: 
     ...(meta.priority !== undefined && { priority: meta.priority }),
     ...(detached && { detached: { id: detached.id, sessionPid: detached.sessionPid, get expiresAt() { return deadline(); } } }),
   };
-  const simulator = await acquire(opts, SIMULATOR, simMeta, { ...wait, onWait: wait.onWait && ((s) => wait.onWait!({ ...s, slot: "simulator" })) }, detached?.id, { startMs, holderId });
-  if (!("leased" in simulator)) return { ...simulator, slot: "simulator" };
-  if (!simulator.leased) return simulator;
-  let heavy: HolderHandle | LeaseRefusal | undefined;
+  const onSimulatorWait = wait.onWait && ((s: LeaseStatus & { waitedMs: number }) => wait.onWait!({ ...s, slot: "simulator" }));
+  let held: HolderHandle | undefined;
+  const onAbort = (): void => held?.release();
+  wait.signal?.addEventListener("abort", onAbort, { once: true });
   try {
-    heavy = await acquire(opts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId });
-  } finally {
-    if (!heavy || !("leased" in heavy)) simulator.release();
-  }
-  if (!("leased" in heavy)) return heavy;
-  if (detached) simulator.setExpiresAt?.(detached.expiresAt);
-  let released = false;
-  return {
-    id: heavy.id,
-    leased: heavy.leased,
-    admission: { ...heavy.admission, simulator: { live: simulator.admission.live, capacity: simulator.admission.capacity } },
-    childEnv: () => heavy.childEnv(),
-    setChildPid(pid, pgid) {
-      simulator.setChildPid(pid);
-      heavy.setChildPid(pid, pgid);
-    },
-    ...(heavy.setSuspended && { setSuspended: (on: boolean, resumedAt?: number) => heavy.setSuspended!(on, resumedAt) }),
-    release(outcome) {
-      if (released) return;
-      released = true;
+    for (;;) {
+      const simulator = await acquire(opts, SIMULATOR, simMeta, { ...wait, onWait: onSimulatorWait }, detached?.id, { startMs, holderId, ...(heavyFrom !== undefined && { parent: heavyFrom, holdsHeavy: true as const }) });
+      if (!("leased" in simulator)) return { ...simulator, slot: "simulator" };
+      // The simulator class failed open: the command still takes its heavy slot.
+      if (!simulator.leased) return await acquire(heavyOpts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId });
+      held = simulator;
+      let yielded = false;
+      const yieldWhen = heavyFrom !== undefined ? undefined : (): boolean => (yielded = simulatorWaiterHoldsHeavy(opts));
+      let heavy: HolderHandle | LeaseRefusal | undefined;
       try {
-        heavy.release(outcome);
+        heavy = await acquire(heavyOpts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId, yieldWhen });
       } finally {
-        simulator.release(outcome);
+        if (!heavy || !("leased" in heavy)) simulator.release();
       }
-    },
-  };
+      if (!("leased" in heavy)) {
+        if (yielded) continue;
+        return heavy;
+      }
+      if (detached) simulator.setExpiresAt?.(detached.expiresAt);
+      let released = false;
+      return {
+        id: simulator.id,
+        leased: true,
+        admission: { ...heavy.admission, simulator: { live: simulator.admission.live, capacity: simulator.admission.capacity } },
+        childEnv: () => simulator.childEnv(),
+        setChildPid(pid, pgid) {
+          simulator.setChildPid(pid);
+          heavy.setChildPid(pid, pgid);
+        },
+        ...(heavy.setSuspended && { setSuspended: (on: boolean, resumedAt?: number) => heavy.setSuspended!(on, resumedAt) }),
+        release(outcome) {
+          if (released) return;
+          released = true;
+          try {
+            heavy.release(outcome);
+          } finally {
+            simulator.release(outcome);
+          }
+        },
+      };
+    }
+  } finally {
+    wait.signal?.removeEventListener("abort", onAbort);
+  }
 }
 
-/** Where an acquire's clock starts and which id its holder takes, when the second slot of a simulator command continues the first one's. */
+/** Whether an eligible simulator ticket belongs to a command that already holds heavy; an I/O error reads as none. */
+function simulatorWaiterHoldsHeavy(opts: LeaseOptions): boolean {
+  try {
+    return scanTickets(opts, SIMULATOR, false).some((t) => t.eligible && t.holdsHeavy);
+  } catch {
+    return false;
+  }
+}
+
+/** What the two acquires of a simulator command share: where the clock starts, the id and `parent` its simulator holder is written with, whether its ticket `holdsHeavy`, and a test (`yieldWhen`) that ends a refused wait early with a `stopped` refusal and no event. */
 interface Continuation {
   startMs?: number;
   holderId?: string;
+  parent?: string;
+  holdsHeavy?: true;
+  yieldWhen?: () => boolean;
 }
 
 async function acquire(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, wait: LeaseWait, id?: string, from: Continuation = {}): Promise<HolderHandle | LeaseRefusal> {
@@ -1231,7 +1287,13 @@ async function acquire(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, wa
 }
 
 /** `onWait`'s `slot` is `"simulator"` while the command waits for the simulator slot, and absent while it waits for a heavy one; `status` is then that class's. */
-type LeaseWait = { maxWaitMs?: number; onWait?(s: LeaseStatus & { waitedMs: number; slot?: "simulator" }): void; stopWhen?(s: LeaseStatus): boolean };
+type LeaseWait = {
+  maxWaitMs?: number;
+  onWait?(s: LeaseStatus & { waitedMs: number; slot?: "simulator" }): void;
+  stopWhen?(s: LeaseStatus): boolean;
+  /** Aborting it ends the wait with a `stopped` refusal at the next poll, and gives back, at once and synchronously, the simulator slot a simulator command holds while it waits for its heavy slot. */
+  signal?: AbortSignal;
+};
 
 async function pollForLease(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, wait: LeaseWait, ticketId: string, from: Continuation): Promise<HolderHandle | LeaseRefusal> {
   const { now = Date.now, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)), pollMs = POLL_MS } = opts;
@@ -1240,8 +1302,14 @@ async function pollForLease(opts: LeaseOptions, cls: LeaseClass, meta: HolderMet
   const blocked = new BlockedTracker();
   for (;;) {
     const waitedMs = now() - start;
-    const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked, from.holderId);
+    if (wait.signal?.aborted) {
+      const { level } = snapshot(opts, cls);
+      emit(opts, cls, { type: "timeout", refused: "stopped", waitedMs, level });
+      return { refused: "stopped", waitedMs, level, live: 0 };
+    }
+    const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked, from);
     if (r.kind === "admitted") return r.handle;
+    if (r.kind === "full" && from.yieldWhen?.()) return { refused: "stopped", waitedMs, level: r.level, live: 0 };
     busySince = r.kind === "busy" ? (busySince ?? now()) : undefined;
     const code = r.kind === "error" ? diskFullCode(r.error) : undefined;
     if (code !== undefined) {
