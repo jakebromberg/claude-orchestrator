@@ -397,6 +397,14 @@ describe("simulator holder class", () => {
         plantHolder(l, id, { pid: 4242, expiresAt: l.clock.ms + 600_000 });
       }
     };
+    /** A planted ticket goes stale after 15 s of the fake clock; this plants it again on every sleep, as its waiter's own polls would. */
+    const keepFresh = (l: ScriptedLease, id: string, seq: number, extra: Record<string, unknown>): void => {
+      const before = l.clock.onSleep;
+      l.clock.onSleep = () => {
+        before();
+        plantTicket(l, id, seq, extra, { sub: "simulator-waiting" });
+      };
+    };
     const simAcquires = (l: ScriptedLease): number => l.events.filter((e) => e.type === "acquire" && e.class === "simulator").length;
 
     it("is never taken by a command that only borrowed the simulator slot, which has nothing to give back", { timeout: 10_000 }, async () => {
@@ -404,6 +412,7 @@ describe("simulator holder class", () => {
       heavyFull(one, ["x", "y"]);
       plantHolder(one, "fresh", { pid: 4242, parent: "gone" }, { sub: "simulator" });
       plantTicket(one, "nested", 5, { holdsHeavy: true }, { sub: "simulator-waiting" });
+      keepFresh(one, "nested", 5, { holdsHeavy: true });
       const r = await acquireLease(guarded(one, { inheritedHolderId: "fresh" }), sim, { maxWaitMs: 30_000 });
       expect(r).toMatchObject({ refused: "max-wait" });
       expect(r).not.toHaveProperty("slot");
@@ -443,6 +452,7 @@ describe("simulator holder class", () => {
       heavyFull(one, ["parent"]);
       // A waiter that holds heavy but is not ready, so it is no one's `ahead` and the yielder is admitted again at once.
       plantTicket(one, "nested", 5, { holdsHeavy: true, ready: false }, { sub: "simulator-waiting" });
+      keepFresh(one, "nested", 5, { holdsHeavy: true, ready: false });
       const stamps: number[] = [];
       const r = await acquireLease(guarded(one, { onEvent: (e) => { if (e.type === "acquire" && e.class === "simulator") stamps.push(one.clock.sleeps.length); } }), sim, { maxWaitMs: 30_000 });
       expect(r).toMatchObject({ refused: "max-wait" });
@@ -454,6 +464,7 @@ describe("simulator holder class", () => {
       const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
       heavyFull(one, ["parent"]);
       plantTicket(one, "nested", 5, { holdsHeavy: true, ready: false }, { sub: "simulator-waiting" });
+      keepFresh(one, "nested", 5, { holdsHeavy: true, ready: false });
       const start = one.clock.ms;
       const r = await acquireLease(guarded(one), sim, { maxWaitMs: 20_000 });
       expect(r).toMatchObject({ refused: "max-wait", slot: "simulator" });
@@ -468,7 +479,8 @@ describe("simulator holder class", () => {
       const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
       heavyFull(one, ["parent", "other"]);
       plantHolder(one, "w", { pid: 4242, expiresAt: one.clock.ms + 600_000 }, { sub: "simulator" });
-      plantTicket(one, "later", 99, { holdsHeavy: true }, { sub: "simulator-waiting" });
+      // Not ready, so it is no one's `ahead`: the command that yields is admitted again, and is seen to have yielded.
+      plantTicket(one, "later", 99, { holdsHeavy: true, ready: false }, { sub: "simulator-waiting" });
       let during: string[] | undefined;
       one.clock.onSleep = () => {
         const n = one.clock.sleeps.length;
@@ -476,6 +488,7 @@ describe("simulator holder class", () => {
         if (n === 2) rmSync(join(one.dir, "simulator", "w.json"));
         if (n === 8) during = readdirSync(join(one.dir, "simulator"));
       };
+      keepFresh(one, "later", 99, { holdsHeavy: true, ready: false });
       const r = await acquireLease(guarded(one, { inheritedHolderId: "parent" }), sim, { maxWaitMs: 60_000 });
       // Holding the simulator slot, waiting for a real heavy slot with a nested waiter behind it, it gave the slot up.
       expect(during).toEqual([]);
