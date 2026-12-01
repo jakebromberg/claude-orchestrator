@@ -191,8 +191,8 @@ function scanHolders(opts, cls) {
     }
     return found;
 }
-/** A high ticket goes ahead of every normal one; within a rank the older `seq` goes first. */
-const ticketRank = (t) => (t.priority === "high" ? 0 : 1);
+/** A simulator ticket whose owner holds heavy goes ahead of every other, whatever the priorities, so a holder that yielded to it can never queue ahead of it again; then a high ticket goes ahead of every normal one; within a rank the older `seq` goes first. */
+const ticketRank = (t) => (t.holdsHeavy ? 0 : t.priority === "high" ? 1 : 2);
 const byAdmission = (a, b) => ticketRank(a) - ticketRank(b) || a.seq - b.seq;
 function parseTicket(text) {
     try {
@@ -629,7 +629,7 @@ function createHolder(opts, cls, meta, command, admission, holderId, parent) {
     };
 }
 function borrowedHandle(id, level, capacity, live) {
-    return { id, leased: true, admission: { waitedMs: 0, level, live, capacity }, childEnv: () => ({ CO_LEASE_HOLDER: id }), setChildPid() { }, release() { } };
+    return { id, leased: true, borrowed: true, admission: { waitedMs: 0, level, live, capacity }, childEnv: () => ({ CO_LEASE_HOLDER: id }), setChildPid() { }, release() { } };
 }
 /**
  * The one weight rule: bytes when the class has a `budget` and the reading carries the machine's memory (a holder without a weight takes
@@ -724,7 +724,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                 const ticketCapacity = (t) => (t.ceiling === undefined ? (t.capacity ?? Infinity) : cls.capacity(ticketStep(t), t.ceiling));
                 const counts = (t) => (usable === undefined ? ticketCapacity(t) > live.length : ticketStep(t) > 0);
                 // Ahead means earlier in admission order: a higher priority, or the same priority and an older `seq`. Without a ticket every other ticket is ahead.
-                const mineRank = ticketRank({ priority: meta.priority === "high" ? "high" : undefined });
+                const mineRank = ticketRank({ priority: meta.priority === "high" ? "high" : undefined, holdsHeavy: from?.holdsHeavy });
                 const isAhead = (t) => ticketId === undefined || ticketRank(t) < mineRank || (ticketRank(t) === mineRank && t.seq < seq);
                 const others = line.filter((t) => t.eligible && t.id !== ticketId && isAhead(t) && counts(t));
                 const ahead = others.filter((t) => t.ready !== false);
@@ -944,10 +944,10 @@ async function acquireWithSimulator(opts, meta, wait) {
     const { simulator: _simulator, ...heavyMeta } = meta;
     const { detached } = meta;
     const inherited = opts.inheritedHolderId;
+    // What this command holds in heavy when it starts; its simulator ticket says so. It is read again once the simulator slot is taken, since the parent can end while the command waits.
     const heavyFrom = heavyHolderOf(opts, inherited);
     const borrowsSimulator = inherited !== undefined && liveOf(opts, SIMULATOR).some((h) => h.id === inherited);
     const holderId = detached?.id ?? (borrowsSimulator ? inherited : `${process.pid}-${randomBytes(4).toString("hex")}`);
-    const heavyOpts = { ...opts, inheritedHolderId: heavyFrom };
     const deadline = () => Math.min(startMs + (wait.maxWaitMs ?? Infinity) + DETACHED_WAIT_GRACE_MS, now() + DETACHED_TTL_MAX_MS);
     const simMeta = {
         command: meta.command,
@@ -966,11 +966,14 @@ async function acquireWithSimulator(opts, meta, wait) {
             if (!("leased" in simulator))
                 return { ...simulator, slot: "simulator" };
             // The simulator class failed open: the command still takes its heavy slot.
+            const heavyNow = heavyHolderOf(opts, inherited);
+            const heavyOpts = { ...opts, inheritedHolderId: heavyNow };
             if (!simulator.leased)
                 return await acquire(heavyOpts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId });
             held = simulator;
             let yielded = false;
-            const yieldWhen = heavyFrom !== undefined ? undefined : () => (yielded = simulatorWaiterHoldsHeavy(opts));
+            // Only a holder this call wrote has a slot to give back, and only one that holds no heavy slot of its own waits on one.
+            const yieldWhen = heavyNow !== undefined || simulator.borrowed ? undefined : () => (yielded = simulatorWaiterHoldsHeavy(opts));
             let heavy;
             try {
                 heavy = await acquire(heavyOpts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId, yieldWhen });
@@ -980,9 +983,18 @@ async function acquireWithSimulator(opts, meta, wait) {
                     simulator.release();
             }
             if (!("leased" in heavy)) {
-                if (yielded)
-                    continue;
-                return heavy;
+                if (!yielded)
+                    return heavy;
+                // Yielded: the budget ends it, and the next try waits one poll so the waiter it yielded to is admitted first.
+                const waitedMs = now() - startMs;
+                if (wait.maxWaitMs !== undefined && waitedMs >= wait.maxWaitMs) {
+                    const { level } = snapshot(opts, SIMULATOR);
+                    emit(opts, SIMULATOR, { type: "timeout", refused: "max-wait", waitedMs, level });
+                    return { refused: "max-wait", waitedMs, level, live: liveOf(opts, SIMULATOR).length, slot: "simulator" };
+                }
+                const pollMs = opts.pollMs ?? POLL_MS;
+                await (opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))))(wait.maxWaitMs === undefined ? pollMs : Math.min(pollMs, wait.maxWaitMs - waitedMs));
+                continue;
             }
             if (detached)
                 simulator.setExpiresAt?.(detached.expiresAt);
