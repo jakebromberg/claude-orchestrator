@@ -100,7 +100,7 @@ describe("claude-orchestrator-lease (integration)", () => {
     const status = JSON.parse(r.stdout);
     // `unowned` comes from the real `ps`, so its numbers vary by machine; pin only its shape.
     const { unowned, ...rest } = status;
-    expect(rest).toEqual({ level: expect.any(String), capacity: 1, live: [], ...(status.weights && { weights: expect.any(Object) }) });
+    expect(rest).toEqual({ level: expect.any(String), capacity: 1, live: [], simulator: { capacity: 1, live: [] }, ...(status.weights && { weights: expect.any(Object) }) });
     if (unowned !== undefined) {
       expect(unowned).toEqual({ simulators: expect.any(Number), claude: expect.any(Number), others: expect.any(Array) });
     }
