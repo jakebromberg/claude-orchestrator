@@ -209,6 +209,23 @@ describe("runLeased", () => {
     });
     afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
+    it("gives the simulator slot back when a signal arrives while the command waits for its heavy slot, and exits 128 plus the signal", async () => {
+      const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
+      one.alive.add(4242);
+      plantHolder(one, "busy", { pid: 4242, expiresAt: one.clock.ms + 600_000 });
+      const signals = Object.assign(new EventEmitter(), { pid: 999, kill: vi.fn() });
+      const d = deps({ leaseOptions: () => one.opts(), acquire: acquireLease, leaseStatus: (o) => leaseStatus(o), signals });
+      const done = runLeased({ kind: "run", argv: ["scripts/ios-unit-tests.sh", "LOG"], maxWaitSec: 3600 }, d);
+      await vi.waitFor(() => expect(existsSync(join(one.dir, "simulator")) && readdirSync(join(one.dir, "simulator")).length).toBe(1));
+      signals.emit("SIGTERM");
+      // Synchronously: the re-raised default action kills the process before anything async runs.
+      expect(signals.kill).toHaveBeenCalledWith(999, "SIGTERM");
+      expect(readdirSync(join(one.dir, "simulator"))).toEqual([]);
+      expect(await done).toBe(143);
+      expect(spawned).toBe(0);
+      expect(readdirSync(join(one.dir, "simulator-waiting"))).toEqual([]);
+    });
+
     it("runs a second simulator command only after the first one's child exits, and a heavy one beside it at once", async () => {
       const children: FakeChild[] = [];
       const real = (): LeaseCliDeps =>
@@ -224,7 +241,7 @@ describe("runLeased", () => {
         });
       const args = (argv: string[]): RunArgs => ({ kind: "run", argv, maxWaitSec: 3600 });
       // The fake clock runs past the 90 s heartbeat window while the second command waits; a live child PID is what keeps the first holder live (its heartbeat timer is real).
-      lease.alive.add(child.pid!);
+      lease.alive.add(4321); // every FakeChild has this pid
       const first = runLeased(args(["scripts/ios-unit-tests.sh", "A"]), real());
       await vi.waitFor(() => expect(children).toHaveLength(1));
       const heavy = runLeased(args(["npm", "test"]), real());

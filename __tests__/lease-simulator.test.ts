@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -275,20 +275,150 @@ describe("simulator holder class", () => {
       parent.release();
     });
 
-    it("takes the simulator slot under the inherited id when only the heavy slot is the parent's, and its release leaves the heavy one", async () => {
+    it("writes the simulator holder under a fresh id that records the heavy parent, and gives that id to the child", async () => {
       const parent = (await take(opts(), heavyOnly)) as LeaseHandle;
       const child = (await take(opts({ inheritedHolderId: parent.id! }))) as LeaseHandle;
       expect(isHandle(child)).toBe(true);
-      expect(names("simulator")).toEqual([`${parent.id}.json`]);
+      expect(child.id).not.toBe(parent.id);
+      expect(names("simulator")).toEqual([`${child.id}.json`]);
+      expect(record("simulator", child.id!)).toMatchObject({ id: child.id, parent: parent.id });
       expect(names("holders")).toEqual([`${parent.id}.json`]);
-      expect(child.childEnv()).toEqual({ CO_LEASE_HOLDER: parent.id });
-      // A grandchild borrows both, now that the simulator holder carries the inherited id.
-      const grandchild = (await take(opts({ inheritedHolderId: parent.id! }))) as LeaseHandle;
-      expect(isHandle(grandchild)).toBe(true);
+      expect(child.childEnv()).toEqual({ CO_LEASE_HOLDER: child.id });
       child.release();
       expect(names("simulator")).toEqual([]);
       expect(names("holders")).toEqual([`${parent.id}.json`]);
       parent.release();
+    });
+
+    it("lets a grandchild under the simulator holder's own id borrow both slots, through the parent's heavy holder", async () => {
+      const parent = (await take(opts(), heavyOnly)) as LeaseHandle;
+      const child = (await take(opts({ inheritedHolderId: parent.id! }))) as LeaseHandle;
+      const grandchild = (await take(opts({ inheritedHolderId: child.id! }))) as LeaseHandle;
+      expect(isHandle(grandchild)).toBe(true);
+      expect(grandchild.id).toBe(child.id);
+      expect(names("simulator")).toEqual([`${child.id}.json`]);
+      expect(names("holders")).toEqual([`${parent.id}.json`]);
+      grandchild.release();
+      expect(names("simulator")).toEqual([`${child.id}.json`]);
+      child.release();
+      parent.release();
+    });
+
+    it("makes a sibling that inherits only the parent's id wait for the slot", async () => {
+      const parent = (await take(opts(), heavyOnly)) as LeaseHandle;
+      const child = (await take(opts({ inheritedHolderId: parent.id! }))) as LeaseHandle;
+      const sibling = await take(opts({ inheritedHolderId: parent.id! }));
+      expect(sibling).toMatchObject({ refused: "max-wait", slot: "simulator", live: 1 });
+      child.release();
+      const after = await take(opts({ inheritedHolderId: parent.id! }));
+      expect(isHandle(after)).toBe(true);
+      (after as LeaseHandle).release();
+      parent.release();
+    });
+
+    it("keeps the slot from an unrelated command until the holder's owner releases it, whatever a grandchild did", async () => {
+      const parent = (await take(opts(), heavyOnly)) as LeaseHandle;
+      const child = (await take(opts({ inheritedHolderId: parent.id! }))) as LeaseHandle;
+      const grandchild = (await take(opts({ inheritedHolderId: child.id! }))) as LeaseHandle;
+      grandchild.release();
+      expect(await take(opts())).toMatchObject({ refused: "max-wait", slot: "simulator" });
+      child.release();
+      const unrelated = await take(opts());
+      expect(isHandle(unrelated)).toBe(true);
+      (unrelated as LeaseHandle).release();
+      parent.release();
+    });
+
+    it("takes a fresh id and no parent when the inherited id is live in neither class", async () => {
+      const h = (await take(opts({ inheritedHolderId: "gone-1" }))) as LeaseHandle;
+      expect(h.id).not.toBe("gone-1");
+      expect(record("simulator", h.id!)).not.toHaveProperty("parent");
+      h.release();
+    });
+  });
+
+  describe("a nested call under a heavy holder", () => {
+    it("is not deadlocked by an unrelated simulator command that holds the slot while it waits for the parent's heavy slot", { timeout: 10_000 }, async () => {
+      const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
+      one.alive.add(4242);
+      plantHolder(one, "parent", { pid: 4242, expiresAt: one.clock.ms + 600_000 });
+      const tick = (): Promise<void> => new Promise((r) => setImmediate(r));
+      const order: string[] = [];
+      let childSleeps = -1;
+      const q = acquireLease(one.opts(), { ...sim, label: "q" }, { maxWaitMs: 600_000 }).then((h) => (order.push("q"), h as LeaseHandle));
+      while (!existsSync(join(one.dir, "simulator")) || readdirSync(join(one.dir, "simulator")).length === 0) await tick();
+      const c = acquireLease(one.opts({ inheritedHolderId: "parent" }), { ...sim, label: "c" }, { maxWaitMs: 600_000 }).then((h) => {
+        childSleeps = one.clock.sleeps.length;
+        order.push("c");
+        return h as LeaseHandle;
+      });
+      const child = await c;
+      expect(isHandle(child)).toBe(true);
+      // The child is let in within a few polls, not when the other command's wait runs out (200 polls).
+      expect(childSleeps).toBeLessThan(20);
+      expect(readdirSync(join(one.dir, "holders"))).toEqual(["parent.json"]);
+      child.release();
+      rmSync(join(one.dir, "holders", "parent.json"));
+      const queued = await q;
+      expect(isHandle(queued)).toBe(true);
+      expect(order).toEqual(["c", "q"]);
+      queued.release();
+    });
+
+    it("does not yield to a waiter that holds no heavy slot, so two unrelated simulator commands stay in line order", { timeout: 10_000 }, async () => {
+      const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
+      one.alive.add(4242);
+      plantHolder(one, "busy", { pid: 4242, expiresAt: one.clock.ms + 600_000 });
+      const tick = (): Promise<void> => new Promise((r) => setImmediate(r));
+      const order: string[] = [];
+      const first = acquireLease(one.opts(), { ...sim, label: "first" }, { maxWaitMs: 600_000 }).then((h) => (order.push("first"), h as LeaseHandle));
+      while (!existsSync(join(one.dir, "simulator")) || readdirSync(join(one.dir, "simulator")).length === 0) await tick();
+      const second = acquireLease(one.opts(), { ...sim, label: "second" }, { maxWaitMs: 600_000 }).then((h) => (order.push("second"), h as LeaseHandle));
+      for (let i = 0; i < 10; i++) await tick();
+      expect(order).toEqual([]);
+      expect(readdirSync(join(one.dir, "simulator"))).toHaveLength(1);
+      rmSync(join(one.dir, "holders", "busy.json"));
+      (await first).release();
+      (await second).release();
+      expect(order).toEqual(["first", "second"]);
+    });
+  });
+
+  describe("an unusable simulator directory", () => {
+    it("still takes the heavy slot, running with the simulator slot unleased", async () => {
+      mkdirSync(lease.dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(lease.dir, "simulator"), "");
+      const h = (await take(opts())) as LeaseHandle;
+      expect(h.leased).toBe(true);
+      expect(h.id).not.toBeNull();
+      expect(names("holders")).toEqual([`${h.id}.json`]);
+      expect(lease.warnings.some((w) => w.includes("running unleased"))).toBe(true);
+      h.release();
+      expect(names("holders")).toEqual([]);
+    });
+  });
+
+  describe("an aborted wait", () => {
+    it("gives the simulator slot back at once when the signal fires while it waits for a heavy slot", async () => {
+      const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
+      one.alive.add(4242);
+      plantHolder(one, "busy", { pid: 4242, expiresAt: one.clock.ms + 600_000 });
+      const ac = new AbortController();
+      let during: string[] = [];
+      one.clock.onSleep = () => {
+        if (one.clock.sleeps.length === 1) {
+          during = readdirSync(join(one.dir, "simulator"));
+          ac.abort();
+          expect(readdirSync(join(one.dir, "simulator"))).toEqual([]);
+        }
+      };
+      const r = await acquireLease(one.opts(), sim, { maxWaitMs: 600_000, signal: ac.signal });
+      expect(during).toHaveLength(1);
+      expect(isHandle(r)).toBe(false);
+      expect(one.clock.sleeps.length).toBeLessThan(5);
+      expect(readdirSync(join(one.dir, "simulator"))).toEqual([]);
+      expect(readdirSync(join(one.dir, "simulator-waiting"))).toEqual([]);
+      expect(readdirSync(join(one.dir, "waiting"))).toEqual([]);
     });
   });
 

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { isHeavyCommand, isSimulatorCommand, runsOnSimulator, settingsEntries } from "../src/lease-hook.js";
+import { isHeavyCommand, isSimulatorHookCommand, runsOnSimulator, settingsEntries } from "../src/lease-hook.js";
 
 const SIM = "platform=iOS Simulator,name=iPhone 17";
 
@@ -41,6 +41,16 @@ const SIMULATOR = [
   "scripts/ios-unit-tests.sh --filter FooTests",
   "cd /repo && scripts/ios-unit-tests.sh LOG",
   "/Users/me/project/scripts/ios-unit-tests.sh LOG",
+  // A destination given through a variable is taken as a simulator.
+  'xcodebuild test -scheme X -destination "$DEST"',
+  "xcodebuild test -scheme X -destination $DEST",
+  `DEST='${SIM}'; xcodebuild test -destination "$DEST"`,
+  'xcodebuild test -destination "${DEST}"',
+  // taskpolicy, alone and with the options that take an argument.
+  "taskpolicy -b scripts/ios-unit-tests.sh LOG",
+  `taskpolicy -b xcodebuild test -scheme X -destination '${SIM}'`,
+  `/usr/sbin/taskpolicy -b -t 5 -c utility xcodebuild test -destination '${SIM}'`,
+  "taskpolicy -l 3 -d throttle -g all xcrun simctl boot ABCD",
   // Booting a simulator.
   "xcrun simctl boot ABCD-1234",
   "simctl boot ABCD",
@@ -53,6 +63,10 @@ const NOT_SIMULATOR = [
   "xcodebuild test -scheme X -destination 'platform=macOS,arch=arm64'",
   "xcodebuild test -scheme X -destination 'platform=macOS,id=ABCD-1234'",
   "xcodebuild test -scheme X -destination 'platform=macOS,variant=Mac Catalyst'",
+  "taskpolicy -b xcodebuild test -scheme X -destination 'platform=macOS'",
+  // An option's value named test is not the action.
+  `xcodebuild -scheme test -destination '${SIM}' build`,
+  `xcodebuild -testPlan test -destination '${SIM}' build`,
   // A device is not a simulator.
   "xcodebuild test -scheme X -destination 'platform=iOS,name=My iPhone'",
   "xcodebuild test -scheme X -destination 'platform=iOS,id=00008110-0001'",
@@ -98,13 +112,13 @@ describe("runsOnSimulator", () => {
   });
 });
 
-describe("isSimulatorCommand", () => {
+describe("isSimulatorHookCommand", () => {
   it.each(SIMULATOR)("matches %j", (command) => {
-    expect(isSimulatorCommand(command)).toBe(true);
+    expect(isSimulatorHookCommand(command)).toBe(true);
   });
 
   it.each(NOT_SIMULATOR)("does not match %j", (command) => {
-    expect(isSimulatorCommand(command)).toBe(false);
+    expect(isSimulatorHookCommand(command)).toBe(false);
   });
 
   it.each([
@@ -112,14 +126,14 @@ describe("isSimulatorCommand", () => {
     "node dist/src/cli-lease.js --label x -- true; scripts/ios-unit-tests.sh LOG",
     "claude-orchestrator-heavy-queue status; scripts/ios-unit-tests.sh LOG",
   ])("is not a hook match for a command that names the CLI, though runsOnSimulator sees it: %j", (command) => {
-    expect(isSimulatorCommand(command)).toBe(false);
+    expect(isSimulatorHookCommand(command)).toBe(false);
     expect(runsOnSimulator(command)).toBe(true);
   });
 
   it("skips heavy-queue run only while the shim is installed", () => {
     const command = "heavy-queue run --label x -- scripts/ios-unit-tests.sh LOG; scripts/ios-unit-tests.sh LOG2";
-    expect(isSimulatorCommand(command, () => true)).toBe(false);
-    expect(isSimulatorCommand(command, () => false)).toBe(true);
+    expect(isSimulatorHookCommand(command, () => true)).toBe(false);
+    expect(isSimulatorHookCommand(command, () => false)).toBe(true);
   });
 });
 
@@ -134,6 +148,17 @@ describe("isHeavyCommand with simulator commands", () => {
 
   it.each(["xcrun simctl list", "xcrun simctl shutdown all", "scripts/ios-unit-tests.shx", "cat scripts/ios-unit-tests.sh"])("leaves %j light", (command) => {
     expect(isHeavyCommand(command)).toBe(false);
+  });
+});
+
+describe("taskpolicy as a wrapper", () => {
+  it.each(["taskpolicy -b npm test", "taskpolicy -t 5 -b swift test", "/usr/sbin/taskpolicy -b -c utility make", "taskpolicy -b scripts/ios-unit-tests.sh LOG"])("is heavy: %j", (command) => {
+    expect(isHeavyCommand(command)).toBe(true);
+  });
+
+  it.each(["taskpolicy -b ls", "taskpolicy -p 123", "taskpolicy -b", "taskpolicy"])("is light: %j", (command) => {
+    expect(isHeavyCommand(command)).toBe(false);
+    expect(runsOnSimulator(command)).toBe(false);
   });
 });
 
