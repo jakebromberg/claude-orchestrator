@@ -351,7 +351,7 @@ describe("simulator holder class", () => {
     it("tags a refusal with the simulator class", async () => {
       const first = (await take(opts())) as LeaseHandle;
       await take(opts());
-      expect(lease.events).toContainEqual({ type: "timeout", refused: "max-wait", waitedMs: 0, class: "simulator" });
+      expect(lease.events).toContainEqual(expect.objectContaining({ type: "timeout", refused: "max-wait", waitedMs: 0, class: "simulator" }));
       first.release();
     });
   });

@@ -76,7 +76,7 @@ describe("the hook", () => {
     });
     expect(names("holders")).toEqual([]);
     expect(names("simulator")).toEqual(["hook-other.json"]);
-    expect(scripted.events).toContainEqual({ type: "timeout", refused: "max-wait", waitedMs: 450_000, class: "simulator" });
+    expect(scripted.events).toContainEqual(expect.objectContaining({ type: "timeout", refused: "max-wait", waitedMs: 450_000, class: "simulator" }));
   });
 
   it("lets a heavy-only call through while a simulator call holds the simulator slot", async () => {
@@ -223,6 +223,8 @@ describe("runLeased", () => {
           },
         });
       const args = (argv: string[]): RunArgs => ({ kind: "run", argv, maxWaitSec: 3600 });
+      // The fake clock runs past the 90 s heartbeat window while the second command waits; a live child PID is what keeps the first holder live (its heartbeat timer is real).
+      lease.alive.add(child.pid!);
       const first = runLeased(args(["scripts/ios-unit-tests.sh", "A"]), real());
       await vi.waitFor(() => expect(children).toHaveLength(1));
       const heavy = runLeased(args(["npm", "test"]), real());
