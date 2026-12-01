@@ -101,6 +101,13 @@ describe("blocked reasons", () => {
       would: true,
     },
     {
+      name: "wouldFitLiveOnly through the nothing-live clause: a waiter heavier than the budget would run alone",
+      setup: () => ahead(1, GB),
+      meta: { weight: 8 * GB },
+      reasons: ["memory", "ahead"],
+      would: true,
+    },
+    {
       name: "no gate reason when the no-wedge clause admits a gated waiter past its failed gates",
       setup: () => (cpu(0.9), ahead(1, 4 * GB)),
       meta: { gated: true },
@@ -173,6 +180,12 @@ describe("blocked reasons", () => {
       expect(event).toMatchObject({ reasons: ["memory", "ahead"], wouldFitLiveOnly: true, aheadCount: 1 });
       for (const key of ["taken", "budget"]) expect(event).not.toHaveProperty(key);
       expect(event.head).not.toHaveProperty("weight");
+    });
+
+    it("never calls a holder exclusive in count mode, where every weight is 1 and a capacity of 0 is not a budget it exceeds", async () => {
+      live(0);
+      await refusedOnce({ weight: undefined }, { headroom: scriptedHeadroomSampler({ level: "critical", step: 0, signals: { level: "critical" } }) });
+      expect(wire("blocked")[0]).toMatchObject({ reasons: ["memory", "step0"] });
     });
 
     it("never applies the nothing-live clause to wouldFitLiveOnly, which only weight mode has", async () => {
