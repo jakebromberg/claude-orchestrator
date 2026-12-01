@@ -67,11 +67,25 @@ function frameLines(v) {
         out.push("  nothing waiting");
     else
         out.push(...table([["#", "SEQ", "PRI", "GATE", "LABEL"], ...waiting.map((t, i) => [String(i + 1), String(t.seq), t.priority ?? "normal", gate(t), oneLine(t.label)])]));
+    if (v.simulator)
+        out.push(...simulatorLines(v.simulator));
     if (v.unowned) {
         const u = v.unowned;
         const others = u.others.map((p) => `  ${oneLine(programName(p.command))} (${p.pid}) ${gb(p.bytes)}`).join("");
         out.push("", `UNOWNED  claude ${gb(u.claude)}  simulators ${gb(u.simulators)}${others}`);
     }
+    return out;
+}
+/** The simulator slot's holders (or `free`) and, only while a command waits, its tickets in admission order. */
+function simulatorLines(s) {
+    const out = ["", `SIMULATOR SLOT (${s.live.length}/${s.capacity})`];
+    if (s.live.length === 0)
+        out.push("  free");
+    else
+        out.push(...table([["PID", "AGE", "COMMAND"], ...s.live.map((h) => [String(h.pid), age(h.ageSec), oneLine(h.command)])]));
+    const waiting = s.waiting ?? [];
+    if (waiting.length > 0)
+        out.push("", `SIMULATOR WAITING (${waiting.length})`, ...table([["#", "SEQ", "PRI", "LABEL"], ...waiting.map((t, i) => [String(i + 1), String(t.seq), t.priority ?? "normal", oneLine(t.label)])]));
     return out;
 }
 /** `ready` is absent on a ticket from a build that predates it, so its gate is unknown rather than blocked. */

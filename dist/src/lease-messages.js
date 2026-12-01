@@ -20,14 +20,20 @@ export function throttledProgress(write, { skipFirst = false } = {}) {
         catch { }
     };
 }
-/** The admitted line; the hook prints the same text as `additionalContext`. */
+/** The admitted line, with the simulator slot's share when the command took one; the hook prints the same text as `additionalContext`. */
 export function formatAdmitted(a) {
-    return `lease: admitted after ${seconds(a.waitedMs)}s (pressure=${a.level}, ${a.live}/${a.capacity} live${weightsText(a.weights)})`;
+    const simulator = a.simulator ? `, simulator slot ${a.simulator.live}/${a.simulator.capacity}` : "";
+    return `lease: admitted after ${seconds(a.waitedMs)}s (pressure=${a.level}, ${a.live}/${a.capacity} live${weightsText(a.weights)}${simulator})`;
 }
-/** The no-slot line; the hook denies with it as the reason. */
+/**
+ * The no-slot line; the hook denies with it as the reason. A refusal from the simulator slot (`slot: "simulator"`) names it and counts
+ * that slot's capacity and holders, from `status.simulator`; any other counts the heavy slot's.
+ */
 export function formatNoSlot(refusal, status) {
-    const holders = status.live.map((h) => `${h.pid} ${h.command}`).join(", ") || "none";
-    return `lease: no slot after ${seconds(refusal.waitedMs)}s (pressure=${refusal.level}, capacity ${status.capacity}${weightsText(status.weights)}, ${status.live.length} live: ${holders}); rerun the command — this is not a test failure`;
+    const simulator = refusal.slot === "simulator";
+    const { capacity, live } = simulator ? (status.simulator ?? { capacity: 1, live: [] }) : status;
+    const holders = live.map((h) => `${h.pid} ${h.command}`).join(", ") || "none";
+    return `lease: no slot after ${seconds(refusal.waitedMs)}s (${simulator ? "the simulator slot, " : ""}pressure=${refusal.level}, capacity ${capacity}${simulator ? "" : weightsText(status.weights)}, ${live.length} live: ${holders}); rerun the command — this is not a test failure`;
 }
 /** The disk-full line; the hook denies with it and the CLI prints it. Unlike `formatNoSlot` it says not to rerun. */
 export function formatDiskFull(refusal) {

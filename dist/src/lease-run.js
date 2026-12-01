@@ -9,6 +9,7 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { describeBoundedFailure } from "./bounded-failure.js";
+import { runsOnSimulator } from "./lease-hook.js";
 import { weightFor } from "./lease-weights.js";
 import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT_MS, resumeOldest, SUSPEND_MIN_RUN_MS, suspendNewest } from "./lease.js";
 import { formatAdmitted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
@@ -98,12 +99,13 @@ function ancestorHookSlot(opts, d) {
         return undefined;
     }
 }
+const holderView = (h) => ({ pid: h.pid, command: h.command, ageSec: h.ageSec, ...(h.override && { override: true }), ...(h.suspended && { suspended: true }), ...(h.priority && { priority: h.priority }) });
 /** Reads the lease into the shape `status` prints; throws what `leaseOptions` or `leaseStatus` throws. */
 export function statusView(d, opts) {
-    const { level, capacity, live, weights, sessions, waiting } = d.leaseStatus(opts);
+    const { level, capacity, live, weights, sessions, waiting, simulator } = d.leaseStatus(opts);
     const unowned = d.unowned?.(opts, (sessions?.live ?? []).map((h) => h.pid), live.flatMap((h) => h.childPid ?? (h.expiresAt !== undefined ? h.pid : [])));
-    const holders = live.map((h) => ({ pid: h.pid, command: h.command, ageSec: h.ageSec, ...(h.override && { override: true }), ...(h.suspended && { suspended: true }), ...(h.priority && { priority: h.priority }) }));
-    return { level, capacity, live: holders, ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(unowned && { unowned }) };
+    const slot = simulator && { capacity: simulator.capacity, live: simulator.live.map(holderView), ...(simulator.waiting?.length && { waiting: simulator.waiting }) };
+    return { level, capacity, live: live.map(holderView), ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(slot && { simulator: slot }), ...(unowned && { unowned }) };
 }
 export function runStatus(d) {
     const opts = optionsOrReport(d);
@@ -174,9 +176,11 @@ export async function runLeased(args, d) {
     // A hook slot the session already holds is borrowed through `inheritedHolderId`, never waited for a second time.
     const hookSlot = opts.inheritedHolderId || ownHolder ? undefined : ancestorHookSlot(opts, d);
     const weight = weightFor(command, d.cwd, d.env, d.err);
-    const got = await d.acquire(hookSlot ? { ...opts, inheritedHolderId: hookSlot } : opts, { command, label: args.label, cwd: d.cwd, gated: args.gated, suspendable: suspendable || undefined, ...(high && { priority: "high" }), ...(weight !== undefined && { weight }) }, {
+    // Classified from the command it was given, even one that names this CLI: the wrapper takes the slot for the command it runs.
+    const simulator = runsOnSimulator(command);
+    const got = await d.acquire(hookSlot ? { ...opts, inheritedHolderId: hookSlot } : opts, { command, label: args.label, cwd: d.cwd, gated: args.gated, suspendable: suspendable || undefined, ...(high && { priority: "high" }), ...(weight !== undefined && { weight }), ...(simulator && { simulator: true }) }, {
         maxWaitMs,
-        onWait: throttledProgress((s) => d.err(`lease: waiting ${seconds(s.waitedMs)}s for a slot (pressure=${s.level}, ${s.live.length}/${s.capacity} live)`), { skipFirst: true }),
+        onWait: throttledProgress((s) => d.err(`lease: waiting ${seconds(s.waitedMs)}s for ${s.slot === "simulator" ? "the simulator slot" : "a slot"} (pressure=${s.level}, ${s.live.length}/${s.capacity} live)`), { skipFirst: true }),
     });
     if (!("leased" in got)) {
         unhook();

@@ -46,6 +46,8 @@ export interface FreeBudget {
 export declare function heavyBudget(step: number, usable: number, free?: FreeBudget): number;
 /** Implementer-session slots at `step`: step 4 gets the whole `ceiling`, steps 3, 2 and 1 get 4, 2 and 1 (each capped by it), step 0 none. */
 export declare function sessionHeadroomCapacity(step: number, ceiling: number): number;
+/** Simulator slots at `step`: one at every step above 0, none at step 0 (`critical`). */
+export declare function simulatorCapacity(step: number): number;
 /**
  * The step for `signals` after `previous` (absent: start at the target). A lower
  * target applies at once and `critical` is always 0. A higher one applies one
