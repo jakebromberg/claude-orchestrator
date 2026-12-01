@@ -19,6 +19,8 @@ export const SYNC_CALL_TIMEOUT_MS = 10_000;
 /**
  * Bound on each `defaultRunGit` call in the worktree hooks. `setUpWorktree` makes up to four back to back (rev-parse,
  * prune, `worktree add -b`, and on its failure `worktree add <path> <branch>`), so 4 × 12 s = 48 s.
+ * For a repo with warm slots it makes one more (`worktree list`, to find the branch's worktree); the asynchronous `acquire`
+ * runs between that and the fallback's three, so the longest stretch is 5 × 12 s = 60 s at most.
  */
 export const GIT_TIMEOUT_MS = 12_000;
 
