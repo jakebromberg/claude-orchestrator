@@ -22,7 +22,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { GIT_TIMEOUT_MS } from "./sync-budget.js";
 import type { Issue, OrchestratorHooks } from "./types.js";
-import type { WorktreeSlotOptions } from "./worktree-slots.js";
+import { isSlotPath, WorktreeSlots, type WorktreeSlotOptions } from "./worktree-slots.js";
 
 /** Run git with an argument vector (no shell) in `cwd`; the seam `DeriveWorktreeHooksOptions.runGit` replaces. */
 export type RunGit = (args: string[], cwd: string) => string;
@@ -70,7 +70,8 @@ export interface DeriveWorktreeHooksOptions {
   runGit?: RunGit;
   /**
    * Warm worktree slots. A repo whose default branch has `scripts/worktree-slot.sh` gets its worktree from that script
-   * (`acquire`, `release`); `false` turns it off. Not yet wired.
+   * (`acquire`, `release`) and falls back to a fresh worktree when no slot is free; `false` turns it off. See
+   * {@link WorktreeSlotOptions}, in particular `pid`: by default a slot stays held until `release`.
    */
   slots?: false | WorktreeSlotOptions;
   existsSync?: (p: string) => boolean;
@@ -145,8 +146,20 @@ export function deriveWorktreeHooks(
     return path.join(reposDir, repoOf(issue));
   }
 
-  function worktreePathOf(issue: Issue): string {
+  function freshPathOf(issue: Issue): string {
     return path.join(worktreeRoot(repoDirOf(issue)), issue.slug);
+  }
+
+  const slots = options.slots === false ? undefined : new WorktreeSlots(options.slots, runGit);
+
+  /** The slot or worktree that has the issue's branch checked out, else where a fresh worktree goes. */
+  function worktreePathOf(issue: Issue): string {
+    const repoDir = repoDirOf(issue);
+    if (slots?.hasScript(repoDir)) {
+      const found = slots.find(repoDir, getBranchName(issue));
+      if (found !== undefined) return found;
+    }
+    return freshPathOf(issue);
   }
 
   return {
@@ -169,6 +182,14 @@ export function deriveWorktreeHooks(
       const wtRoot = worktreeRoot(repoDir);
       const wtPath = path.join(wtRoot, issue.slug);
       const branch = getBranchName(issue);
+
+      // A repo with the script takes a warm slot; a branch already checked out somewhere, or a fresh worktree already
+      // in place, is reused as it always was, and only a refused acquire falls through to the fresh worktree below.
+      if (slots?.hasScript(repoDir) && !existsSync(wtPath)) {
+        if (slots.find(repoDir, branch) !== undefined) return;
+        const slot = await slots.acquire(repoDir, { branch, label: issue.slug, base, fallbackPath: wtPath });
+        if (slot !== undefined) return;
+      }
 
       mkdirSync(wtRoot);
 
@@ -207,13 +228,20 @@ export function deriveWorktreeHooks(
 
     async removeWorktree(issue: Issue): Promise<void> {
       const repoDir = repoDirOf(issue);
-      const wtPath = path.join(worktreeRoot(repoDir), issue.slug);
+      const wtPath = worktreePathOf(issue);
       if (!existsSync(wtPath)) return;
+      const branch = getBranchName(issue);
+      // A slot is reset and kept warm, never deleted, and `release` refuses work that has not landed.
+      if (slots && wtPath !== freshPathOf(issue) && isSlotPath(wtPath)) {
+        await slots.release(repoDir, wtPath, branch);
+        return;
+      }
       try {
         runGit(["worktree", "remove", wtPath, "--force"], repoDir);
       } catch {
         // Best effort — a leftover worktree dir shouldn't fail the run.
       }
+      slots?.forget(repoDir, branch);
     },
   };
 }
