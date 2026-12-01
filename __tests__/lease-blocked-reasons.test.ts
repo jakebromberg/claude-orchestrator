@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BlockedTracker } from "../src/lease-blocked.js";
 import { acquireLease, tryAcquireLease, type HolderMeta, type LeaseHandle, type LeaseOptions } from "../src/lease.js";
 import type { HeadroomReading } from "../src/headroom-sampler.js";
 import { scriptedHeadroomSampler } from "../src/testing.js";
@@ -72,6 +73,7 @@ describe("blocked reasons", () => {
     { name: "memory and exclusive: a live holder heavier than the budget", setup: () => live(1000 * GB), reasons: ["memory", "exclusive"], would: false },
     { name: "memory, ahead and exclusive: a ticket ahead heavier than the budget", setup: () => ahead(1, 1000 * GB), reasons: ["memory", "ahead", "exclusive"], would: true },
     { name: "memory and step0: critical pressure admits nothing", setup: () => {}, step: 0, reasons: ["memory", "step0"], would: false },
+    { name: "step0 with a live holder is not exclusive: step 0 zeroes the budget", setup: () => live(GB), step: 0, reasons: ["memory", "step0"], would: false },
     { name: "cpu alone: the machine is busy", setup: () => (live(GB), cpu(0.9)), meta: gated, reasons: ["cpu"], would: true },
     { name: "cpu alone: no CPU reading yet", setup: () => (live(GB), cpu(null)), meta: gated, reasons: ["cpu"], would: true },
     { name: "spacing alone: a gated start 1 s ago", setup: () => (live(GB), cpu(0.1), spacingMark(1_000)), meta: gated, reasons: ["spacing"], would: true },
@@ -201,7 +203,7 @@ describe("blocked reasons", () => {
       r.release();
       expect(lease.events.map((e) => e.type)).toEqual(["acquire", "release"]);
       expect(wire("acquire")[0]).not.toHaveProperty("blockedMs");
-      expect(wire("acquire")[0]).not.toHaveProperty("wouldFitLiveOnlyMs");
+      expect(wire("acquire")[0]).not.toHaveProperty("backfillMs");
     });
 
     it("writes nothing for a refused tryAcquireLease, which has no ticket", () => {
@@ -229,7 +231,30 @@ describe("blocked reasons", () => {
       // The first two polls (0 and sleep 1) are memory alone; the third poll's interval to the admission is memory and ahead.
       const acquire = wire("acquire")[0];
       expect(acquire.blockedMs).toEqual({ memory: acquire.waitedMs, ahead: lease.clock.sleeps[2] });
-      expect(acquire.wouldFitLiveOnlyMs).toBe(lease.clock.sleeps[2]);
+      expect(acquire.backfillMs).toBe(lease.clock.sleeps[2]);
+    });
+
+    it("writes another event when wouldFitLiveOnly flips under the same reasons", async () => {
+      live(4 * GB);
+      ahead(0, 4 * GB);
+      lease.clock.onSleep = () => {
+        const n = lease.clock.sleeps.length;
+        if (n === 2) rmSync(join(lease.dir, "holders", "4242-live.json"), { force: true });
+        if (n === 3) rmSync(join(lease.dir, "waiting", "t0.json"), { force: true });
+      };
+      const h = (await acquireLease(at(4), { command: "npm test", cwd: "/w", weight: 3 * GB })) as LeaseHandle;
+      h.release();
+      const events = wire("blocked");
+      expect(events.map((e) => [e.reasons, e.wouldFitLiveOnly])).toEqual([[["memory", "ahead"], false], [["memory", "ahead"], true]]);
+      expect(wire("acquire")[0].backfillMs).toBe(lease.clock.sleeps[2]);
+    });
+
+    it("puts the same summary on a timeout, the end of the longest waits", async () => {
+      live(5 * GB);
+      const r = await acquireLease(at(4), { command: "npm test", cwd: "/w", weight: 3 * GB }, { maxWaitMs: 4_000 });
+      expect("refused" in r).toBe(true);
+      const timeout = wire("timeout")[0];
+      expect(timeout).toMatchObject({ refused: "max-wait", waitedMs: 4_000, blockedMs: { memory: 4_000 }, backfillMs: 0 });
     });
 
     it("stops writing at 20 events per ticket while the summary still counts every interval", async () => {
@@ -259,6 +284,36 @@ describe("blocked reasons", () => {
       await refusedOnce();
       expect(existsSync(join(lease.dir, "waiting")) ? readdirSync(join(lease.dir, "waiting")) : []).toEqual([]);
       expect(wire("blocked")).toEqual([]);
+    });
+  });
+
+  describe("BlockedTracker", () => {
+    const held = (reasons: string[], would: boolean) => ({ reasons: reasons as never, wouldFitLiveOnly: would });
+    it.each<[string, string[], boolean, number]>([
+      ["fits live-only and nothing a backfill keeps", ["memory", "ahead"], true, 1_000],
+      ["fits live-only but the CPU gate holds it", ["memory", "cpu", "ahead"], true, 0],
+      ["fits live-only but the spacing gate holds it", ["memory", "spacing", "ahead"], true, 0],
+      ["fits live-only but a live holder is suspended", ["memory", "suspended", "ahead"], true, 0],
+      ["fits live-only but it is behind an older gated ticket", ["memory", "behindGated", "ahead"], true, 0],
+      ["fits live-only at step 0", ["memory", "step0"], true, 0],
+      ["does not fit live-only", ["memory"], false, 0],
+    ])("credits backfill time for a poll that %s: %i ms", (_name, reasons, would, expected) => {
+      const t = new BlockedTracker();
+      t.record(0, held(reasons, would));
+      const summary = t.summary(1_000)!;
+      expect(summary.backfillMs).toBe(expected);
+      for (const r of reasons) expect(summary.blockedMs[r as "memory"]).toBe(1_000);
+    });
+
+    it("writes an event for a flip of wouldFitLiveOnly under the same reasons, and not for a repeat", () => {
+      const t = new BlockedTracker();
+      expect([t.record(0, held(["memory", "ahead"], false)), t.record(1, held(["memory", "ahead"], false)), t.record(2, held(["memory", "ahead"], true)), t.record(3, held(["memory", "ahead"], true))]).toEqual([true, false, true, false]);
+    });
+
+    it("keeps the cap of 20 for flips too", () => {
+      const t = new BlockedTracker();
+      const written = Array.from({ length: 50 }, (_, n) => t.record(n, held(["memory"], n % 2 === 0))).filter(Boolean);
+      expect(written).toHaveLength(20);
     });
   });
 });
