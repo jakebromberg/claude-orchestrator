@@ -17,7 +17,8 @@ export function describeBlock(i) {
         suspended: !i.ready && i.gate?.suspended === true,
         behindGated: i.behindGated,
         ahead: i.aheadCount > 0,
-        exclusive: i.weighed && i.heaviest > i.budget,
+        // Step 0 zeroes the budget, so every holder would read as exclusive there; `step0` already says why.
+        exclusive: i.weighed && i.step > 0 && i.heaviest > i.budget,
         step0: i.step === 0,
     };
     return {
@@ -30,16 +31,20 @@ export function describeBlock(i) {
 }
 /** At most this many `blocked` events per ticket; the `acquire` summary still counts every interval. */
 export const MAX_BLOCKED_EVENTS = 20;
+/** The reasons a backfill that skipped the tickets ahead would still wait on: a gate (a backfilled start passes the same gates), the older gated tickets, and critical pressure. */
+const HOLDS_BACKFILL = ["cpu", "spacing", "suspended", "behindGated", "step0"];
+/** Whether a backfill would have admitted a waiter at a poll: it fit against the live holders alone and none of `HOLDS_BACKFILL` held the poll. */
+export const backfillable = (detail) => detail.wouldFitLiveOnly && !detail.reasons.some((r) => HOLDS_BACKFILL.includes(r));
 /**
- * One ticket's record of its refused polls. `record` returns whether the poll's reason set differs from the last one's, which
- * is when an event is written (up to `MAX_BLOCKED_EVENTS`); each interval between two recorded polls is credited to the earlier
+ * One ticket's record of its refused polls. `record` returns whether the poll's reason set or its `wouldFitLiveOnly` differs from the last
+ * one's, which is when an event is written (up to `MAX_BLOCKED_EVENTS`); each interval between two recorded polls is credited to the earlier
  * poll's reasons, so a poll that found the mutex busy, which records nothing, stays inside the interval it fell in. Times are the
  * `waitedMs` `attempt()` is given, on the lease's own clock.
  */
 export class BlockedTracker {
     last;
     ms = {};
-    fitMs = 0;
+    backfillMs = 0;
     written = 0;
     credit(waitedMs) {
         if (!this.last)
@@ -47,15 +52,15 @@ export class BlockedTracker {
         const span = Math.max(0, waitedMs - this.last.at);
         for (const r of this.last.reasons)
             this.ms[r] = (this.ms[r] ?? 0) + span;
-        if (this.last.fitsLiveOnly)
-            this.fitMs += span;
+        if (this.last.backfill)
+            this.backfillMs += span;
         this.last.at = waitedMs;
     }
     record(waitedMs, detail) {
         this.credit(waitedMs);
-        const key = detail.reasons.join(",");
+        const key = `${detail.reasons.join(",")}|${detail.wouldFitLiveOnly}`;
         const changed = this.last?.key !== key;
-        this.last = { at: waitedMs, key, reasons: detail.reasons, fitsLiveOnly: detail.wouldFitLiveOnly };
+        this.last = { at: waitedMs, key, reasons: detail.reasons, backfill: backfillable(detail) };
         if (!changed || this.written >= MAX_BLOCKED_EVENTS)
             return false;
         this.written++;
@@ -66,7 +71,7 @@ export class BlockedTracker {
         if (!this.last)
             return undefined;
         this.credit(waitedMs);
-        return { blockedMs: { ...this.ms }, wouldFitLiveOnlyMs: this.fitMs };
+        return { blockedMs: { ...this.ms }, backfillMs: this.backfillMs };
     }
 }
 //# sourceMappingURL=lease-blocked.js.map

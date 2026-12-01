@@ -15,7 +15,7 @@ export interface GateFailures {
     /** A live holder is suspended. */
     suspended: boolean;
 }
-/** The first ticket ahead of a waiter in admission order, as that ticket's owner last recorded itself; `weight` is bytes, in weight mode only. */
+/** The first ticket ahead of a waiter in admission order among the fresh tickets that count as ahead (a stale ticket, and one whose owner could not be admitted, is never the head), as that ticket's owner last recorded itself; `weight` is bytes, in weight mode only. */
 export interface BlockedHead {
     seq: number;
     weight?: number;
@@ -48,7 +48,7 @@ export interface BlockInputs {
 export interface BlockedDetail {
     reasons: BlockedReason[];
     aheadCount: number;
-    /** A backfill that ignored the tickets ahead would have admitted this waiter. */
+    /** The waiter would have fit against the live holders alone, ignoring the tickets ahead. It is not by itself a backfill's admission: a gate, `behindGated` or step 0 would still hold it (see `holdsBackfill`). */
     wouldFitLiveOnly: boolean;
     head?: BlockedHead;
     /** Bytes; weight mode only. */
@@ -62,21 +62,27 @@ export interface BlockedDetail {
 export declare function describeBlock(i: BlockInputs): BlockedDetail;
 /** At most this many `blocked` events per ticket; the `acquire` summary still counts every interval. */
 export declare const MAX_BLOCKED_EVENTS = 20;
-/** The `acquire` event's summary of a wait: milliseconds held per reason, and how many of them a backfill would have admitted the waiter. */
+/** Whether a backfill would have admitted a waiter at a poll: it fit against the live holders alone and none of `HOLDS_BACKFILL` held the poll. */
+export declare const backfillable: (detail: Pick<BlockedDetail, "reasons" | "wouldFitLiveOnly">) => boolean;
+/**
+ * The summary the `acquire` and `timeout` events carry for a ticket that was refused at least once: milliseconds held per reason, and
+ * `backfillMs`, the milliseconds of polls that were `backfillable`. The time before the first refused poll (a busy mutex or an error
+ * on the first polls) is in neither, so the figures can sum to less than `waitedMs`.
+ */
 export interface BlockedSummary {
     blockedMs: Partial<Record<BlockedReason, number>>;
-    wouldFitLiveOnlyMs: number;
+    backfillMs: number;
 }
 /**
- * One ticket's record of its refused polls. `record` returns whether the poll's reason set differs from the last one's, which
- * is when an event is written (up to `MAX_BLOCKED_EVENTS`); each interval between two recorded polls is credited to the earlier
+ * One ticket's record of its refused polls. `record` returns whether the poll's reason set or its `wouldFitLiveOnly` differs from the last
+ * one's, which is when an event is written (up to `MAX_BLOCKED_EVENTS`); each interval between two recorded polls is credited to the earlier
  * poll's reasons, so a poll that found the mutex busy, which records nothing, stays inside the interval it fell in. Times are the
  * `waitedMs` `attempt()` is given, on the lease's own clock.
  */
 export declare class BlockedTracker {
     private last;
     private readonly ms;
-    private fitMs;
+    private backfillMs;
     private written;
     private credit;
     record(waitedMs: number, detail: Pick<BlockedDetail, "reasons" | "wouldFitLiveOnly">): boolean;

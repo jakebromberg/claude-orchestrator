@@ -1,7 +1,7 @@
 import { type FreeBudget } from "./headroom.js";
 import { type HeadroomSampler } from "./headroom-sampler.js";
 import { ensureOwnSubdir, isOwnDir } from "./lease-dir.js";
-import { type BlockedDetail, type BlockedReason } from "./lease-blocked.js";
+import { type BlockedDetail, type BlockedReason, type BlockedSummary } from "./lease-blocked.js";
 import { type MemorySignals, type PressureLevel, type PressurePolicy, type PressureSampler } from "./memory-pressure.js";
 import { isPid, pidAlive } from "./ps.js";
 export { ensureOwnSubdir, isOwnDir, isPid, pidAlive };
@@ -35,9 +35,9 @@ export type LeaseEvent = ({
     weights?: Weights & {
         weight: number;
     };
-    /** Only on a ticket that was refused at least once: the milliseconds each reason held it, and how many of them a backfill would have admitted it (`wouldFitLiveOnly`). Each interval between two refused polls goes to the earlier poll's reasons. */
+    /** Only on a ticket that was refused at least once, as on `timeout`: see `BlockedSummary`. `backfillMs` is the time of polls where the waiter fit against the live holders alone and no gate, `behindGated` or step 0 held it. Each interval between two refused polls goes to the earlier poll's reasons. */
     blockedMs?: Partial<Record<BlockedReason, number>>;
-    wouldFitLiveOnlyMs?: number;
+    backfillMs?: number;
 }
 /** A refused poll of a ticketed waiter whose reason set differs from its previous poll's (at most 20 per ticket); `waitedMs` is the wait so far. */
  | ({
@@ -57,12 +57,12 @@ export type LeaseEvent = ({
     reason: ReapReason;
 }
 /** `level` is the confirmed level of a `stopped` refusal. */
- | {
+ | ({
     type: "timeout";
     refused: "max-wait" | "stopped" | "disk-full";
     waitedMs: number;
     level?: PressureLevel;
-}
+} & Partial<BlockedSummary>)
 /** `code` and `message` describe the I/O error; a busy mutex has neither. */
  | {
     type: "fail-open";
