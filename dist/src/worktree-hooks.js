@@ -155,9 +155,14 @@ export function deriveWorktreeHooks(options = {}) {
             if (!existsSync(wtPath))
                 return;
             const branch = getBranchName(issue);
-            // A slot is reset and kept warm, never deleted, and `release` refuses work that has not landed.
-            if (slots && wtPath !== freshPathOf(issue) && isSlotPath(wtPath)) {
-                await slots.release(repoDir, wtPath, branch);
+            // The branch's worktree can be one the engine never made (a hand-made or fix-agent worktree), and `--force`
+            // would discard its uncommitted changes: only a slot (released: it is reset and kept warm, and `release`
+            // refuses work that has not landed) or the fresh path (removed, as always) is acted on.
+            if (slots && wtPath !== freshPathOf(issue)) {
+                if (isSlotPath(wtPath))
+                    await slots.release(repoDir, wtPath, branch);
+                else
+                    slots.leaveAlone(repoDir, wtPath, branch);
                 return;
             }
             try {
@@ -166,7 +171,6 @@ export function deriveWorktreeHooks(options = {}) {
             catch {
                 // Best effort — a leftover worktree dir shouldn't fail the run.
             }
-            slots?.forget(repoDir, branch);
         },
     };
 }
