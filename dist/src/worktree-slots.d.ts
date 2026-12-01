@@ -56,6 +56,8 @@ export declare class WorktreeSlots {
     }): Promise<string | undefined>;
     /** Release the slot at `wtPath`. A refusal (uncommitted or unlanded work) is logged, never thrown; the slot stays held. */
     release(repoDir: string, wtPath: string, branch: string): Promise<void>;
+    /** Report a worktree on `branch` that is neither a slot nor where a fresh worktree goes, and so is not the engine's to remove. */
+    leaveAlone(repoDir: string, wtPath: string, branch: string): void;
     /** Forget what is remembered about `branch`'s worktree, once it is gone. */
     forget(repoDir: string, branch: string): void;
     /** The worktree that has `branch` checked out: the slot this process took, else what git lists; `undefined` for none. */
