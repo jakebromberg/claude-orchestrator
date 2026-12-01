@@ -14,7 +14,7 @@
  * its command word (quotes and path removed) and the rest match an anchored pattern. With the default patterns,
  * everything is linear. It is not a shell parser: no expansion, aliases or functions.
  *
- * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorCommand`, same two rules):
+ * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorHookCommand`, same two rules):
  * `xcodebuild` with a `test` or `test-without-building` action and a destination that names an iOS simulator (or a bare `id=`, taken as
  * one) or `-sdk iphonesimulator`, a repo's iOS test wrapper script (`scripts/ios-unit-tests.sh`), or `simctl boot`; a `platform=macOS` destination is not one.
  */
@@ -93,7 +93,7 @@ const SEPARATOR = /([;&|\n()`{}])/;
 /** Leading words after which the command still follows. */
 const PREFIX_WORDS = new Set(["if", "elif", "while", "until", "then", "do", "else", "!", "nohup", "exec", "command"]);
 /** Wrappers that skip option tokens before the operand (`timeout` also a duration); the pattern is the options that take a separate argument. */
-const WRAPPERS = new Map([["time", /^$/], ["env", /^-[uC]$/], ["nice", /^-n$/], ["timeout", /^-[ks]$/]]);
+const WRAPPERS = new Map([["time", /^$/], ["env", /^-[uC]$/], ["nice", /^-n$/], ["timeout", /^-[ks]$/], ["taskpolicy", /^-[tldgcp]$/]]);
 /**
  * Whether a token holds an odd number of `"` or `'`. An English contraction's apostrophe (`Let's`, `don't`, `we're`) is not a
  * quote, but any other letter-quote-letter is, so a single-quoted value glued to a letter (`'a;b'c`) still counts.
@@ -145,13 +145,28 @@ function destinationNamesSimulator(args) {
         const value = raw.slice(quote ? 1 : 0, end < 0 ? undefined : end);
         if (/platform=macOS/i.test(value))
             continue;
-        if (/OS[\s\\]+Simulator/i.test(value) || value.startsWith("id="))
+        // A value that is a shell variable cannot be read, so it counts as a simulator (the rule errs toward a match).
+        if (/OS[\s\\]+Simulator/i.test(value) || value.startsWith("id=") || value.startsWith("$"))
+            return true;
+    }
+    return false;
+}
+/** The options of `xcodebuild` that take a value in the next word, which is never the action even when it reads `test`. */
+const VALUED_OPTIONS = new Set(["-scheme", "-project", "-workspace", "-configuration", "-target", "-testPlan", "-sdk", "-arch", "-toolchain", "-xcconfig", "-derivedDataPath", "-resultBundlePath", "-xctestrun", "-destination", "-destination-timeout", "-clonedSourcePackagesDirPath", "-jobs", "-testLanguage", "-testRegion"]);
+/** Whether a word of `args` that no option takes as its value is `test` or `test-without-building`. */
+function hasTestAction(args) {
+    const words = args.split(" ");
+    for (let i = 0; i < words.length; i++) {
+        const word = words[i];
+        if (VALUED_OPTIONS.has(word))
+            i++;
+        else if (word === "test" || word === "test-without-building")
             return true;
     }
     return false;
 }
 /** Whether the arguments after `xcodebuild` run tests on a simulator: a `test` or `test-without-building` action, and a simulator destination or `-sdk iphonesimulator`. */
-const xcodebuildOnSimulator = (args) => /(?: |^)test(?:-without-building)?(?= |$)/.test(args) && (/ -sdk[= ]iphonesimulator/.test(args) || destinationNamesSimulator(args));
+const xcodebuildOnSimulator = (args) => hasTestAction(args) && (/ -sdk[= ]iphonesimulator/.test(args) || destinationNamesSimulator(args));
 const matchesSimulator = (text, from) => {
     SIMULATOR_COMMANDS.lastIndex = from;
     if (SIMULATOR_COMMANDS.test(text))
@@ -163,7 +178,7 @@ const matchesSimulator = (text, from) => {
 /** Whether `command` runs tests or apps on an iOS simulator, whatever else it names: a `claude-orchestrator-lease` mention does not hide it (`runLeased` classifies the command it was given). Errs toward a match. */
 export const runsOnSimulator = (command) => anySegment(command, matchesSimulator);
 /** `runsOnSimulator` under the hook's exclusions, the same as `isHeavyCommand`'s: a command that names this CLI, or `heavy-queue run` while the shim is installed, is not one. */
-export const isSimulatorCommand = (command, heavyQueueShim = () => false) => !namesLeaseCli(command, heavyQueueShim) && runsOnSimulator(command);
+export const isSimulatorHookCommand = (command, heavyQueueShim = () => false) => !namesLeaseCli(command, heavyQueueShim) && runsOnSimulator(command);
 /**
  * Strips the segment's leading words one whitespace token at a time, then tests the command word and the rest with `matches`. A
  * command word that fails is stripped too when it looks like the tail of a word split at a separator inside it: glued
@@ -196,12 +211,13 @@ function segmentMatches(segment, matches, after = "") {
         }
         if (PREFIX_WORDS.has(w))
             continue;
-        const wrapper = WRAPPERS.get(w);
+        const program = w.slice(w.lastIndexOf("/") + 1);
+        const wrapper = WRAPPERS.get(program);
         if (wrapper) {
             let j = i + 1;
             while (word(j).startsWith("-"))
                 j += wrapper.test(word(j)) ? 2 : 1;
-            i = w === "timeout" ? j : j - 1; // `timeout` also takes a duration
+            i = program === "timeout" ? j : j - 1; // `timeout` also takes a duration
             continue;
         }
         const name = w.replace(/['"]/g, "");
@@ -321,7 +337,7 @@ async function handleEvent(stdin, io) {
     const detached = { id, sessionPid, get expiresAt() { return now() + timeoutMs + GRACE_MS; } };
     const command = String(input.tool_input.command);
     const weight = weightFor(command, cwd, env, () => { });
-    const simulator = isSimulatorCommand(command, () => isHeavyQueueShim(io.heavyQueuePath ?? defaultHeavyQueuePath()));
+    const simulator = isSimulatorHookCommand(command, () => isHeavyQueueShim(io.heavyQueuePath ?? defaultHeavyQueuePath()));
     const got = await acquireLease(opts, { command, cwd, detached, ...(weight !== undefined && { weight }), ...(simulator && { simulator: true }) }, { maxWaitMs: WAIT_MS });
     if (!("leased" in got))
         io.out(decision({ permissionDecision: "deny", permissionDecisionReason: formatRefusal(got, leaseStatus(opts)) }));

@@ -14,7 +14,7 @@
  * its command word (quotes and path removed) and the rest match an anchored pattern. With the default patterns,
  * everything is linear. It is not a shell parser: no expansion, aliases or functions.
  *
- * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorCommand`, same two rules):
+ * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorHookCommand`, same two rules):
  * `xcodebuild` with a `test` or `test-without-building` action and a destination that names an iOS simulator (or a bare `id=`, taken as
  * one) or `-sdk iphonesimulator`, a repo's iOS test wrapper script (`scripts/ios-unit-tests.sh`), or `simctl boot`; a `platform=macOS` destination is not one.
  */
@@ -29,7 +29,7 @@ export declare function isHeavyCommand(command: string, extraPatterns?: readonly
 /** Whether `command` runs tests or apps on an iOS simulator, whatever else it names: a `claude-orchestrator-lease` mention does not hide it (`runLeased` classifies the command it was given). Errs toward a match. */
 export declare const runsOnSimulator: (command: string) => boolean;
 /** `runsOnSimulator` under the hook's exclusions, the same as `isHeavyCommand`'s: a command that names this CLI, or `heavy-queue run` while the shim is installed, is not one. */
-export declare const isSimulatorCommand: (command: string, heavyQueueShim?: () => boolean) => boolean;
+export declare const isSimulatorHookCommand: (command: string, heavyQueueShim?: () => boolean) => boolean;
 /**
  * Whether a hook's stdin is a heavy `PreToolUse` `Bash` call with the gate (`CO_LEASE_HOOK=on`) open.
  * Reads only `hook_event_name`, `tool_name` and `tool_input.command`; malformed input is not heavy and never throws.

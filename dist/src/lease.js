@@ -161,7 +161,7 @@ function parseHolder(text) {
     try {
         const { priority, ...rec } = JSON.parse(text) ?? {};
         // A `priority` that is not the string "high" reads as absent, as on a ticket.
-        return isPid(rec?.pid) && (rec.childPid === undefined || isPid(rec.childPid)) && typeof rec.startedAt === "number" && (rec.expiresAt === undefined || Number.isFinite(rec.expiresAt)) ? { ...rec, weight: positive(rec.weight), resumedAt: positive(rec.resumedAt), claimedAt: positive(rec.claimedAt), ...(priority === "high" && { priority }) } : null;
+        return isPid(rec?.pid) && (rec.childPid === undefined || isPid(rec.childPid)) && typeof rec.startedAt === "number" && (rec.expiresAt === undefined || Number.isFinite(rec.expiresAt)) ? { ...rec, weight: positive(rec.weight), resumedAt: positive(rec.resumedAt), claimedAt: positive(rec.claimedAt), ...(priority === "high" && { priority }), parent: typeof rec.parent === "string" ? rec.parent : undefined } : null;
     }
     catch {
         return null;
@@ -201,7 +201,7 @@ function parseTicket(text) {
             return null;
         // A field of the wrong type reads as absent, so such a ticket counts instead of comparing as a string.
         const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
-        return { ...t, capacity: num(t.capacity), ceiling: num(t.ceiling), ready: typeof t.ready === "boolean" ? t.ready : undefined, override: t.override === true, weight: positive(t.weight), priority: t.priority === "high" ? "high" : undefined, fits: typeof t.fits === "boolean" ? t.fits : undefined, waitedMs: num(t.waitedMs) };
+        return { ...t, capacity: num(t.capacity), ceiling: num(t.ceiling), ready: typeof t.ready === "boolean" ? t.ready : undefined, override: t.override === true, weight: positive(t.weight), priority: t.priority === "high" ? "high" : undefined, holdsHeavy: t.holdsHeavy === true ? true : undefined, fits: typeof t.fits === "boolean" ? t.fits : undefined, waitedMs: num(t.waitedMs) };
     }
     catch {
         return null;
@@ -541,7 +541,7 @@ function recordedCommand({ command, label }) {
     const cut = CUT.exec(command);
     return (cut ? `${command.slice(0, cut.index + cut[0].length)}…` : command).slice(0, COMMAND_MAX);
 }
-function createHolder(opts, cls, meta, command, admission, holderId) {
+function createHolder(opts, cls, meta, command, admission, holderId, parent) {
     const now = opts.now ?? Date.now;
     const { detached } = meta;
     const id = holderId ?? detached?.id ?? `${process.pid}-${randomBytes(4).toString("hex")}`;
@@ -555,6 +555,8 @@ function createHolder(opts, cls, meta, command, admission, holderId) {
         rec.suspendable = true;
     if (meta.priority === "high")
         rec.priority = "high";
+    if (parent !== undefined)
+        rec.parent = parent;
     if (positive(meta.weight) !== undefined)
         rec.weight = meta.weight;
     const write = () => writeFileAtomic(file, JSON.stringify(rec));
@@ -656,9 +658,9 @@ function weigh(opts, cls, { step, capacity = 0, signals }, live) {
  * is live or ahead and the step is above 0 (a command heavier than the budget runs alone, and a head-of-line waiter blocks
  * lighter ones behind it), and a refused one writes or refreshes its ticket. Without a `ticketId` (`tryAcquireLease`) it is admitted
  * only when it fits and no ticket counts as ahead, and writes none. Caller code (`warn`, `onEvent`) runs only after the mutex is released,
- * so a slow callback cannot outlive its staleness window. `holderId`, when set, names the holder it writes (the simulator and heavy holders of one command share it).
+ * so a slow callback cannot outlive its staleness window. `from` carries what the two acquires of a simulator command share: the id of the holder written, its `parent`, and whether its ticket `holdsHeavy`.
  */
-function attempt(opts, cls, meta, waitedMs, ticketId, blocked, holderId) {
+function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
     const snap = snapshot(opts, cls);
     const { level, capacity } = snap;
     const overridden = (opts.headroom ?? opts.level).overridden?.() === true;
@@ -738,7 +740,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, holderId) {
                 if (ready && !behindGated && fits && (ticketId !== undefined || ahead.length === 0)) {
                     if (gated)
                         writeMark(opts.dir, "lastAdmit", nowMs);
-                    r = { kind: "admitted", handle: createHolder(opts, cls, meta, command, admission, holderId) };
+                    r = { kind: "admitted", handle: createHolder(opts, cls, meta, command, admission, from?.holderId, from?.parent) };
                     try {
                         if (mine)
                             removeTicket(opts, cls, mine.id);
@@ -749,7 +751,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, holderId) {
                 }
                 else {
                     if (ticketId !== undefined) {
-                        writeTicket(opts, cls, { seq, id: ticketId, pid: process.pid, label: command, gated, capacity, ceiling: cls.ceiling(opts), ready: ready && !behindGated, fits, waitedMs, ...(meta.priority === "high" && { priority: "high" }), ...(overridden && { override: true }), ...(usable !== undefined && { weight: myWeight }) });
+                        writeTicket(opts, cls, { seq, id: ticketId, pid: process.pid, label: command, gated, capacity, ceiling: cls.ceiling(opts), ready: ready && !behindGated, fits, waitedMs, ...(from?.holdsHeavy && { holdsHeavy: true }), ...(meta.priority === "high" && { priority: "high" }), ...(overridden && { override: true }), ...(usable !== undefined && { weight: myWeight }) });
                         if (blocked) {
                             // Logging only, so a throw here (the outer catch would read it as an I/O error and fail open) must never change the refusal.
                             try {
@@ -906,22 +908,46 @@ export function acquireSessionLease(opts, meta, wait = {}) {
 }
 /** How long past the longest wait a detached simulator holder stays live while it waits for its heavy slot: the 60 s grace of hook mode. */
 const DETACHED_WAIT_GRACE_MS = 60_000;
+/** The heavy holder a simulator command runs under: the inherited id when it is live in the heavy class, else the `parent` that a live simulator holder of that id records when that parent is live there. */
+function heavyHolderOf(opts, inherited) {
+    if (!inherited)
+        return undefined;
+    const heavy = liveOf(opts, HEAVY);
+    if (heavy.some((h) => h.id === inherited))
+        return inherited;
+    const parent = liveOf(opts, SIMULATOR).find((h) => h.id === inherited)?.parent;
+    return parent !== undefined && heavy.some((h) => h.id === parent) ? parent : undefined;
+}
 /**
- * A simulator command's acquire: the simulator slot first, then a heavy slot, both under one holder id and one wait budget (`maxWaitMs`
- * counts from the start across the two). The order is a total order on the classes, so a holder of either never waits on a holder that
- * waits on it, and a command waiting for a heavy slot holds the simulator slot, so a second simulator command cannot pass it. A refusal
- * from the simulator slot carries `slot: "simulator"`; one from the heavy slot gives the simulator slot back and names none. The id is the
- * detached id, else the inherited holder's when that holder is live in either class (a nested call then borrows what its parent holds and
- * takes only what it lacks), else a fresh one. A detached simulator holder is written to outlive the heavy wait and its expiry moves to the
- * command's own once the heavy slot is taken. The simulator holder is not gated, suspendable or weighed: those belong to the heavy slot.
+ * A simulator command's acquire: the simulator slot first, then a heavy slot, one wait budget (`maxWaitMs` counts from the start across the
+ * two). A command waiting for a heavy slot holds the simulator slot, so a second simulator command cannot pass it. A refusal from the
+ * simulator slot carries `slot: "simulator"`; one from the heavy slot gives the simulator slot back and names none.
+ *
+ * Ids. A simulator holder always has an id of its own: the detached id, else a fresh one, except that a command whose inherited id is
+ * already a live simulator holder borrows it. A command that inherits a heavy holder's id (its parent holds heavy only) therefore waits
+ * for the slot like any other, writes `simulator/<fresh>.json` with `parent` set to the heavy holder, borrows the parent's heavy slot, and
+ * hands the fresh id to its children, which borrow both slots (heavy through `parent`). Siblings that inherit only the parent's id do not
+ * share a record, so one finishing cannot free the slot under another.
+ *
+ * Deadlock. The classes are not a total order for a command that already holds heavy (a nested call): it takes simulator after heavy,
+ * while an unrelated command takes simulator before heavy and may hold the slot while it waits for the heavy slot the parent fills. So
+ * the unrelated command, which has not started its command, yields: a simulator ticket marked `holdsHeavy` makes a simulator holder that
+ * is still waiting for heavy release the simulator slot and queue again (wound-wait), and the holder of heavy goes first.
+ *
+ * A detached simulator holder is written to outlive the heavy wait and its expiry moves to the command's own once the heavy slot is
+ * taken. A simulator class that fails open (an I/O error in its directory) does not skip the heavy slot. `wait.signal` aborting gives the
+ * simulator slot back at once. The simulator holder is not gated, suspendable or weighed: those belong to the heavy slot.
  */
 async function acquireWithSimulator(opts, meta, wait) {
     const now = opts.now ?? Date.now;
     const startMs = now();
     const { simulator: _simulator, ...heavyMeta } = meta;
-    const inherited = opts.inheritedHolderId;
-    const holderId = meta.detached?.id ?? (inherited && [HEAVY, SIMULATOR].some((cls) => liveOf(opts, cls).some((h) => h.id === inherited)) ? inherited : `${process.pid}-${randomBytes(4).toString("hex")}`);
     const { detached } = meta;
+    const inherited = opts.inheritedHolderId;
+    const heavyFrom = heavyHolderOf(opts, inherited);
+    const borrowsSimulator = inherited !== undefined && liveOf(opts, SIMULATOR).some((h) => h.id === inherited);
+    const holderId = detached?.id ?? (borrowsSimulator ? inherited : `${process.pid}-${randomBytes(4).toString("hex")}`);
+    const heavyOpts = { ...opts, inheritedHolderId: heavyFrom };
     const deadline = () => Math.min(startMs + (wait.maxWaitMs ?? Infinity) + DETACHED_WAIT_GRACE_MS, now() + DETACHED_TTL_MAX_MS);
     const simMeta = {
         command: meta.command,
@@ -930,46 +956,73 @@ async function acquireWithSimulator(opts, meta, wait) {
         ...(meta.priority !== undefined && { priority: meta.priority }),
         ...(detached && { detached: { id: detached.id, sessionPid: detached.sessionPid, get expiresAt() { return deadline(); } } }),
     };
-    const simulator = await acquire(opts, SIMULATOR, simMeta, { ...wait, onWait: wait.onWait && ((s) => wait.onWait({ ...s, slot: "simulator" })) }, detached?.id, { startMs, holderId });
-    if (!("leased" in simulator))
-        return { ...simulator, slot: "simulator" };
-    if (!simulator.leased)
-        return simulator;
-    let heavy;
+    const onSimulatorWait = wait.onWait && ((s) => wait.onWait({ ...s, slot: "simulator" }));
+    let held;
+    const onAbort = () => held?.release();
+    wait.signal?.addEventListener("abort", onAbort, { once: true });
     try {
-        heavy = await acquire(opts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId });
-    }
-    finally {
-        if (!heavy || !("leased" in heavy))
-            simulator.release();
-    }
-    if (!("leased" in heavy))
-        return heavy;
-    if (detached)
-        simulator.setExpiresAt?.(detached.expiresAt);
-    let released = false;
-    return {
-        id: heavy.id,
-        leased: heavy.leased,
-        admission: { ...heavy.admission, simulator: { live: simulator.admission.live, capacity: simulator.admission.capacity } },
-        childEnv: () => heavy.childEnv(),
-        setChildPid(pid, pgid) {
-            simulator.setChildPid(pid);
-            heavy.setChildPid(pid, pgid);
-        },
-        ...(heavy.setSuspended && { setSuspended: (on, resumedAt) => heavy.setSuspended(on, resumedAt) }),
-        release(outcome) {
-            if (released)
-                return;
-            released = true;
+        for (;;) {
+            const simulator = await acquire(opts, SIMULATOR, simMeta, { ...wait, onWait: onSimulatorWait }, detached?.id, { startMs, holderId, ...(heavyFrom !== undefined && { parent: heavyFrom, holdsHeavy: true }) });
+            if (!("leased" in simulator))
+                return { ...simulator, slot: "simulator" };
+            // The simulator class failed open: the command still takes its heavy slot.
+            if (!simulator.leased)
+                return await acquire(heavyOpts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId });
+            held = simulator;
+            let yielded = false;
+            const yieldWhen = heavyFrom !== undefined ? undefined : () => (yielded = simulatorWaiterHoldsHeavy(opts));
+            let heavy;
             try {
-                heavy.release(outcome);
+                heavy = await acquire(heavyOpts, HEAVY, heavyMeta, wait, detached?.id, { startMs, holderId, yieldWhen });
             }
             finally {
-                simulator.release(outcome);
+                if (!heavy || !("leased" in heavy))
+                    simulator.release();
             }
-        },
-    };
+            if (!("leased" in heavy)) {
+                if (yielded)
+                    continue;
+                return heavy;
+            }
+            if (detached)
+                simulator.setExpiresAt?.(detached.expiresAt);
+            let released = false;
+            return {
+                id: simulator.id,
+                leased: true,
+                admission: { ...heavy.admission, simulator: { live: simulator.admission.live, capacity: simulator.admission.capacity } },
+                childEnv: () => simulator.childEnv(),
+                setChildPid(pid, pgid) {
+                    simulator.setChildPid(pid);
+                    heavy.setChildPid(pid, pgid);
+                },
+                ...(heavy.setSuspended && { setSuspended: (on, resumedAt) => heavy.setSuspended(on, resumedAt) }),
+                release(outcome) {
+                    if (released)
+                        return;
+                    released = true;
+                    try {
+                        heavy.release(outcome);
+                    }
+                    finally {
+                        simulator.release(outcome);
+                    }
+                },
+            };
+        }
+    }
+    finally {
+        wait.signal?.removeEventListener("abort", onAbort);
+    }
+}
+/** Whether an eligible simulator ticket belongs to a command that already holds heavy; an I/O error reads as none. */
+function simulatorWaiterHoldsHeavy(opts) {
+    try {
+        return scanTickets(opts, SIMULATOR, false).some((t) => t.eligible && t.holdsHeavy);
+    }
+    catch {
+        return false;
+    }
 }
 async function acquire(opts, cls, meta, wait, id, from = {}) {
     const ticketId = id ?? `${process.pid}-${randomBytes(4).toString("hex")}`;
@@ -992,9 +1045,16 @@ async function pollForLease(opts, cls, meta, wait, ticketId, from) {
     const blocked = new BlockedTracker();
     for (;;) {
         const waitedMs = now() - start;
-        const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked, from.holderId);
+        if (wait.signal?.aborted) {
+            const { level } = snapshot(opts, cls);
+            emit(opts, cls, { type: "timeout", refused: "stopped", waitedMs, level });
+            return { refused: "stopped", waitedMs, level, live: 0 };
+        }
+        const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked, from);
         if (r.kind === "admitted")
             return r.handle;
+        if (r.kind === "full" && from.yieldWhen?.())
+            return { refused: "stopped", waitedMs, level: r.level, live: 0 };
         busySince = r.kind === "busy" ? (busySince ?? now()) : undefined;
         const code = r.kind === "error" ? diskFullCode(r.error) : undefined;
         if (code !== undefined) {
