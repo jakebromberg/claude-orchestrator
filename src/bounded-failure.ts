@@ -1,7 +1,7 @@
-/** True for an `execSync`/`spawnSync` failure caused by its `timeout` option (ETIMEDOUT, or the kill signal it sends). */
+/** True for an `execSync`/`spawnSync`/`execFile` failure caused by its `timeout` option (ETIMEDOUT, SIGTERM, or `killed: true`). */
 export function isTimeoutError(error: unknown): boolean {
-  const e = error as { code?: unknown; signal?: unknown } | null;
-  return e?.code === "ETIMEDOUT" || e?.signal === "SIGTERM";
+  const e = error as { code?: unknown; signal?: unknown; killed?: unknown } | null;
+  return e?.code === "ETIMEDOUT" || e?.signal === "SIGTERM" || e?.killed === true;
 }
 
 /** One line for the failure of a call bounded at `boundMs`: `timed out at the <n> s bound`, else the error's non-empty lines joined with `; `. */

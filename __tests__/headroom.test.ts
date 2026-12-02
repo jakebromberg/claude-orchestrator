@@ -126,8 +126,8 @@ describe("replay of the 2026-10-14 recording", () => {
     const back = rows.findIndex((r, i) => i > 0 && r.level === "normal" && rows[i - 1]!.level === "warning");
     expect(steps[back - 1]).toBe(2);
     expect(steps[back]).toBe(2);
-    // The recording ends 377 s after the return to normal: one ramp window, so step 2 has risen once.
-    expect(steps.at(-1)).toBe(3);
+    // The recording ends 377 s after the return to normal: with RAMP_MS = 120 s, step 2 climbs to 3 at 120 s and 4 at 240 s, one step at a time.
+    expect(steps.at(-1)).toBe(4);
     expect(steps.slice(back).every((s, i, all) => i === 0 || (s - all[i - 1]! >= 0 && s - all[i - 1]! <= 1))).toBe(true);
   });
 });

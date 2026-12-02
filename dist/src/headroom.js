@@ -2,11 +2,12 @@
 export const MAX_STEP = 4;
 /**
  * How long a heavy holder takes to grow into the memory it will use. Until a holder is this old, admission charges its full weight and
- * the free reading is not trusted to include it. A conservative placeholder, not a measured ramp: `pressure.jsonl` from 2026-10-19 (13:37 PDT
- * onward) is too thin to give a value (samples 10 to 60 s apart, free memory moving 10 points in 10 s with other use, holders living seconds
- * to minutes, all of them short hook holders, so no reading shows a heavy holder growing). It is also `riseHoldMs`. Revisit when a long-lived holder can be followed through its growth.
+ * the free reading is not trusted to include it. Measured from 8 days of `pressure.jsonl` + `events.jsonl` (2026-11-24 to 2026-12-02;
+ * 9,573 samples, 5,738 heavy runs, 585 runs >= 60 s): median time to minimum `freePct` on >= 60 s builds is 110 s and p75 warning/critical
+ * dip duration is 100 s (p50 30 s), whereas the previous 300 s placeholder left 80% of `level=normal` samples throttled below step 4.
+ * `DEFAULT_STEP_TABLE.riseHoldMs` shares this window so a step rise does not outrun a freshly admitted holder's memory ramp.
  */
-export const RAMP_MS = 300_000;
+export const RAMP_MS = 120_000;
 /** The owner's Q1 table: `normal` 4, `warning` 3 at 40% free or more, 2 at 30 to 39%, 1 under 30%, `critical` 0, and a rise of one step per ramp window (a rise must not outrun holders that have not grown yet; the session row shares it). */
 export const DEFAULT_STEP_TABLE = {
     warning: [
