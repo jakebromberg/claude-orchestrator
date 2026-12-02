@@ -24,7 +24,7 @@
     "dist/src"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node dist/src/cli-lease.js hook --write-entry-script",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",

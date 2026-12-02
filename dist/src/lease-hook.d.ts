@@ -63,8 +63,24 @@ export interface HookIo {
     /** Test seam: git hook probe for `git push`. */
     hasGitHook?: GitHookProbe;
 }
-/** The `hook` subcommand's arguments after `hook`. Always returns 0: hook mode never fails a call. */
+/** The `hook` subcommand's arguments after `hook`. Always returns 0 for live hook invocations; `--write-entry-script` propagates build errors. */
 export declare function runHook(args: string[], io: HookIo): Promise<number>;
+/** Default path for the generated thin shell entry script beside `cliLeasePath`. */
+export declare function defaultHookEntryPath(cliLeasePath?: string): string;
+/** The `grep -E` pre-filter expression for `PreToolUse` commands. */
+export declare function preFilterWords(): string;
+/**
+ * Generates the executable POSIX `/bin/sh` entry script (`dist/src/lease-hook-entry.sh`).
+ * - `pre` mode (default): runs the `CO_LEASE_HOOK` gate and `grep -qE` pre-filter (bypassed when
+ *   `CO_LEASE_PATTERNS_FILE` is set) so non-heavy calls never start `node`.
+ * - `post` mode (`PostToolUse` / `PostToolUseFailure`): exits immediately without reading stdin when no
+ *   `hook-*.json` holder exists in the lease directory, and otherwise checks whether any `tool_use_id` in
+ *   the payload has an active holder file before starting `node` (avoiding `grep` over multi-MB stdout).
+ * `$PPID` is captured before the pipe because node's parent inside a pipeline is a forked subshell.
+ */
+export declare function hookEntryScript(cliLeasePath?: string): string;
+/** Atomically writes the executable thin shell entry script beside `cliLeasePath` and returns its path. */
+export declare function writeHookEntryScript(cliLeasePath?: string, entryPath?: string): string;
 export interface HookEntry {
     matcher: "Bash";
     hooks: [{
@@ -74,9 +90,9 @@ export interface HookEntry {
     }];
 }
 /**
- * The `hooks` settings for the user to install, one `Bash` entry per event. The shell runs the gate and a word
- * pre-filter (bypassed when `CO_LEASE_PATTERNS_FILE` is set) so most calls never start `node`; `$PPID` is read before
- * the pipe because node's parent inside a pipeline is a forked subshell. `cliLeasePath` is this build's own `cli-lease.js`.
+ * The `hooks` settings for the user to install, one `Bash` entry per event. Each delegates via `exec /bin/sh` to the
+ * build-generated `lease-hook-entry.sh` beside `cliLeasePath`, so `~/.claude/settings.json` never drifts when
+ * `DEFAULT_PATTERNS` changes and `$PPID` stays the parent session PID.
  */
 export declare function settingsEntries(cliLeasePath?: string): {
     hooks: Record<"PreToolUse" | "PostToolUse" | "PostToolUseFailure", [HookEntry]>;

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultLeaseOptions, leaseStatus, tryAcquireLease, releaseHolder, type LeaseEvent, type LeaseOptions } from "../src/lease.js";
-import { isHeavyCommand, isHeavyHookCall, runHook, settingsEntries } from "../src/lease-hook.js";
+import { hookEntryScript, isHeavyCommand, isHeavyHookCall, preFilterWords, runHook, settingsEntries } from "../src/lease-hook.js";
 import { failFsCall, isolatedLeaseEnv, scriptedLease, unwritableLeaseDir, type FakeLeaseClock, type ScriptedLease } from "./helpers/lease.js";
 
 const CLI = "/opt/co/dist/src/cli-lease.js";
@@ -489,18 +489,21 @@ describe("settingsEntries", () => {
     expect(entries.hooks.PostToolUseFailure[0]!.hooks[0]).not.toHaveProperty("timeout");
   });
 
-  it("runs the CLI by its shell-quoted path, after the gate, the pre-filter and the PID capture", () => {
-    for (const event of ["PreToolUse", "PostToolUse", "PostToolUseFailure"] as const) {
+  it("delegates via exec /bin/sh to the shell-quoted entry script after the gate, with pre/post mode", () => {
+    for (const [event, mode] of [["PreToolUse", "pre"], ["PostToolUse", "post"], ["PostToolUseFailure", "post"]] as const) {
       const command = commandOf(event);
-      expect(command).toMatch(/^\[ "\$\{CO_LEASE_HOOK:-\}" = on \] \|\| exit 0; input=\$\(cat\); \[ -n "\$\{CO_LEASE_PATTERNS_FILE:-\}" \] \|\| printf '%s' "\$input" \| grep -qE '[^']+' \|\| exit 0; \[ -f '\/opt\/it'\\''s here\/dist\/src\/cli-lease\.js' \] \|\| \{ [^}]+>&2; exit 0; \}; sp=\$PPID; /);
-      expect(command).toMatch(/printf '%s' "\$input" \| CO_LEASE_SESSION_PID=\$sp exec node '\/opt\/it'\\''s here\/dist\/src\/cli-lease\.js' hook$/);
+      expect(command).toMatch(/^\[ "\$\{CO_LEASE_HOOK:-\}" = on \] \|\| exit 0; \[ -f '\/opt\/it'\\''s here\/dist\/src\/lease-hook-entry\.sh' \] \|\| \{ [^}]+>&2; exit 0; \}; exec \/bin\/sh '\/opt\/it'\\''s here\/dist\/src\/lease-hook-entry\.sh' (pre|post)$/);
+      expect(command.endsWith(` ${mode}`)).toBe(true);
     }
+    const script = hookEntryScript("/opt/it's here/dist/src/cli-lease.js");
+    expect(script).toContain("cli='/opt/it'\\''s here/dist/src/cli-lease.js'");
+    expect(script).toContain("LC_ALL=C grep -qE '");
+    expect(script).toContain("CO_LEASE_SESSION_PID=$sp exec node \"$cli\" hook");
   });
 
-  // The pre-filter runs real `grep -E` on the whole hook JSON, so it sees the command as JSON encodes it (`\t`, `\n`, `\"`)
-  // and, on the Post events, the tool's output too.
+  // The pre-filter runs real `grep -E` on the whole hook JSON, so it sees the command as JSON encodes it (`\t`, `\n`, `\"`).
   const prefilter = (payload: unknown): boolean => {
-    const words = /grep -qE '([^']+)'/.exec(commandOf("PreToolUse"))![1]!;
+    const words = preFilterWords();
     const input = JSON.stringify(payload);
     const grep = spawnSync("grep", ["-qE", words], { input }).status === 0;
     // The words must read the same as a JS RegExp, so no POSIX classes (`[[:alnum:]]`) or `\s`.
