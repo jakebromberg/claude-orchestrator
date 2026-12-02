@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
-import { isHeavyCommand, isSimulatorHookCommand, runsOnSimulator, settingsEntries } from "../src/lease-hook.js";
+import { isHeavyCommand, isSimulatorHookCommand, preFilterWords, runsOnSimulator } from "../src/lease-hook.js";
 
 const SIM = "platform=iOS Simulator,name=iPhone 17";
 
@@ -163,7 +163,7 @@ describe("taskpolicy as a wrapper", () => {
 });
 
 describe("the shell pre-filter", () => {
-  const words = /grep -qE '([^']+)'/.exec(settingsEntries("/opt/co/dist/src/cli-lease.js").hooks.PreToolUse[0].hooks[0].command)![1]!;
+  const words = preFilterWords();
   const filtered = (command: string): boolean => {
     const input = JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command } });
     const grep = spawnSync("grep", ["-qE", words], { input }).status === 0;

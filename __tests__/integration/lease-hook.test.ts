@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { settingsEntries } from "../../src/lease-hook.js";
+import { defaultHookEntryPath, settingsEntries, writeHookEntryScript } from "../../src/lease-hook.js";
 import { isolatedLeaseEnv } from "../helpers/lease.js";
 
 /**
@@ -71,16 +71,19 @@ describe("lease hook mode (integration)", () => {
     expect(loaded).toEqual({ code: 0, stdout: "loaded\n", stderr: "" });
   });
 
-  it("prints entries that point at the printing build, not CO_HOME", async () => {
+  it("prints entries that point at the printing build's entry script, not CO_HOME", async () => {
     const printed = await run("node", [distCli, "hook", "--print-settings-entry"], { ...env, CO_HOME: "/elsewhere/claude-orchestrator" });
     expect(printed.code).toBe(0);
     expect(printed.stderr).toBe("");
+    const entryPath = defaultHookEntryPath(distCli);
     const { hooks } = JSON.parse(printed.stdout) as { hooks: Record<string, { matcher: string; hooks: { command: string; timeout?: number }[] }[]> };
     expect(Object.keys(hooks)).toEqual(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
     expect(hooks.PreToolUse![0]!.hooks[0]!.timeout).toBe(500);
+    expect(hooks.PreToolUse![0]!.hooks[0]!.command).toContain(`exec /bin/sh '${entryPath}' pre`);
+    expect(hooks.PostToolUse![0]!.hooks[0]!.command).toContain(`exec /bin/sh '${entryPath}' post`);
+    expect(hooks.PostToolUseFailure![0]!.hooks[0]!.command).toContain(`exec /bin/sh '${entryPath}' post`);
     for (const [entry] of Object.values(hooks)) {
       expect(entry!.matcher).toBe("Bash");
-      expect(entry!.hooks[0]!.command).toContain(` exec node '${distCli}' hook`);
       expect(entry!.hooks[0]!.command).not.toContain("elsewhere");
     }
   });
@@ -100,17 +103,23 @@ describe("lease hook mode (integration)", () => {
     }
   });
 
-  it("runs a printed command whose CLI path is missing under /bin/sh: exit 0, no stdout, one stderr line naming the path, and none when filtered out", async () => {
-    const missing = join(leaseDir, "gone", "cli-lease.js");
-    const command = settingsEntries(missing).hooks.PreToolUse[0].hooks[0].command;
-    for (const event of ["PreToolUse", "PostToolUse"]) {
-      const gated = await run("/bin/sh", ["-c", command], env, hookInput("npm test", { hook_event_name: event, tool_use_id: "toolu_gone" }));
-      expect(gated).toMatchObject({ code: 0, stdout: "" });
-      expect(gated.stderr.trimEnd().split("\n")).toHaveLength(1);
-      expect(gated.stderr).toContain(missing);
-      expect(gated.stderr).toMatch(/print .*again/);
-    }
-    expect(await run("/bin/sh", ["-c", command], env, hookInput("ls"))).toEqual({ code: 0, stdout: "", stderr: "" });
+  it("warns once on stderr and exits 0 when the entry script or CLI path is missing, and stays silent when filtered out", async () => {
+    const missingCli = join(leaseDir, "gone", "cli-lease.js");
+    const missingEntry = defaultHookEntryPath(missingCli);
+    const missingCmd = settingsEntries(missingCli).hooks.PreToolUse[0].hooks[0].command;
+    const missingRes = await run("/bin/sh", ["-c", missingCmd], env, hookInput("npm test", { tool_use_id: "toolu_gone" }));
+    expect(missingRes).toMatchObject({ code: 0, stdout: "" });
+    expect(missingRes.stderr.trimEnd().split("\n")).toHaveLength(1);
+    expect(missingRes.stderr).toContain(missingEntry);
+    expect(missingRes.stderr).toMatch(/print .*again/);
+
+    // Entry script present, but cli-lease.js missing: warns on heavy command, silent on light command.
+    const orphanEntry = writeHookEntryScript(missingCli, join(leaseDir, "orphan-entry.sh"));
+    const heavyRes = await run("/bin/sh", [orphanEntry, "pre"], env, hookInput("npm test", { tool_use_id: "toolu_gone" }));
+    expect(heavyRes).toMatchObject({ code: 0, stdout: "" });
+    expect(heavyRes.stderr.trimEnd().split("\n")).toHaveLength(1);
+    expect(heavyRes.stderr).toContain(missingCli);
+    expect(await run("/bin/sh", [orphanEntry, "pre"], env, hookInput("ls"))).toEqual({ code: 0, stdout: "", stderr: "" });
   });
 
   it("runs the printed command under /bin/sh from this process: its parent PID is the holder's liveness PID, and the Post event releases it", async () => {
@@ -127,5 +136,23 @@ describe("lease hook mode (integration)", () => {
     const post = await run("/bin/sh", ["-c", entry("PostToolUse")], env, hookInput("npm test", { tool_use_id: "toolu_sh", hook_event_name: "PostToolUse" }));
     expect(post).toEqual({ code: 0, stdout: "", stderr: "" });
     expect(existsSync(holder)).toBe(false);
+  });
+
+  it("fast-paths PostToolUse without spawning node on a 2 MB stdout payload when no matching holder exists", async () => {
+    const { hooks } = JSON.parse((await run("node", [distCli, "hook", "--print-settings-entry"], env)).stdout) as {
+      hooks: Record<"PostToolUse", [{ hooks: [{ command: string }] }]>;
+    };
+    const payload = JSON.stringify({
+      hook_event_name: "PostToolUse",
+      tool_name: "Bash",
+      tool_use_id: "toolu_light_1",
+      tool_input: { command: "ls" },
+      tool_response: { stdout: "npm test xcodebuild make ".repeat(90_000) },
+    });
+    const t0 = performance.now();
+    const res = await run("/bin/sh", ["-c", hooks.PostToolUse[0].hooks[0].command], env, payload);
+    const dt = performance.now() - t0;
+    expect(res).toEqual({ code: 0, stdout: "", stderr: "" });
+    expect(dt).toBeLessThan(200);
   });
 });
