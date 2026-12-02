@@ -78,3 +78,14 @@ export interface GatherCollisionInputsDeps {
     onFetchError?: (baseBranch: string, err: Error) => void;
 }
 export declare function gatherCollisionInputs(deps: GatherCollisionInputsDeps): CollisionInput;
+export interface GatherCollisionInputsAsyncDeps extends Omit<GatherCollisionInputsDeps, "runCommand"> {
+    runCommand: (file: string, args: string[]) => string | Promise<string>;
+    /** Test seam: yields between worktrees so timers (e.g. session heartbeats) can fire. Defaults to `setTimeout(r, 0)`. */
+    yieldTurn?: () => Promise<void>;
+}
+/**
+ * Async counterpart of {@link gatherCollisionInputs} that yields to the event loop's timers phase
+ * between the current worktree and each peer worktree (and supports async `runCommand`), keeping
+ * every synchronous stretch within `BLOCKING_BUDGET_MS` regardless of peer count.
+ */
+export declare function gatherCollisionInputsAsync(deps: GatherCollisionInputsAsyncDeps): Promise<CollisionInput>;

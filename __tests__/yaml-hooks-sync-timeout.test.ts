@@ -1,11 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
 const execSync = vi.hoisted(() => vi.fn((..._args: unknown[]) => ""));
-const execFileSync = vi.hoisted(() => vi.fn((..._args: unknown[]) => ""));
+const execFile = vi.hoisted(() => vi.fn((..._args: unknown[]) => {}));
 vi.mock("node:child_process", async (orig) => ({
   ...(await orig<typeof import("node:child_process")>()),
   execSync,
-  execFileSync,
+  execFile,
 }));
 
 import { SYNC_CALL_TIMEOUT_MS } from "../src/sync-budget.js";
@@ -27,7 +27,9 @@ const timeoutOf = (call: unknown[] | undefined): unknown => (call?.at(-1) as { t
 describe("synchronous calls during a wave", () => {
   beforeEach(() => {
     execSync.mockReset().mockReturnValue("");
-    execFileSync.mockReset().mockReturnValue("");
+    execFile.mockReset().mockImplementation((_file: unknown, _args: unknown, _opts: unknown, cb: unknown) => {
+      (cb as (err: Error | null, res: { stdout: string; stderr: string }) => void)(null, { stdout: "", stderr: "" });
+    });
   });
 
   it("bounds label sync's gh call, and keeps the status when it hangs", async () => {
@@ -46,11 +48,13 @@ describe("synchronous calls during a wave", () => {
     { fetch: "returns", fetchTimesOut: false },
     { fetch: "times out", fetchTimesOut: true },
   ])("bounds the collision check's default git runner, and passes the check when git fetch $fetch", async ({ fetchTimesOut }) => {
-    execFileSync.mockImplementation((_file: unknown, args: unknown) => {
+    execFile.mockImplementation((_file: unknown, args: unknown, _opts: unknown, cb: unknown) => {
+      const done = cb as (err: Error | null, res?: { stdout: string; stderr: string }) => void;
       if (fetchTimesOut && (args as string[]).includes("fetch")) {
-        throw Object.assign(new Error("spawnSync git ETIMEDOUT"), { code: "ETIMEDOUT" });
+        done(Object.assign(new Error("Command failed: git fetch"), { killed: true, signal: "SIGTERM" }));
+        return;
       }
-      return "";
+      done(null, { stdout: "", stderr: "" });
     });
     const hooks = deriveHooks(yaml({
       sequentialPaths: [{ dir: "migrations", pattern: "(\\d{4})_.*\\.sql" }],
@@ -58,7 +62,7 @@ describe("synchronous calls during a wave", () => {
     }));
     const result = await hooks.postSessionCheck!(issue, "/tmp/worktrees/foo");
     expect(result.passed).toBe(true);
-    expect(execFileSync.mock.calls.some(([, args]) => (args as string[]).includes("fetch"))).toBe(true);
-    for (const call of execFileSync.mock.calls) expect(timeoutOf(call)).toBe(SYNC_CALL_TIMEOUT_MS);
+    expect(execFile.mock.calls.some(([, args]) => (args as string[]).includes("fetch"))).toBe(true);
+    for (const call of execFile.mock.calls) expect((call[2] as { timeout?: number } | undefined)?.timeout).toBe(SYNC_CALL_TIMEOUT_MS);
   });
 });

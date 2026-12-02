@@ -238,6 +238,9 @@ export class Orchestrator {
         const oldStatus = this.deps.statusStore.get(issue.ref);
         this.deps.statusStore.set(issue.ref, newStatus);
         if (this.config.hooks.onStatusChange) {
+            // Yield to the timers phase so the 30 s session-holder heartbeat can fire
+            // between PR verification / commit-count checks and label-sync calls.
+            await new Promise((r) => setTimeout(r, 0));
             try {
                 await this.config.hooks.onStatusChange(issue, oldStatus, newStatus);
             }

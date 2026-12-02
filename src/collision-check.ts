@@ -255,6 +255,91 @@ export function gatherCollisionInputs(
   return { entries, current, peers: peersOut, shipped };
 }
 
+export interface GatherCollisionInputsAsyncDeps extends Omit<GatherCollisionInputsDeps, "runCommand"> {
+  runCommand: (file: string, args: string[]) => string | Promise<string>;
+  /** Test seam: yields between worktrees so timers (e.g. session heartbeats) can fire. Defaults to `setTimeout(r, 0)`. */
+  yieldTurn?: () => Promise<void>;
+}
+
+const defaultYield = (): Promise<void> => new Promise<void>((r) => setTimeout(r, 0));
+
+/**
+ * Async counterpart of {@link gatherCollisionInputs} that yields to the event loop's timers phase
+ * between the current worktree and each peer worktree (and supports async `runCommand`), keeping
+ * every synchronous stretch within `BLOCKING_BUDGET_MS` regardless of peer count.
+ */
+export async function gatherCollisionInputsAsync(
+  deps: GatherCollisionInputsAsyncDeps,
+): Promise<CollisionInput> {
+  const { runCommand, existsSync, currentWorktree, peers, entries, baseBranch, yieldTurn = defaultYield } = deps;
+  const compiled = entries.map((e) => ({ entry: e, regex: new RegExp(e.pattern) }));
+
+  try {
+    await runCommand("git", ["-C", currentWorktree, "fetch", "origin", baseBranch]);
+  } catch (err) {
+    deps.onFetchError?.(baseBranch, err instanceof Error ? err : new Error(String(err)));
+  }
+
+  let myMergeBase: string | null = null;
+  try {
+    const sha = (await runCommand("git", ["-C", currentWorktree, "merge-base", "HEAD", `origin/${baseBranch}`])).trim();
+    myMergeBase = sha.length > 0 ? sha : null;
+  } catch {
+    myMergeBase = null;
+  }
+
+  const collectAsync = async (worktree: string, range: string, throwOnError = false): Promise<EntryFileMap> => {
+    const out: EntryFileMap = {};
+    for (let i = 0; i < compiled.length; i++) {
+      const { entry, regex } = compiled[i]!;
+      let raw: string;
+      try {
+        raw = await runCommand(
+          "git", ["-C", worktree, "diff", "--diff-filter=A", "--find-renames", "--name-only", range, "--", entry.dir],
+        );
+      } catch (err) {
+        if (throwOnError) throw err;
+        out[i] = [];
+        continue;
+      }
+      const files: AddedFile[] = [];
+      for (const line of raw.split("\n")) {
+        const p = line.trim();
+        if (!p) continue;
+        const m = regex.exec(p);
+        if (!m || m[1] == null) continue;
+        files.push({ key: m[1], path: p });
+      }
+      out[i] = files;
+    }
+    return out;
+  };
+
+  const current: EntryFileMap = myMergeBase ? await collectAsync(currentWorktree, `${myMergeBase}..HEAD`) : {};
+  const shipped: EntryFileMap = myMergeBase ? await collectAsync(currentWorktree, `${myMergeBase}..origin/${baseBranch}`) : {};
+
+  const peersOut: Record<string, EntryFileMap> = {};
+  for (const peer of peers) {
+    if (!existsSync(peer.worktreePath)) continue;
+    await yieldTurn();
+    try {
+      const peerBase = (await runCommand(
+        "git", ["-C", peer.worktreePath, "merge-base", "HEAD", `origin/${baseBranch}`],
+      )).trim();
+      if (!peerBase) {
+        peersOut[peer.slug] = {};
+        continue;
+      }
+      peersOut[peer.slug] = await collectAsync(peer.worktreePath, `${peerBase}..HEAD`, true);
+    } catch (err) {
+      deps.onPeerError?.(peer.slug, err instanceof Error ? err : new Error(String(err)));
+      peersOut[peer.slug] = {};
+    }
+  }
+
+  return { entries, current, peers: peersOut, shipped };
+}
+
 function safeMergeBase(
   runCommand: (file: string, args: string[]) => string,
   worktree: string,

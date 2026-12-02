@@ -52,6 +52,9 @@ export function createLabelSyncHandler(
       // Remove old label
       if (SYNCED_STATUSES.has(oldStatus)) {
         removeIssueLabel(repo, issue.number, `${config.prefix}:${oldStatus}`, deps);
+        if (SYNCED_STATUSES.has(newStatus)) {
+          await new Promise<void>((r) => setTimeout(r, 0));
+        }
       }
 
       // Add new label

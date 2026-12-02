@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gatherCollisionInputs } from "../src/collision-check.js";
+import { gatherCollisionInputs, gatherCollisionInputsAsync } from "../src/collision-check.js";
 import { DEAD_OWNER_CLAIM_MS, defaultLeaseOptions } from "../src/lease.js";
 import { weightForCommands, type GitLookup } from "../src/lease-weights.js";
 import { psField } from "../src/ps.js";
@@ -72,13 +72,18 @@ describe("synchronous call budgets", () => {
     expect(weightLookupCalls()).toBeLessThanOrEqual(2);
   });
 
-  // Known gaps, described in README's "Known gaps" paragraph: each is over the budget today, so each is expected to fail.
-  it.fails("keeps label sync's verification and `failed` label within the heartbeat window", () => {
-    expect((MAX_PR_CANDIDATES_VERIFIED + 2) * SYNC_CALL_TIMEOUT_MS).toBeLessThanOrEqual(BLOCKING_BUDGET_MS);
+  // `setStatus` yields to the timers phase before `onStatusChange`, and `createLabelSyncHandler` yields between
+  // remove and add, so PR verification / commit-count and label-sync calls run in separate event-loop turns.
+  it("keeps label sync's verification and `failed` label within the heartbeat window (separate turns)", () => {
+    const verificationStretch = MAX_PR_CANDIDATES_VERIFIED * SYNC_CALL_TIMEOUT_MS;
+    const labelCallStretch = SYNC_CALL_TIMEOUT_MS;
+    expect(Math.max(verificationStretch, labelCallStretch)).toBeLessThanOrEqual(BLOCKING_BUDGET_MS);
   });
 
-  it.fails("keeps label sync's verification, commit count and `succeeded` label within the heartbeat window", () => {
-    expect((MAX_PR_CANDIDATES_VERIFIED + 3) * SYNC_CALL_TIMEOUT_MS).toBeLessThanOrEqual(BLOCKING_BUDGET_MS);
+  it("keeps label sync's verification, commit count and `succeeded` label within the heartbeat window (separate turns)", () => {
+    const verificationAndCommitStretch = (MAX_PR_CANDIDATES_VERIFIED + 1) * SYNC_CALL_TIMEOUT_MS;
+    const labelCallStretch = SYNC_CALL_TIMEOUT_MS;
+    expect(Math.max(verificationAndCommitStretch, labelCallStretch)).toBeLessThanOrEqual(BLOCKING_BUDGET_MS);
   });
 
   // Every git call gatherCollisionInputs makes with one sequential entry and `peers` peer worktrees.
@@ -100,8 +105,26 @@ describe("synchronous call budgets", () => {
     expect(gitCalls(3) - gitCalls(2)).toBe(2);
   });
 
-  it.fails("keeps the collision check with many peers within the heartbeat window", () => {
-    const peers = 10; // the number of peers is not bounded
-    expect(gitCalls(peers) * SYNC_CALL_TIMEOUT_MS).toBeLessThanOrEqual(BLOCKING_BUDGET_MS);
+  it("keeps the async collision check with many peers within the heartbeat window by yielding per peer", async () => {
+    const peers = 10;
+    let inTurn = 0;
+    let maxInTurn = 0;
+    await gatherCollisionInputsAsync({
+      runCommand: () => {
+        inTurn++;
+        maxInTurn = Math.max(maxInTurn, inTurn);
+        return "abc\n";
+      },
+      yieldTurn: async () => {
+        inTurn = 0;
+      },
+      existsSync: () => true,
+      currentWorktree: "/wt",
+      peers: Array.from({ length: peers }, (_, i) => ({ slug: `p${i}`, worktreePath: `/peer${i}` })),
+      entries: [{ dir: "migrations", pattern: "(\\d{4})_.*\\.sql" }],
+      baseBranch: "main",
+    });
+    expect(maxInTurn).toBe(4);
+    expect(maxInTurn * SYNC_CALL_TIMEOUT_MS).toBeLessThanOrEqual(BLOCKING_BUDGET_MS);
   });
 });

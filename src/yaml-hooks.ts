@@ -1,4 +1,5 @@
-import { execFileSync, execSync, spawn } from "node:child_process";
+import { execFile as execFileCb, execFileSync, execSync, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { existsSync as fsExistsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,7 +8,7 @@ import type { YamlConfig } from "./yaml-types.js";
 import { createPrintSummary, type SummaryColumn } from "./summary.js";
 import { interpolate } from "./interpolate.js";
 import { createLabelSyncHandler } from "./label-sync.js";
-import { detectCollisions, gatherCollisionInputs } from "./collision-check.js";
+import { detectCollisions, gatherCollisionInputsAsync } from "./collision-check.js";
 import { resolveRepoSettings } from "./repo-settings.js";
 import { perIssueSpawnArgs } from "./model-effort.js";
 import { shellQuote } from "./shell-quote.js";
@@ -517,10 +518,11 @@ export function deriveHooks(
           }));
 
         const exists = deps.existsSync ?? fsExistsSync;
-        const gitRun: (file: string, args: string[]) => string =
-          deps.runGitCommand ?? ((file, args) => execFileSync(file, args, { encoding: "utf-8", timeout: SYNC_CALL_TIMEOUT_MS }));
+        const execFileAsync = promisify(execFileCb);
+        const gitRun: (file: string, args: string[]) => string | Promise<string> =
+          deps.runGitCommand ?? (async (file, args) => (await execFileAsync(file, args, { encoding: "utf-8", timeout: SYNC_CALL_TIMEOUT_MS })).stdout);
 
-        const collisionInput = gatherCollisionInputs({
+        const collisionInput = await gatherCollisionInputsAsync({
           runCommand: gitRun,
           existsSync: exists,
           currentWorktree: worktreePath,
