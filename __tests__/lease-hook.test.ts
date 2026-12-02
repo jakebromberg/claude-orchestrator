@@ -1,8 +1,8 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { defaultLeaseOptions, leaseStatus, tryAcquireLease, releaseHolder, type LeaseEvent, type LeaseOptions } from "../src/lease.js";
 import { isHeavyCommand, isHeavyHookCall, runHook, settingsEntries } from "../src/lease-hook.js";
 import { failFsCall, isolatedLeaseEnv, scriptedLease, unwritableLeaseDir, type FakeLeaseClock, type ScriptedLease } from "./helpers/lease.js";
@@ -38,8 +38,8 @@ const HEAVY = [
   'PATH="$(pwd)/node_modules/.bin:$PATH" npm test', 'DATABASE_URL="postgres://$(whoami)@localhost/test" npm test', 'MSG="built $(date) ok" npm test',
   'DB="ts_$(basename "$(pwd)")_test" pytest -q', "X=`pwd`/src pytest", 'FOO="a;b" npm test', "LD_LIBRARY_PATH=${HOME}/lib cargo test",
   "env PATH=${HOME}/bin:$PATH npm test", '"$(npm bin)/vitest" run', "FOO='a;b' npm test", "FILTER='unit|smoke' npm test",
-  // Quotes, heredocs and comments are not tracked, so an apostrophe in them hides nothing after them.
-  `echo 'a && b' && npm test`, `echo "$(ls; pwd)" ; npm test`, `echo "it's\nok && npm test`,
+  // Quotes, heredocs and comments are tracked, so an apostrophe in them hides nothing after them.
+  `echo 'a && b' && npm test`, `echo "$(ls; pwd)" ; npm test`, `echo "it's\nok" && npm test`,
   `git commit -m "$(cat <<'EOF'\nTighten the matcher's scan\n\nIt's "quoted" here\nEOF\n)" && git push -u origin HEAD`,
   `git commit -m "$(cat <<'EOF'\nFix the hook's matcher\nEOF\n)" && git push`,
   "# don't skip\nnpm test", "cat > f <<EOF\nDon't\nEOF\nmake", "ls # it's here\nnpm test",
@@ -48,7 +48,27 @@ const HEAVY = [
   // Launcher forms of the default tools, and npm/npx options before the subcommand.
   "python -m pytest", "python3 -m pytest", ".venv/bin/python -m pytest -q", "python -m mypy src", "pip install -r requirements.txt", "./.venv/bin/pip install -q -r requirements-dev.txt",
   "npm --prefix app test", "npm -w packages/a test", "npm --workspace=a run build", "npm --silent --prefix 'my app' ci", "npx --yes vitest run", "npx -y tsc --noEmit", 'npm "test"',
-  "xcrun xcodebuild test -scheme X", "cargo check", "cargo clippy",
+  "xcrun xcodebuild test -scheme X", "cargo check", "cargo clippy", "cargo nextest run", "cargo run",
+  // Additional heavy toolchains: pnpm/yarn/bun, turbo/nx, swift package, cmake/ninja/bazel, docker build, pre-commit, git rebase -x / bisect run.
+  "pnpm install", "pnpm --filter web test", "pnpm run build", "pnpm exec vitest run",
+  "yarn install", "yarn test", "yarn run typecheck",
+  "bun install", "bun test", "bun run build",
+  "turbo build", "turbo run test", "nx test app", "nx run-many --target=build", "nx affected --target=test",
+  "swift package resolve", "swift package update", "xcrun swift package resolve",
+  "cmake --build build", "cmake -S . --build build", "ninja", "ninja -C build",
+  "bazel build //...", "bazel test //...",
+  "docker build .", "docker buildx build .", "docker compose build", "docker compose -f compose.yml build",
+  "pre-commit run --all-files",
+  'git rebase -x "swift test" main', "git rebase --exec='npm test' HEAD~3", 'git rebase -ix "npm test" main',
+  "git bisect run ./scripts/check.sh", "git bisect run npm test", "git bisect run ./scripts/check.sh -h localhost",
+  // Here-strings, parameter expansions with quotes inside double quotes, empty quoted options, and wrapped shell heredocs.
+  'grep -q foo <<< "bar"\nnpm test',
+  'FOO="${BAR:-"a;b"}" npm test',
+  'echo "${FOO:-it\'s}" && npm test',
+  'npm --prefix "" test',
+  'cmake -DFOO "" --build build',
+  "timeout 60 bash <<'EOF'\nnpm test\nEOF",
+  "nice -n 5 sh <<'EOF'\nmake\nEOF",
   // Wrappers and their options.
   "nohup npm test > log 2>&1 &", "exec npm test", "command npm test", "nohup nice -n 5 make",
   "bash -euo pipefail -c 'npm test'", "bash -e -c 'make'", "bash --login -c 'npm test'", "bash -o pipefail -lc 'npm test'",
@@ -58,8 +78,6 @@ const HEAVY = [
   'GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/id_ed25519 -o IdentitiesOnly=yes" git push origin HEAD', 'NODE_OPTIONS="--require ${PWD}/setup.js --max-old-space-size=4096" npm test',
   'JAVA_OPTS="-Dfoo=${HOME}/x -Xmx2g" ./gradlew test', 'CFLAGS="-I$(brew --prefix)/include -O2" make', 'PYTEST_ADDOPTS="--basetemp=$(mktemp -d) -p no:cacheprovider" pytest',
   'MSG="a $(date) b c" npm test', "A=${B}/x npm test \"it's\"",
-  // Heavy words in data: a false match costs only a wait.
-  "cat <<'EOF'\nnpm test\nEOF", 'echo "a \\" ; npm test"', "ls # a; npm test",
   // Quoted git option values that hold the other quote or nothing; a single-quoted value glued to a letter; short option aliases.
   `git -C "O'Brien" push`, `git -c "user.name=D'Angelo" push`, 'git -C "" push', `git -c 'k="v"' push`, "FOO='a;b'c npm test",
   "npm -C app test", "npx -p typescript tsc --noEmit", "python -m pip install -r requirements.txt", "python3 -m pip install .",
@@ -105,7 +123,30 @@ const NOT_HEAVY = [
   `npm ci && node ${CLI} --shell 'npm test'`,
   `cat ${CLI}; npm test`,
   "claude-orchestrator-lease status && npm test",
-  // The forward scan runs only after `)`, `}` or a backtick: a quote closed by a stripped tail is not reopened.
+  // Heavy words inside data (heredocs, quoted strings, comments) are ignored.
+  "cat <<'EOF'\nnpm test\nEOF",
+  'echo "a \\" ; npm test"',
+  "ls # a; npm test",
+  `gh issue create --title "Lease" --body "$(cat <<'EOF'\ngit push origin HEAD\nmake sure it works\nnpm test\nEOF\n)"`,
+  'echo "git push origin HEAD"',
+  "ls # git push origin HEAD",
+  'echo "${FOO:-"a && npm test"}"',
+  // Light informational, help, version, and dry-run invocations of heavy tools.
+  "xcodebuild -version", "xcrun xcodebuild -version", "xcodebuild -list", "xcodebuild -list -project App.xcodeproj",
+  "xcodebuild -showsdks", "xcodebuild -showBuildSettings -scheme App", "xcodebuild -showdestinations -scheme App",
+  "xcodebuild -checkFirstLaunchStatus", "xcodebuild -usage", "xcodebuild -help",
+  "make -n", "make --dry-run test", "make --just-print", "make --recon", "make --version", "make -v", "make -h", "make --help", "make help",
+  "./gradlew --version", "./gradlew -v", "./gradlew --status", "./gradlew --stop", "./gradlew tasks", "./gradlew projects", "./gradlew help",
+  "npm test --help", "npm install --dry-run", "pnpm install --dry-run", "yarn install --dry-run", "bun install --dry-run",
+  "tsc --version", "tsc -h", "pytest --version", "pytest --collect-only", "pytest --co", "python3 -m pytest --collect-only", "uv run pytest --co",
+  "swift test --list-tests", "swift test -l", "cargo build --help", "cargo test -V", "go test -h", "deno test --help",
+  "git push --help", "git push -h", "git push --no-verify origin HEAD",
+  // Light subcommands of added toolchains.
+  "docker ps", "docker logs app", "docker info", "docker compose ps", "cmake -S . -B build", "swift package dump-package",
+  "pnpm ls", "yarn info pkg", "bun --version",
+  "git rebase main", 'git rebase -x "echo ok" main', "git rebase --help",
+  "git bisect start", "git bisect good", "git bisect bad", "git bisect reset", "git bisect run --help",
+  // Unclosed quotes do not execute trailing text.
   `FOO="a;b" echo "x npm test`,
 ];
 
@@ -162,6 +203,7 @@ describe("isHeavyCommand", () => {
     ["assignment chains", (kb) => `${rep("A=1 ", kb)}ls`, false],
     ["quoted multi-word assignment values", (kb) => `${rep('A="x y" ', kb)}ls`, false],
     ["wrapper chains", (kb) => `${rep("env nice time ", kb)}ls`, false],
+    ["nested command substitutions with spaces", (kb) => { const k = Math.ceil((kb * 1000) / 13); return `${'$(echo "a '.repeat(k)}${'")'.repeat(k)}`; }, false],
   ])("classifies 80 KB of %s in well under a second, and in time that grows linearly", (_name, text, expected) => {
     // A loose absolute budget, so a loaded machine running the whole suite in parallel stays green: the linear
     // matcher takes a few ms here, while the quadratic and exponential versions it replaced take seconds to minutes.
@@ -199,23 +241,135 @@ describe("isHeavyCommand", () => {
   });
 
   it("adds extra patterns after the same prefix, and ignores one that is not a regex", () => {
-    expect(isHeavyCommand("bazel test //...")).toBe(false);
-    expect(isHeavyCommand("bazel test //...", ["bazel (?:build|test)"])).toBe(true);
-    expect(isHeavyCommand("FOO=1 ./bazel build x", ["bazel (?:build|test)"])).toBe(true);
+    expect(isHeavyCommand("buck2 test //...")).toBe(false);
+    expect(isHeavyCommand("buck2 test //...", ["buck2 (?:build|test)"])).toBe(true);
+    expect(isHeavyCommand("FOO=1 ./buck2 build x", ["buck2 (?:build|test)"])).toBe(true);
+    expect(isHeavyCommand("git lfs pull", ["git lfs pull"])).toBe(true);
     expect(isHeavyCommand("npm test", ["("])).toBe(true);
     expect(isHeavyCommand("ls", ["("])).toBe(false);
   });
 });
 
+describe("git push pre-push hook classification (#339)", () => {
+  let root: string;
+  let repoNoHook: string;
+  let repoNonExecHook: string;
+  let repoExecHook: string;
+  let repoRelHooksPath: string;
+  let repoAbsHooksPath: string;
+  let repoEmptyHooksPath: string;
+  let worktreeWithHook: string;
+  let worktreeNoHook: string;
+  let nonRepoDir: string;
+
+  const initRepo = (dir: string): void => {
+    mkdirSync(dir, { recursive: true });
+    execFileSync("git", ["init", "-q", dir]);
+    execFileSync("git", ["-C", dir, "config", "user.email", "test@example.com"]);
+    execFileSync("git", ["-C", dir, "config", "user.name", "Test"]);
+    writeFileSync(join(dir, "a.txt"), "hello\n");
+    execFileSync("git", ["-C", dir, "add", "a.txt"]);
+    execFileSync("git", ["-C", dir, "commit", "-q", "-m", "init"]);
+  };
+
+  const writeHook = (file: string, executable: boolean): void => {
+    mkdirSync(join(file, ".."), { recursive: true });
+    writeFileSync(file, "#!/bin/sh\nexit 0\n");
+    chmodSync(file, executable ? 0o755 : 0o644);
+  };
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), "lease-hook-git-"));
+    repoNoHook = join(root, "no-hook");
+    initRepo(repoNoHook);
+    writeHook(join(repoNoHook, ".git/hooks/pre-commit"), true);
+    writeHook(join(repoNoHook, ".git/hooks/commit-msg"), true);
+
+    repoNonExecHook = join(root, "non-exec");
+    initRepo(repoNonExecHook);
+    writeHook(join(repoNonExecHook, ".git/hooks/pre-push"), false);
+
+    repoExecHook = join(root, "exec-hook");
+    initRepo(repoExecHook);
+    writeHook(join(repoExecHook, ".git/hooks/pre-push"), true);
+
+    repoRelHooksPath = join(root, "rel-hooks-path");
+    initRepo(repoRelHooksPath);
+    writeHook(join(repoRelHooksPath, ".githooks/pre-push"), true);
+    execFileSync("git", ["-C", repoRelHooksPath, "config", "core.hooksPath", ".githooks"]);
+
+    const absHooksDir = join(root, "shared-hooks");
+    writeHook(join(absHooksDir, "pre-push"), true);
+    repoAbsHooksPath = join(root, "abs-hooks-path");
+    initRepo(repoAbsHooksPath);
+    execFileSync("git", ["-C", repoAbsHooksPath, "config", "core.hooksPath", absHooksDir]);
+
+    const emptyHooksDir = join(root, "empty-hooks");
+    mkdirSync(emptyHooksDir, { recursive: true });
+    repoEmptyHooksPath = join(root, "empty-hooks-path");
+    initRepo(repoEmptyHooksPath);
+    writeHook(join(repoEmptyHooksPath, ".git/hooks/pre-push"), true);
+    execFileSync("git", ["-C", repoEmptyHooksPath, "config", "core.hooksPath", emptyHooksDir]);
+
+    worktreeWithHook = join(root, "wt-with-hook");
+    execFileSync("git", ["-C", repoExecHook, "worktree", "add", "-q", "-b", "wt-branch", worktreeWithHook]);
+
+    worktreeNoHook = join(root, "wt-no-hook");
+    execFileSync("git", ["-C", repoNoHook, "worktree", "add", "-q", "-b", "wt-branch", worktreeNoHook]);
+
+    nonRepoDir = join(root, "not-a-repo");
+    mkdirSync(nonRepoDir, { recursive: true });
+  });
+
+  afterAll(() => rmSync(root, { recursive: true, force: true }));
+
+  it.each<[string, () => { command: string; cwd: string }, boolean]>([
+    ["push in a repo with only pre-commit/commit-msg hooks", () => ({ command: "git push origin HEAD", cwd: repoNoHook }), false],
+    ["push in a repo with a non-executable pre-push hook", () => ({ command: "git push origin HEAD", cwd: repoNonExecHook }), false],
+    ["push in a repo with an executable .git/hooks/pre-push", () => ({ command: "git push origin HEAD", cwd: repoExecHook }), true],
+    ["push in a repo with relative core.hooksPath pre-push", () => ({ command: "git push origin HEAD", cwd: repoRelHooksPath }), true],
+    ["push in a repo with absolute core.hooksPath pre-push", () => ({ command: "git push origin HEAD", cwd: repoAbsHooksPath }), true],
+    ["push when core.hooksPath overrides .git/hooks with an empty dir", () => ({ command: "git push origin HEAD", cwd: repoEmptyHooksPath }), false],
+    ["push in a worktree whose common dir has an executable pre-push", () => ({ command: "git push origin HEAD", cwd: worktreeWithHook }), true],
+    ["push in a worktree whose common dir has no pre-push", () => ({ command: "git push origin HEAD", cwd: worktreeNoHook }), false],
+    ["push with --no-verify in a repo with an executable pre-push", () => ({ command: "git push --no-verify origin HEAD", cwd: repoExecHook }), false],
+    ["push with -- --no-verify (after --, not a flag)", () => ({ command: "git push origin -- --no-verify", cwd: repoExecHook }), true],
+    ["git -C <dir> push resolves <dir> with hook, not cwd without hook", () => ({ command: `git -C '${repoExecHook}' push`, cwd: repoNoHook }), true],
+    ["git -C <dir> push resolves <dir> without hook, not cwd with hook", () => ({ command: `git -C '${repoNoHook}' push`, cwd: repoExecHook }), false],
+    ["git --no-pager -C <dir> push handles other global options", () => ({ command: `git --no-pager -C '${repoNoHook}' push origin HEAD`, cwd: repoExecHook }), false],
+    ["git -c core.hooksPath=... push honors inline -c config", () => ({ command: `git -c core.hooksPath=.githooks push`, cwd: repoRelHooksPath }), true],
+    ["unresolvable repo (not a git dir) stays heavy", () => ({ command: "git push origin HEAD", cwd: nonRepoDir }), true],
+    ["unresolvable repo (missing -C dir) stays heavy", () => ({ command: `git -C '${join(root, "does-not-exist")}' push`, cwd: repoNoHook }), true],
+    ["heredoc mentioning git push is not heavy", () => ({ command: `gh issue create --title t --body "$(cat <<'EOF'\ngit push origin HEAD\nEOF\n)"`, cwd: repoExecHook }), false],
+    ["quoted string mentioning git push is not heavy", () => ({ command: 'echo "git push origin HEAD"', cwd: repoExecHook }), false],
+  ])("%s", (_name, make, expected) => {
+    const { command, cwd } = make();
+    expect(isHeavyCommand(command, [], () => false, { cwd })).toBe(expected);
+  });
+
+  it("never calls the git hook probe for non-push commands or --no-verify", () => {
+    const probe = vi.fn(() => true);
+    for (const cmd of ["npm test", "ls", "git status", "git commit -m 'git push'", "git push --no-verify", `cat <<'EOF'\ngit push\nEOF`]) {
+      isHeavyCommand(cmd, [], () => false, { cwd: repoExecHook, hasGitHook: probe });
+    }
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it("treats a failed probe (undefined) as heavy", () => {
+    expect(isHeavyCommand("git push", [], () => false, { cwd: repoNoHook, hasGitHook: () => undefined })).toBe(true);
+  });
+});
+
 describe("heavy-queue run", () => {
-  const multi = "heavy-queue run --label x --shell 'npm run lint && npm test'";
+  const multi = "heavy-queue run --label x -- npm ci && npm test";
+  const quotedShell = "heavy-queue run --label x --shell 'npm run lint && npm test'";
   const single = "heavy-queue run --label x --shell 'npm test'";
   const log = "cat ~/.local/share/heavy-queue/queue.log; npm test";
   const shimmed = (yes: boolean) => () => yes;
 
   it.each<[string, string, boolean, boolean]>([
-    ["a separator inside --shell, Python script installed", multi, false, true],
-    ["a separator inside --shell, shim installed", multi, true, false],
+    ["a quoted --shell argument, Python script installed", quotedShell, false, false],
+    ["a quoted --shell argument, shim installed", quotedShell, true, false],
     ["the full path, shim installed", `~/.local/share/heavy-queue/heavy-queue run --label x -- npm ci && npm test`, true, false],
     ["the full path, Python script installed", `~/.local/share/heavy-queue/heavy-queue run --label x -- npm ci && npm test`, false, true],
     ["a single command, Python script installed", single, false, false],
@@ -291,9 +445,9 @@ describe("isHeavyHookCall", () => {
 
   it("reads extra patterns from CO_LEASE_PATTERNS_FILE and survives a bad file", () => {
     const file = join(dir, "patterns.json");
-    writeFileSync(file, JSON.stringify(["bazel (?:build|test)", 7]));
-    expect(isHeavyHookCall(call("bazel test //..."), { ...on, CO_LEASE_PATTERNS_FILE: file })).toBe(true);
-    expect(isHeavyHookCall(call("bazel test //..."), on)).toBe(false);
+    writeFileSync(file, JSON.stringify(["buck2 (?:build|test)", 7]));
+    expect(isHeavyHookCall(call("buck2 test //..."), { ...on, CO_LEASE_PATTERNS_FILE: file })).toBe(true);
+    expect(isHeavyHookCall(call("buck2 test //..."), on)).toBe(false);
     writeFileSync(file, "{not json");
     expect(isHeavyHookCall(call("npm test"), { ...on, CO_LEASE_PATTERNS_FILE: file })).toBe(true);
     expect(isHeavyHookCall(call("npm test"), { ...on, CO_LEASE_PATTERNS_FILE: join(dir, "missing.json") })).toBe(true);
@@ -520,6 +674,31 @@ describe("hook events", () => {
 
     it("lets a light command run_in_background through silently", async () => {
       expect(await run(pre({ command: "ls", run_in_background: true }))).toEqual({ code: 0, out: "" });
+    });
+
+    it("admits git push without a slot when the repo has no pre-push hook, and leases it when one exists", async () => {
+      let out = "";
+      const env = isolatedLeaseEnv(dir, { CO_LEASE_HOOK: "on", CO_LEASE_SESSION_PID: String(SESSION) });
+      const { dir: _dir, policy: _policy, warn: _warn, ...injected } = scripted.opts();
+      await runHook([], {
+        env,
+        readStdin: async () => pre({ command: "git push origin HEAD" }),
+        out: (t) => void (out += t),
+        lease: injected,
+        hasGitHook: () => false,
+      });
+      expect(out).toBe("");
+      expect(holders()).toEqual([]);
+
+      await runHook([], {
+        env,
+        readStdin: async () => pre({ command: "git push origin HEAD" }),
+        out: (t) => void (out += t),
+        lease: injected,
+        hasGitHook: () => true,
+      });
+      expect(out).toBe(admitted("lease: admitted after 0s (pressure=normal, 1/1 live)"));
+      expect(holders()).toEqual(["hook-toolu_1.json"]);
     });
 
     it.each<[string, string, NodeJS.ProcessEnv]>([
