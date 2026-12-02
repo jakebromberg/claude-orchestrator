@@ -9,16 +9,21 @@
  * wait. (1) Text that contains `cli-lease.js` or `claude-orchestrator-lease` anywhere is not heavy, so the hook never
  * takes a slot for a command whose text names the CLI; the trade is that a command which only mentions the CLI runs
  * unleased. A CLI reached indirectly (an `npm test` script that wraps its runner) is not seen.
- * (2) Otherwise the text is split raw at `&&`, `||`, `;`, `|`, a single `&`, newlines, `(`, `)`, backticks, `{` and
- * `}`, with no quote, heredoc or comment tracking. A segment is heavy when, after its leading words are stripped,
- * its command word (quotes and path removed) and the rest match an anchored pattern. With the default patterns,
- * everything is linear. It is not a shell parser: no expansion, aliases or functions.
+ * (2) Otherwise the command is tokenized in a single linear pass that tracks single/double/ANSI-C quotes, comments,
+ * heredocs, arithmetic/parameter expansions and command substitutions (`$(...)` and backticks), so words inside
+ * quoted arguments, heredoc bodies or comments are ignored (except heredocs fed to `sh`/`bash`/`zsh`). Each segment
+ * strips leading assignments, prefix words and wrappers (`env`, `time`, `nice`, `timeout`, `taskpolicy`), unwraps
+ * shell `-c` scripts and `git rebase -x/--exec` commands, and matches against anchored heavy patterns while excluding
+ * light informational/dry-run invocations. `git push` is heavy only when `--no-verify` is absent and the target repo
+ * (from `-C <dir>` or `cwd`) has an executable `pre-push` hook (failing safe to heavy if the repo cannot be resolved).
  *
  * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorHookCommand`, same two rules):
  * `xcodebuild` with a `test` or `test-without-building` action and a destination that names an iOS simulator (or a bare `id=`, taken as
  * one) or `-sdk iphonesimulator`, a repo's iOS test wrapper script (`scripts/ios-unit-tests.sh`), or `simctl boot`; a `platform=macOS` destination is not one.
  */
 
+import { execFileSync } from "node:child_process";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,13 +32,14 @@ import { acquireLease, defaultLeaseOptions, DETACHED_TTL_MAX_MS, isPid, leaseSta
 import { formatAdmitted, formatRefusal } from "./lease-messages.js";
 import { weightFor } from "./lease-weights.js";
 import { shellQuote } from "./shell-quote.js";
+import { WEIGHT_GIT_TIMEOUT_MS } from "./sync-budget.js";
 
 /**
- * npm/npx options before the subcommand: `--prefix`/`-C`, `--workspace`/`-w` and `--package`/`-p` take a value, and any
- * other option stands alone or is `--name=value`. A valued option can also be read as a lone flag, but a value never
- * starts with `-`, so each token has at most one reading that continues the match, and a failed match stays linear.
+ * Package-manager options before the subcommand: valued options take a separate argument, and any other option stands
+ * alone or is `--name=value`. A value never starts with `-`, so each token has at most one reading that continues the
+ * match, and a failed match stays linear.
  */
-const NPM_OPTIONS = "(?: (?:(?:--prefix|-C|--workspace|-w|--package|-p) (?:'[^']*'|\"[^\"]*\"|[^\\s'\"-]\\S*)|-[\\w-]+(?:=\\S*)?))*";
+const PKG_OPTIONS = "(?: (?:(?:--prefix|-C|--workspace|-w|--package|-p|--cwd|--filter|-F) (?:'[^']*'|\"[^\"]*\"|[^\\s'\"-]\\S*)|-[\\w-]+(?:=\\S*)?))*";
 
 /** Between the words of a pre-filter entry: whitespace as JSON writes it (`\t`, `\n`), or a quote or continuation run. */
 const GAP = "([^A-Za-z0-9]|\\\\[tnr])+";
@@ -49,9 +55,18 @@ const SIMCTL_BOOT = "(?:xcrun )?simctl boot";
  * JSON for it. A space in a word stands for any whitespace or quote run, since JSON writes a tab as `\t` and a continuation as `\\\n`.
  */
 const DEFAULT_PATTERNS: readonly (readonly [word: string, pattern: string])[] = [
-  ["npm", `npm${NPM_OPTIONS} (?:ci|install|i|test|t)`],
-  ["npm", `npm${NPM_OPTIONS} run (?:test|build|typecheck|lint|ci)[\\w:-]*`],
-  ["npx", `npx${NPM_OPTIONS} (?:vitest|jest|tsc|playwright)`],
+  ["npm", `npm${PKG_OPTIONS} (?:ci|install|i|test|t)`],
+  ["npm", `npm${PKG_OPTIONS} run (?:test|build|typecheck|lint|ci)[\\w:-]*`],
+  ["npx", `npx${PKG_OPTIONS} (?:vitest|jest|tsc|playwright)`],
+  ["pnpm", `pnpm${PKG_OPTIONS} (?:install|i|test|t|build|typecheck|lint|ci)`],
+  ["pnpm", `pnpm${PKG_OPTIONS} run (?:test|build|typecheck|lint|ci)[\\w:-]*`],
+  ["pnpm", `pnpm${PKG_OPTIONS} exec (?:vitest|jest|tsc|playwright)`],
+  ["yarn", `yarn${PKG_OPTIONS} (?:install|test|build|typecheck|lint|ci)`],
+  ["yarn", `yarn${PKG_OPTIONS} run (?:test|build|typecheck|lint|ci)[\\w:-]*`],
+  ["bun", `bun${PKG_OPTIONS} (?:install|i|test|build)`],
+  ["bun", `bun${PKG_OPTIONS} run (?:test|build|typecheck|lint|ci)[\\w:-]*`],
+  [`turbo${END}`, "turbo (?:run )?(?:test|build|typecheck|lint|ci)[\\w:-]*"],
+  [`nx${END}`, "nx (?:run|run-many|affected|test|build|lint|typecheck)[\\w:-]*"],
   [`vitest${END}`, "vitest"],
   [`jest${END}`, "jest"],
   [`tsc${END}`, "tsc"],
@@ -65,16 +80,24 @@ const DEFAULT_PATTERNS: readonly (readonly [word: string, pattern: string])[] = 
   ["xcodebuild", "(?:xcrun )?xcodebuild"],
   [`scripts/ios-unit-tests\\.sh${END}`, IOS_TEST_SCRIPT],
   [`simctl boot${END}`, SIMCTL_BOOT],
-  ["swift (build|test)", "(?:xcrun )?swift (?:build|test)"],
-  ["cargo (build|test|check|clippy)", "cargo (?:build|test|check|clippy)"],
+  ["swift (build|test|package)", "(?:xcrun )?swift (?:build|test|package (?:resolve|update|build))"],
+  ["cargo (build|test|check|clippy|nextest|run)", "cargo (?:build|test|check|clippy|nextest|run)"],
   [`gradlew${END}`, "gradlew"],
   ["go (build|test|vet)", "go (?:build|test|vet)"],
   ["deno test", "deno test"],
   [`make${END}`, "make"],
+  ["cmake.*--build", "cmake (?:\\S+ )*--build"],
+  [`ninja${END}`, "ninja"],
+  ["bazel (build|test)", "bazel (?:build|test)"],
+  ["docker (build|buildx|compose)", "docker (?:build|buildx build|compose (?:\\S+ )*build)"],
+  ["pre-commit run", "pre-commit run"],
   ["scripts/test", "scripts/test[\\w-]*\\.sh"],
   [`scripts/ci${END}`, "scripts/ci"],
-  // Pre-push hooks. The option-value alternatives start with different characters, so a failed match cannot backtrack exponentially.
-  ["git.*push", "git(?: -[Cc] (?:'[^']*'|\"[^\"]*\"|[^\\s'\"](?:[^\\s'\"]|'[^']*'|\"[^\"]*\")*))* push"],
+];
+
+/** Extra pre-filter words for commands classified structurally (`git push`, `git bisect run`, `git rebase -x`). */
+const EXTRA_PREFILTER_WORDS: readonly string[] = [
+  "git.*(push|bisect|rebase)",
 ];
 
 const CLI = /cli-lease\.js|claude-orchestrator-lease|cli-heavy-queue\.js|claude-orchestrator-heavy-queue/;
@@ -91,21 +114,13 @@ function isHeavyQueueShim(file: string): boolean {
     return false;
   }
 }
-/**
- * Every separator, captured so each segment knows the one before it; `&&` and `||` leave an empty segment between,
- * and the `&` of a redirect (`2>&1`) only adds a light one.
- */
-const SEPARATOR = /([;&|\n()`{}])/;
+
 /** Leading words after which the command still follows. */
 const PREFIX_WORDS = new Set(["if", "elif", "while", "until", "then", "do", "else", "!", "nohup", "exec", "command"]);
 /** Wrappers that skip option tokens before the operand (`timeout` also a duration); the pattern is the options that take a separate argument. */
 const WRAPPERS = new Map([["time", /^$/], ["env", /^-[uC]$/], ["nice", /^-n$/], ["timeout", /^-[ks]$/], ["taskpolicy", /^-[tldgcp]$/]]);
-/**
- * Whether a token holds an odd number of `"` or `'`. An English contraction's apostrophe (`Let's`, `don't`, `we're`) is not a
- * quote, but any other letter-quote-letter is, so a single-quoted value glued to a letter (`'a;b'c`) still counts.
- */
-const oddQuote = (token: string): boolean =>
-  token.split('"').length % 2 === 0 || token.replace(/[A-Za-z]'(?:[stdm]|re|ve|ll)(?![A-Za-z])/gi, "").split("'").length % 2 === 0;
+/** Maximum nesting depth when unwrapping `sh -c`, shell heredocs, or `git rebase -x`. */
+const MAX_UNWRAP_DEPTH = 8;
 
 const isRegex = (source: string): boolean => {
   try {
@@ -117,32 +132,696 @@ const isRegex = (source: string): boolean => {
 };
 
 /**
+ * Probes whether a git hook (e.g. `pre-push`) exists and is executable in `repoDir`.
+ * Returns `true` if executable, `false` if absent/non-executable, or `undefined` if the repo cannot be resolved
+ * (not a git repo, git missing, timeout, or I/O error), which the classifier treats as heavy (fail-safe).
+ */
+export type GitHookProbe = (repoDir: string, hookName: string, extraGitArgs?: readonly string[]) => boolean | undefined;
+
+export interface HeavyCommandOptions {
+  /** Working directory for resolving repo-relative checks (e.g. `git push` pre-push hook). */
+  cwd?: string;
+  /** Test seam for git hook resolution; defaults to {@link defaultGitHookProbe}. */
+  hasGitHook?: GitHookProbe;
+}
+
+/** Default bounded git probe for hook existence: at most 2 git calls in the common case (3 for relative `core.hooksPath`). */
+export function defaultGitHookProbe(repoDir: string, hookName: string, extraGitArgs: readonly string[] = []): boolean | undefined {
+  const runGit = (args: string[]): string =>
+    execFileSync("git", ["-C", repoDir, ...extraGitArgs, ...args], {
+      encoding: "utf8",
+      timeout: WEIGHT_GIT_TIMEOUT_MS,
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+
+  let commonDir: string;
+  try {
+    commonDir = runGit(["rev-parse", "--git-common-dir"]);
+    if (!commonDir) return undefined;
+  } catch {
+    return undefined;
+  }
+
+  let hooksDir: string | undefined;
+  try {
+    const configured = runGit(["config", "--path", "--get", "core.hooksPath"]);
+    if (configured) {
+      if (path.isAbsolute(configured)) {
+        hooksDir = configured;
+      } else {
+        const toplevel = runGit(["rev-parse", "--show-toplevel"]);
+        if (!toplevel) return undefined;
+        hooksDir = path.resolve(toplevel, configured);
+      }
+    }
+  } catch (err) {
+    // `git config --get` exits 1 when the key is unset; any other failure stays unknown (heavy).
+    if ((err as { status?: number }).status !== 1) return undefined;
+  }
+
+  hooksDir ??= path.resolve(repoDir, commonDir, "hooks");
+  const hookFile = path.join(hooksDir, hookName);
+  try {
+    const st = statSync(hookFile);
+    if (!st.isFile()) return false;
+    accessSync(hookFile, fsConstants.X_OK);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES") return false;
+    return undefined;
+  }
+}
+
+interface ShellToken {
+  /** Unquoted text of the token. */
+  value: string;
+}
+
+interface ParsedSegment {
+  tokens: ShellToken[];
+  /** Heredoc bodies attached to this segment (recorded only when the segment may execute them as shell input). */
+  shellHeredocs: string[];
+}
+
+interface PendingHeredoc {
+  delimiter: string;
+  stripTabs: boolean;
+  segment: ParsedSegment;
+}
+
+interface TokenizerFrame {
+  kind: "top" | "cmdsub" | "backtick";
+  parenDepth: number;
+  segment: ParsedSegment;
+  curVal: string;
+  hasToken: boolean;
+  inSingle: boolean;
+  inDouble: boolean;
+  inAnsiC: boolean;
+  expectHeredocDelim: { stripTabs: boolean } | null;
+  pendingHeredocs: PendingHeredoc[];
+}
+
+const makeFrame = (kind: TokenizerFrame["kind"]): TokenizerFrame => ({
+  kind,
+  parenDepth: 0,
+  segment: { tokens: [], shellHeredocs: [] },
+  curVal: "",
+  hasToken: false,
+  inSingle: false,
+  inDouble: false,
+  inAnsiC: false,
+  expectHeredocDelim: null,
+  pendingHeredocs: [],
+});
+
+const SHELL_BASENAME = /^(?:ba|z)?sh$/;
+
+/** Returns the index of the first command token after leading assignments, prefix words, and wrappers (`env`, `time`, `nice`, `timeout`, `taskpolicy`), or `-1` if none. */
+function commandWordIndex(tokens: readonly ShellToken[]): number {
+  for (let i = 0; i < tokens.length; i++) {
+    const w = tokens[i]!.value;
+    if (!w) continue;
+    if (/^[A-Za-z_]\w*=/.test(w)) continue;
+    if (PREFIX_WORDS.has(w)) continue;
+    const program = w.slice(w.lastIndexOf("/") + 1);
+    const wrapper = WRAPPERS.get(program);
+    if (wrapper) {
+      let j = i + 1;
+      while (j < tokens.length && tokens[j]!.value.startsWith("-")) j += wrapper.test(tokens[j]!.value) ? 2 : 1;
+      i = program === "timeout" ? j : j - 1; // `timeout` also takes a duration
+      continue;
+    }
+    return i;
+  }
+  return -1;
+}
+
+/** Whether the segment's tokens could be invoking a POSIX shell that reads commands from stdin (e.g. `sh <<'EOF'`, `timeout 60 bash -s <<'EOF'`). */
+function mayExecuteShellHeredoc(tokens: readonly ShellToken[]): boolean {
+  const idx = commandWordIndex(tokens);
+  if (idx < 0) return false;
+  const w = tokens[idx]!.value;
+  return SHELL_BASENAME.test(w.slice(w.lastIndexOf("/") + 1));
+}
+
+/**
+ * Single-pass O(n) shell tokenizer using an explicit frame stack (never recurses on the JS call stack).
+ * Tracks single quotes, double quotes, ANSI-C `$'...'` quotes, `#` comments, `<<`/`<<-` heredocs,
+ * `$((...))` arithmetic expansions, `${...}` parameter expansions, and `$(...)`/backtick command substitutions.
+ */
+function tokenizeShell(command: string): ParsedSegment[] {
+  const out: ParsedSegment[] = [];
+  const stack: TokenizerFrame[] = [makeFrame("top")];
+  const n = command.length;
+  let i = 0;
+
+  const flushToken = (f: TokenizerFrame): void => {
+    if (!f.hasToken) return;
+    if (f.expectHeredocDelim) {
+      f.pendingHeredocs.push({
+        delimiter: f.curVal,
+        stripTabs: f.expectHeredocDelim.stripTabs,
+        segment: f.segment,
+      });
+      f.expectHeredocDelim = null;
+    } else {
+      f.segment.tokens.push({ value: f.curVal });
+    }
+    f.curVal = "";
+    f.hasToken = false;
+  };
+
+  const flushSegment = (f: TokenizerFrame): void => {
+    flushToken(f);
+    if (f.segment.tokens.length > 0 || f.segment.shellHeredocs.length > 0) {
+      out.push(f.segment);
+      f.segment = { tokens: [], shellHeredocs: [] };
+    }
+    f.expectHeredocDelim = null;
+  };
+
+  const consumeHeredocs = (f: TokenizerFrame): void => {
+    if (f.pendingHeredocs.length === 0) return;
+    const queue = f.pendingHeredocs;
+    f.pendingHeredocs = [];
+    for (const hd of queue) {
+      const keep = mayExecuteShellHeredoc(hd.segment.tokens);
+      const bodyStart = i;
+      let bodyEnd = i;
+      while (i < n) {
+        const lineStart = i;
+        let lineEnd = command.indexOf("\n", i);
+        if (lineEnd < 0) lineEnd = n;
+        let line = command.slice(lineStart, lineEnd);
+        if (line.endsWith("\r")) line = line.slice(0, -1);
+        const cmp = hd.stripTabs ? line.replace(/^\t+/, "") : line;
+        i = lineEnd < n ? lineEnd + 1 : n;
+        if (cmp === hd.delimiter) {
+          bodyEnd = lineStart;
+          break;
+        }
+        bodyEnd = i;
+      }
+      if (keep && bodyEnd > bodyStart) hd.segment.shellHeredocs.push(command.slice(bodyStart, bodyEnd));
+    }
+  };
+
+  const scanArithmetic = (f: TokenizerFrame): void => {
+    // Assumes command.slice(i, i + 3) === "$(("
+    f.hasToken = true;
+    const start = i;
+    i += 3;
+    let depth = 2;
+    while (i < n && depth > 0) {
+      const c = command[i]!;
+      if (c === "\\" && i + 1 < n) {
+        i += 2;
+      } else if (c === "(") {
+        depth++;
+        i++;
+      } else if (c === ")") {
+        depth--;
+        i++;
+      } else {
+        i++;
+      }
+    }
+    f.curVal += command.slice(start, i);
+  };
+
+  const scanParamExpansion = (f: TokenizerFrame, inDoubleQuote = false): void => {
+    // Assumes command.slice(i, i + 2) === "${"
+    f.hasToken = true;
+    const start = i;
+    i += 2;
+    let depth = 1;
+    let sq = false;
+    let dq = false;
+    while (i < n && depth > 0) {
+      const c = command[i]!;
+      if (sq) {
+        if (c === "'") sq = false;
+        i++;
+      } else if (c === "\\" && i + 1 < n) {
+        i += 2;
+      } else if (dq) {
+        if (c === '"') dq = false;
+        i++;
+      } else if (c === "'" && !inDoubleQuote) {
+        sq = true;
+        i++;
+      } else if (c === '"') {
+        dq = true;
+        i++;
+      } else if (c === "{") {
+        depth++;
+        i++;
+      } else if (c === "}") {
+        depth--;
+        i++;
+      } else {
+        i++;
+      }
+    }
+    f.curVal += command.slice(start, i);
+  };
+
+  while (i < n) {
+    const f = stack[stack.length - 1]!;
+    const ch = command[i]!;
+
+    if (f.inSingle) {
+      if (ch === "'") {
+        f.inSingle = false;
+        i++;
+      } else {
+        f.curVal += ch;
+        i++;
+      }
+      continue;
+    }
+
+    if (f.inAnsiC) {
+      if (ch === "\\" && i + 1 < n) {
+        f.curVal += command[i + 1]!;
+        i += 2;
+      } else if (ch === "'") {
+        f.inAnsiC = false;
+        i++;
+      } else {
+        f.curVal += ch;
+        i++;
+      }
+      continue;
+    }
+
+    if (f.inDouble) {
+      if (ch === "\\" && i + 1 < n) {
+        const next = command[i + 1]!;
+        if (next === "\n") {
+          i += 2;
+        } else if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          f.curVal += next;
+          i += 2;
+        } else {
+          f.curVal += "\\" + next;
+          i += 2;
+        }
+      } else if (ch === '"') {
+        f.inDouble = false;
+        i++;
+      } else if (ch === "$" && command[i + 1] === "(") {
+        if (command[i + 2] === "(") {
+          scanArithmetic(f);
+        } else {
+          f.curVal += "$(";
+          stack.push(makeFrame("cmdsub"));
+          i += 2;
+        }
+      } else if (ch === "$" && command[i + 1] === "{") {
+        scanParamExpansion(f, true);
+      } else if (ch === "`") {
+        f.curVal += "`";
+        stack.push(makeFrame("backtick"));
+        i++;
+      } else {
+        f.curVal += ch;
+        i++;
+      }
+      continue;
+    }
+
+    // Unquoted mode
+    if (f.kind === "cmdsub" && ch === ")" && f.parenDepth === 0) {
+      flushSegment(f);
+      stack.pop();
+      const parent = stack[stack.length - 1]!;
+      parent.curVal += ")";
+      i++;
+      continue;
+    }
+    if (f.kind === "backtick" && ch === "`") {
+      flushSegment(f);
+      stack.pop();
+      const parent = stack[stack.length - 1]!;
+      parent.curVal += "`";
+      i++;
+      continue;
+    }
+
+    if (ch === "\\" && command[i + 1] === "\n") {
+      i += 2;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < n) {
+      f.hasToken = true;
+      f.curVal += command[i + 1]!;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "#" && !f.hasToken) {
+      const nl = command.indexOf("\n", i);
+      i = nl < 0 ? n : nl;
+      continue;
+    }
+
+    if (ch === "\n") {
+      flushSegment(f);
+      i++;
+      consumeHeredocs(f);
+      continue;
+    }
+
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      flushToken(f);
+      i++;
+      continue;
+    }
+
+    if (ch === "<" && command[i + 1] === "<") {
+      flushToken(f);
+      if (command[i + 2] === "<") {
+        // Here-string (`<<<`), not a heredoc.
+        i += 3;
+        continue;
+      }
+      const stripTabs = command[i + 2] === "-";
+      i += stripTabs ? 3 : 2;
+      f.expectHeredocDelim = { stripTabs };
+      continue;
+    }
+
+    // Redirects like `2>&1`, `>&2`, `<&0` must not split on `&`.
+    if ((ch === ">" || ch === "<") && command[i + 1] === "&") {
+      flushToken(f);
+      i += 2;
+      continue;
+    }
+
+    if (ch === ";" || ch === "&" || ch === "|" || ch === "(" || ch === ")" || ch === "{" || ch === "}") {
+      if (f.kind === "cmdsub") {
+        if (ch === "(") f.parenDepth++;
+        else if (ch === ")" && f.parenDepth > 0) f.parenDepth--;
+      }
+      flushSegment(f);
+      i++;
+      continue;
+    }
+
+    if (ch === "'") {
+      f.hasToken = true;
+      f.inSingle = true;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      f.hasToken = true;
+      f.inDouble = true;
+      i++;
+      continue;
+    }
+    if (ch === "$" && command[i + 1] === "'") {
+      f.hasToken = true;
+      f.inAnsiC = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "$" && command[i + 1] === "(") {
+      if (command[i + 2] === "(") {
+        scanArithmetic(f);
+      } else {
+        f.hasToken = true;
+        f.curVal += "$(";
+        stack.push(makeFrame("cmdsub"));
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === "$" && command[i + 1] === "{") {
+      scanParamExpansion(f);
+      continue;
+    }
+    if (ch === "`") {
+      f.hasToken = true;
+      f.curVal += "`";
+      stack.push(makeFrame("backtick"));
+      i++;
+      continue;
+    }
+
+    f.hasToken = true;
+    f.curVal += ch;
+    i++;
+  }
+
+  while (stack.length > 0) {
+    const f = stack.pop()!;
+    flushSegment(f);
+  }
+  return out;
+}
+
+/** Git global options that consume the next token as their value when not using `=` or attached short form. */
+const GIT_VALUED_GLOBAL_OPTS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+
+interface ParsedGitInvocation {
+  subcommand: string;
+  subArgs: string[];
+  repoDir: string | undefined;
+  /** `-c`, `--git-dir`, `--work-tree` forwarded when probing git config/hooks. */
+  extraGitArgs: string[];
+}
+
+/** Parses a `git` invocation's global options and subcommand from `args` (the tokens after `git`). */
+function parseGitInvocation(args: readonly string[], cwd: string | undefined): ParsedGitInvocation | undefined {
+  let repoDir = cwd;
+  const extraGitArgs: string[] = [];
+  let i = 0;
+  while (i < args.length) {
+    const tok = args[i]!;
+    if (tok === "--") return undefined;
+    if (tok === "-C") {
+      const dir = args[i + 1];
+      if (dir === undefined) return undefined;
+      repoDir = repoDir !== undefined ? path.resolve(repoDir, dir) : dir;
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("-C") && tok.length > 2) {
+      const dir = tok.slice(2);
+      repoDir = repoDir !== undefined ? path.resolve(repoDir, dir) : dir;
+      i++;
+      continue;
+    }
+    if (tok === "-c") {
+      const kv = args[i + 1];
+      if (kv === undefined) return undefined;
+      extraGitArgs.push("-c", kv);
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("-c") && tok.length > 2) {
+      extraGitArgs.push("-c", tok.slice(2));
+      i++;
+      continue;
+    }
+    if (tok === "--git-dir" || tok === "--work-tree") {
+      const val = args[i + 1];
+      if (val === undefined) return undefined;
+      extraGitArgs.push(tok, val);
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("--git-dir=") || tok.startsWith("--work-tree=")) {
+      extraGitArgs.push(tok);
+      i++;
+      continue;
+    }
+    if (GIT_VALUED_GLOBAL_OPTS.has(tok)) {
+      if (i + 1 >= args.length) return undefined;
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("-")) {
+      i++;
+      continue;
+    }
+    return { subcommand: tok, subArgs: args.slice(i + 1), repoDir, extraGitArgs };
+  }
+  return undefined;
+}
+
+const UNIVERSAL_LIGHT_FLAGS = new Set(["--help", "-h", "--version", "-V"]);
+const XCODEBUILD_LIGHT_FLAGS = new Set([
+  "-version", "-list", "-showsdks", "-showBuildSettings", "-showdestinations",
+  "-checkFirstLaunchStatus", "-usage", "-help",
+]);
+const MAKE_LIGHT_FLAGS = new Set(["-n", "--just-print", "--dry-run", "--recon", "-v"]);
+const GRADLE_LIGHT_FLAGS = new Set(["-v", "--status", "--stop"]);
+const GRADLE_LIGHT_TASKS = new Set(["help", "tasks", "projects"]);
+const PKG_MANAGERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+const PKG_INSTALL_SUBS = new Set(["install", "ci", "i"]);
+
+/** Tokens before `--`, stopping option/flag inspection at `--`. */
+function beforeDoubleDash(args: readonly string[]): string[] {
+  const idx = args.indexOf("--");
+  return idx < 0 ? [...args] : args.slice(0, idx);
+}
+
+/** Whether a default-pattern match is actually a light informational, help, or dry-run invocation. */
+function isLightDefaultInvocation(cmdBase: string, args: readonly string[]): boolean {
+  const pre = beforeDoubleDash(args);
+  if (pre.some((a) => UNIVERSAL_LIGHT_FLAGS.has(a))) return true;
+
+  const effectiveBase = cmdBase === "xcrun" && args[0] ? args[0].slice(args[0].lastIndexOf("/") + 1) : cmdBase;
+  const effectiveArgs = cmdBase === "xcrun" && args[0] ? args.slice(1) : args;
+  const effectivePre = beforeDoubleDash(effectiveArgs);
+
+  if (effectiveBase === "xcodebuild") {
+    return effectivePre.some((a) => XCODEBUILD_LIGHT_FLAGS.has(a));
+  }
+  if (effectiveBase === "make") {
+    if (effectivePre.some((a) => MAKE_LIGHT_FLAGS.has(a))) return true;
+    const targets = effectivePre.filter((a) => !a.startsWith("-") && !/^[A-Za-z_]\w*=/.test(a));
+    if (targets.length > 0 && targets.every((t) => t === "help")) return true;
+  }
+  if (effectiveBase === "gradlew") {
+    if (effectivePre.some((a) => GRADLE_LIGHT_FLAGS.has(a))) return true;
+    const tasks = effectivePre.filter((a) => !a.startsWith("-"));
+    if (tasks.length > 0 && tasks.every((t) => GRADLE_LIGHT_TASKS.has(t))) return true;
+  }
+  if (effectiveBase === "pytest" || (effectiveBase === "uv" && effectivePre.includes("pytest")) || (/^python3?$/.test(effectiveBase) && effectivePre.includes("pytest"))) {
+    if (effectivePre.some((a) => a === "--collect-only" || a === "--co")) return true;
+  }
+  if (effectiveBase === "swift" && effectivePre[0] === "test") {
+    if (effectivePre.some((a) => a === "--list-tests" || a === "-l")) return true;
+  }
+  if (PKG_MANAGERS.has(effectiveBase)) {
+    const sub = effectivePre.find((a) => !a.startsWith("-"));
+    if (sub && PKG_INSTALL_SUBS.has(sub) && effectivePre.includes("--dry-run")) return true;
+  }
+  return false;
+}
+
+/**
  * Whether `command` is heavy: it does not mention this CLI (`cli-lease.js`, `claude-orchestrator-lease` or the
  * heavy-queue front end's names), nor `heavy-queue run` while `heavyQueueShim()` says the shim is installed, and a
- * segment of its raw split matches a default or `extraPatterns` pattern. Extras that are not valid regexes are
- * ignored; every pattern is anchored at the command word and followed by an end boundary (not `\w`, `.`, `/` or `-`).
+ * parsed command segment matches a default rule, a git rule (`git push` with an executable `pre-push` hook,
+ * `git bisect run`, or `git rebase -x/--exec` running a heavy command), or an `extraPatterns` regex.
  */
-export function isHeavyCommand(command: string, extraPatterns: readonly string[] = [], heavyQueueShim: () => boolean = () => false): boolean {
+export function isHeavyCommand(
+  command: string,
+  extraPatterns: readonly string[] = [],
+  heavyQueueShim: () => boolean = () => false,
+  options?: HeavyCommandOptions,
+): boolean {
   if (namesLeaseCli(command, heavyQueueShim)) return false;
-  const patterns = [...DEFAULT_PATTERNS.map(([, p]) => p), ...extraPatterns.filter(isRegex)];
-  const heavy = new RegExp(`(?:${patterns.map((p) => `(?:${p})`).join("|")})(?![\\w./-])`, "y");
-  return anySegment(command, (text, from) => {
-    heavy.lastIndex = from;
-    return heavy.test(text);
-  });
+  const defaultRe = new RegExp(`(?:${DEFAULT_PATTERNS.map(([, p]) => `(?:${p})`).join("|")})(?![\\w./-])`, "y");
+  const validExtras = extraPatterns.filter(isRegex);
+  const extraRe = validExtras.length > 0 ? new RegExp(`(?:${validExtras.map((p) => `(?:${p})`).join("|")})(?![\\w./-])`, "y") : undefined;
+  const cwd = options?.cwd;
+  const hookProbe = options?.hasGitHook ?? defaultGitHookProbe;
+
+  const checkText = (src: string, depth: number): boolean =>
+    anySegment(
+      src,
+      (tokens, text, from) => {
+        const cmdWord = tokens[0]!.value;
+        const cmdBase = cmdWord.slice(cmdWord.lastIndexOf("/") + 1);
+        const args = tokens.slice(1).map((t) => t.value);
+
+        if (from === cmdWord.lastIndexOf("/") + 1 && cmdBase === "git") {
+          if (isHeavyGit(args, cwd, hookProbe, (nested) => depth < MAX_UNWRAP_DEPTH && checkText(nested, depth + 1))) {
+            return true;
+          }
+        }
+
+        defaultRe.lastIndex = from;
+        if (defaultRe.test(text)) {
+          return !isLightDefaultInvocation(cmdBase, args);
+        }
+        if (extraRe) {
+          extraRe.lastIndex = from;
+          if (extraRe.test(text)) return true;
+        }
+        return false;
+      },
+      depth,
+    );
+
+  return checkText(command, 0);
+}
+
+/** Classifies a `git` invocation: `push` (when pre-push hook is executable and `--no-verify` is absent), `bisect run`, and `rebase -x/--exec`. */
+function isHeavyGit(
+  args: readonly string[],
+  cwd: string | undefined,
+  hookProbe: GitHookProbe,
+  classifyNested: (cmd: string) => boolean,
+): boolean {
+  const parsed = parseGitInvocation(args, cwd);
+  if (!parsed) return false;
+  const pre = beforeDoubleDash(parsed.subArgs);
+  if (parsed.subcommand === "push") {
+    if (pre.some((a) => a === "--help" || a === "-h")) return false;
+    if (pre.includes("--no-verify")) return false;
+    if (parsed.repoDir === undefined) return true;
+    const hasHook = hookProbe(parsed.repoDir, "pre-push", parsed.extraGitArgs);
+    return hasHook !== false;
+  }
+
+  if (parsed.subcommand === "bisect") {
+    const actionIdx = pre.findIndex((a) => !a.startsWith("-"));
+    if (actionIdx < 0) return false;
+    if (pre.slice(0, actionIdx).some((a) => a === "--help" || a === "-h")) return false;
+    if (pre[actionIdx] !== "run") return false;
+    const runArg = pre[actionIdx + 1];
+    return runArg !== undefined && runArg !== "--help" && runArg !== "-h";
+  }
+
+  if (parsed.subcommand === "rebase") {
+    if (pre.some((a) => a === "--help" || a === "-h")) return false;
+    for (let i = 0; i < pre.length; i++) {
+      const a = pre[i]!;
+      let execCmd: string | undefined;
+      if (a === "-x" || a === "--exec" || /^-[a-zA-Z]+x$/.test(a)) {
+        execCmd = pre[i + 1];
+        i++;
+      } else if (a.startsWith("--exec=")) {
+        execCmd = a.slice("--exec=".length);
+      } else if (a.startsWith("-x") && a.length > 2) {
+        execCmd = a.slice(2);
+      }
+      if (execCmd !== undefined && classifyNested(execCmd)) return true;
+    }
+    return false;
+  }
+
+  return false;
 }
 
 /** Whether `command` mentions this CLI, or `heavy-queue run` while `heavyQueueShim()` says the shim is installed: such a command takes no slot from the hook, since the CLI takes its own. */
 const namesLeaseCli = (command: string, heavyQueueShim: () => boolean): boolean => CLI.test(command) || (HEAVY_QUEUE_RUN.test(command) && heavyQueueShim());
 
-/** Whether `matches` accepts the command word, tried from its start and after each `/` in it, of some segment of the raw split. */
-function anySegment(command: string, matches: SegmentMatch): boolean {
-  const parts = command.replace(/\\\n/g, " ").split(SEPARATOR);
-  return parts.some((segment, i) => i % 2 === 0 && segmentMatches(segment, matches, parts[i - 1]));
-}
+/** Tests a segment's stripped tokens and normalized text from the command word at `from`. */
+type SegmentMatch = (tokens: readonly ShellToken[], text: string, from: number) => boolean;
 
-/** Tests the segment's text, from the command word at `from` (the whole rest of the segment, its whitespace as single spaces and a quoted token without its quotes). */
-type SegmentMatch = (text: string, from: number) => boolean;
+/** Whether `matches` accepts any executable segment of `command` (including unwrapped `sh -c` scripts and shell heredocs). */
+function anySegment(command: string, matches: SegmentMatch, depth = 0): boolean {
+  const segments = tokenizeShell(command);
+  for (const seg of segments) {
+    if (segmentMatches(seg.tokens, matches, depth)) return true;
+    if (depth < MAX_UNWRAP_DEPTH) {
+      for (const body of seg.shellHeredocs) {
+        if (anySegment(body, matches, depth + 1)) return true;
+      }
+    }
+  }
+  return false;
+}
 
 const SIMULATOR_COMMANDS = new RegExp(`(?:${IOS_TEST_SCRIPT}|${SIMCTL_BOOT})(?![\\w./-])`, "y");
 const XCODEBUILD = /(?:xcrun )?xcodebuild(?= |$)/y;
@@ -168,10 +847,9 @@ function destinationNamesSimulator(args: string): boolean {
 const VALUED_OPTIONS = new Set(["-scheme", "-project", "-workspace", "-configuration", "-target", "-testPlan", "-sdk", "-arch", "-toolchain", "-xcconfig", "-derivedDataPath", "-resultBundlePath", "-xctestrun", "-destination", "-destination-timeout", "-clonedSourcePackagesDirPath", "-jobs", "-testLanguage", "-testRegion"]);
 
 /** Whether a word of `args` that no option takes as its value is `test` or `test-without-building`. */
-function hasTestAction(args: string): boolean {
-  const words = args.split(" ");
-  for (let i = 0; i < words.length; i++) {
-    const word = words[i]!;
+function hasTestAction(args: readonly string[]): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i]!;
     if (VALUED_OPTIONS.has(word)) i++;
     else if (word === "test" || word === "test-without-building") return true;
   }
@@ -179,14 +857,34 @@ function hasTestAction(args: string): boolean {
 }
 
 /** Whether the arguments after `xcodebuild` run tests on a simulator: a `test` or `test-without-building` action, and a simulator destination or `-sdk iphonesimulator`. */
-const xcodebuildOnSimulator = (args: string): boolean => hasTestAction(args) && (/ -sdk[= ]iphonesimulator/.test(args) || destinationNamesSimulator(args));
+function xcodebuildOnSimulator(tokens: readonly ShellToken[], rawArgs: string): boolean {
+  const values = tokens.map((t) => t.value);
+  if (!hasTestAction(values)) return false;
+  for (let i = 0; i < values.length; i++) {
+    const w = values[i]!;
+    if (w === "-sdk" && values[i + 1] === "iphonesimulator") return true;
+    if (w === "-sdk=iphonesimulator") return true;
+    if (w === "-destination" && values[i + 1] !== undefined) {
+      const v = values[i + 1]!;
+      if (!/platform=macOS/i.test(v) && (/OS[\s\\]+Simulator/i.test(v) || v.startsWith("id=") || v.startsWith("$"))) return true;
+    }
+    if (w.startsWith("-destination=")) {
+      const v = w.slice("-destination=".length);
+      if (!/platform=macOS/i.test(v) && (/OS[\s\\]+Simulator/i.test(v) || v.startsWith("id=") || v.startsWith("$"))) return true;
+    }
+  }
+  return destinationNamesSimulator(rawArgs);
+}
 
-const matchesSimulator: SegmentMatch = (text, from) => {
+const matchesSimulator: SegmentMatch = (tokens, text, from) => {
   SIMULATOR_COMMANDS.lastIndex = from;
   if (SIMULATOR_COMMANDS.test(text)) return true;
   XCODEBUILD.lastIndex = from;
   const xcodebuild = XCODEBUILD.exec(text);
-  return xcodebuild !== null && xcodebuildOnSimulator(text.slice(from + xcodebuild[0].length));
+  if (xcodebuild === null) return false;
+  const cmdBase = tokens[0]!.value.slice(tokens[0]!.value.lastIndexOf("/") + 1);
+  const argTokens = cmdBase === "xcrun" ? tokens.slice(2) : tokens.slice(1);
+  return xcodebuildOnSimulator(argTokens, text.slice(from + xcodebuild[0].length));
 };
 
 /** Whether `command` runs tests or apps on an iOS simulator, whatever else it names: a `claude-orchestrator-lease` mention does not hide it (`runLeased` classifies the command it was given). Errs toward a match. */
@@ -196,71 +894,37 @@ export const runsOnSimulator = (command: string): boolean => anySegment(command,
 export const isSimulatorHookCommand = (command: string, heavyQueueShim: () => boolean = () => false): boolean => !namesLeaseCli(command, heavyQueueShim) && runsOnSimulator(command);
 
 /**
- * Strips the segment's leading words one whitespace token at a time, then tests the command word and the rest with `matches`. A
- * command word that fails is stripped too when it looks like the tail of a word split at a separator inside it: glued
- * to the `)`, `}` or backtick before the segment (`PYTHONPATH=$(pwd)/src pytest`), or holding an odd number of a quote
- * character (`FOO="a;b" npm test`). The heuristic can still make some prose heavy, which costs only a wait. In a
- * segment that follows `)`, `}` or a backtick, a tail of more than one word (`MSG="a $(date) b c" npm test`) is skipped
- * by scanning once to the token that closes it; a multi-word value split at `;`, `|`, `&`, a newline, `(` or `{` still
- * hides the command, since the scan runs only after `)`, `}` or a backtick.
+ * Strips leading assignments, prefix words and wrappers (`env`, `time`, `nice`, `timeout`, `taskpolicy`) from a parsed
+ * segment, unwraps `(ba|z)?sh ... -c <script>`, and tests the command word (from its start and after each `/`) with `matches`.
  */
-function segmentMatches(segment: string, matches: SegmentMatch, after = ""): boolean {
-  const follows = /[)}`]/.test(after);
-  // A tail that is only punctuation (`): make …`, `), make …`) is prose, not the rest of a word.
-  const glued = follows && /^\S/.test(segment) && !/^[,.;:!?]+\s/.test(segment);
-  const tokens = segment.split(/\s+/);
-  const word = (i: number): string => tokens[i]?.replace(/^['"]+/, "") ?? "";
-  let stripped = false;
-  let scanned = false;
-  for (let i = 0; i < tokens.length; i++) {
-    const w = word(i);
-    if (!w) continue;
-    const assignment = /^[A-Za-z_]\w*=(['"]?)/.exec(w);
-    if (assignment) {
-      const quote = assignment[1]!;
-      // A quoted value runs to the token that closes it (`FOO='a b'`).
-      if (quote && !w.includes(quote, assignment[0].length)) while (++i < tokens.length && !tokens[i]!.includes(quote));
-      continue;
+function segmentMatches(tokens: readonly ShellToken[], matches: SegmentMatch, depth: number): boolean {
+  const i = commandWordIndex(tokens);
+  if (i < 0) return false;
+  const w = tokens[i]!.value;
+  const program = w.slice(w.lastIndexOf("/") + 1);
+  if (SHELL_BASENAME.test(program)) {
+    // Option tokens up to the flag that ends in `c`; `-o` and `-euo` take an argument (`-o pipefail`).
+    let j = i + 1;
+    while (j < tokens.length && tokens[j]!.value.startsWith("-") && !/^-[a-z]*c$/.test(tokens[j]!.value)) {
+      j += /^-[a-z]*o$/.test(tokens[j]!.value) ? 2 : 1;
     }
-    if (PREFIX_WORDS.has(w)) continue;
-    const program = w.slice(w.lastIndexOf("/") + 1);
-    const wrapper = WRAPPERS.get(program);
-    if (wrapper) {
-      let j = i + 1;
-      while (word(j).startsWith("-")) j += wrapper.test(word(j)) ? 2 : 1;
-      i = program === "timeout" ? j : j - 1; // `timeout` also takes a duration
-      continue;
-    }
-    const name = w.replace(/['"]/g, "");
-    if (/^(?:ba|z)?sh$/.test(name.slice(name.lastIndexOf("/") + 1))) {
-      // Option tokens up to the flag that ends in `c`; `-o` and `-euo` take an argument (`-o pipefail`).
-      let j = i + 1;
-      while (word(j).startsWith("-") && !/^-[a-z]*c$/.test(word(j))) j += /^-[a-z]*o$/.test(word(j)) ? 2 : 1;
-      if (/^-[a-z]*c$/.test(word(j))) {
-        i = j;
-        continue;
+    if (j < tokens.length && /^-[a-z]*c$/.test(tokens[j]!.value)) {
+      const script = tokens[j + 1]?.value;
+      if (script !== undefined && depth < MAX_UNWRAP_DEPTH) {
+        return anySegment(script, matches, depth + 1);
       }
+      return false;
     }
-    // A token that is wholly quoted with no other quote inside (`npm "test"`) is tested without its quotes; `""` and
-    // `"O'Brien"` keep theirs, so a pattern that parses quoted values (git's) still sees them.
-    const text = [name, ...tokens.slice(i + 1).map((t) => t.replace(/^(["'])([^\s'"]+)\1$/, "$2"))].join(" ");
-    // From the command word's start, then after each `/` in it (`./scripts/test.sh`, `.venv/bin/pytest`).
-    for (let k = 0; k >= 0; k = name.indexOf("/", k) + 1 || -1) {
-      if (matches(text, k)) return true;
-    }
-    // At most one strip and one scan per segment, so each segment is tested at most three times and the work stays linear.
-    if (!stripped && ((i === 0 && glued) || oddQuote(tokens[i]!))) {
-      stripped = true;
-      continue;
-    }
-    // In a segment that follows `)`, `}` or a backtick, a word that still fails may be inside a multi-word value: resume
-    // after the first token with an odd quote count, which closes it. (Not after an odd-quote strip: a split tail's quote is already closed, and a segment led by a quoted multi-word word, `"a b" pytest`, is a command name the shell reads as one word.)
-    if (!scanned && follows) {
-      scanned = true;
-      while (i < tokens.length && !oddQuote(tokens[i]!)) i++;
-      continue;
-    }
-    return false;
+  }
+  const rest = tokens.slice(i);
+  // Quote empty or space/quote-containing tokens using `shellQuote(t.value)` (never raw source slices, which would be
+  // quadratic across nested command substitutions) while keeping simple words unquoted (`npm "test"` -> `npm test`).
+  const text = [
+    w,
+    ...rest.slice(1).map((t) => (t.value === "" || /[\s'"]/.test(t.value) ? shellQuote(t.value) : t.value)),
+  ].join(" ");
+  for (let k = 0; k >= 0; k = w.indexOf("/", k) + 1 || -1) {
+    if (matches(rest, text, k)) return true;
   }
   return false;
 }
@@ -279,20 +943,37 @@ function extraPatterns(env: NodeJS.ProcessEnv): string[] {
 
 /**
  * Whether a hook's stdin is a heavy `PreToolUse` `Bash` call with the gate (`CO_LEASE_HOOK=on`) open.
- * Reads only `hook_event_name`, `tool_name` and `tool_input.command`; malformed input is not heavy and never throws.
+ * Reads only `hook_event_name`, `tool_name`, `cwd` and `tool_input.command`; malformed input is not heavy and never throws.
  */
-export function isHeavyHookCall(stdin: string, env: NodeJS.ProcessEnv, heavyQueuePath: string = defaultHeavyQueuePath()): boolean {
+export function isHeavyHookCall(
+  stdin: string,
+  env: NodeJS.ProcessEnv,
+  heavyQueuePath: string = defaultHeavyQueuePath(),
+  hasGitHook?: GitHookProbe,
+): boolean {
   if (env.CO_LEASE_HOOK !== "on") return false;
   try {
-    return isHeavyInput(JSON.parse(stdin) as HookInput, env, heavyQueuePath);
+    return isHeavyInput(JSON.parse(stdin) as HookInput, env, heavyQueuePath, hasGitHook);
   } catch {
     return false;
   }
 }
 
-const isHeavyInput = (input: HookInput, env: NodeJS.ProcessEnv, heavyQueuePath: string): boolean => {
+const isHeavyInput = (
+  input: HookInput,
+  env: NodeJS.ProcessEnv,
+  heavyQueuePath: string,
+  hasGitHook?: GitHookProbe,
+  fallbackCwd?: string,
+): boolean => {
   const command = input.tool_input?.command;
-  return input.hook_event_name === "PreToolUse" && input.tool_name === "Bash" && typeof command === "string" && isHeavyCommand(command, extraPatterns(env), () => isHeavyQueueShim(heavyQueuePath));
+  const cwd = typeof input.cwd === "string" ? input.cwd : fallbackCwd;
+  return (
+    input.hook_event_name === "PreToolUse" &&
+    input.tool_name === "Bash" &&
+    typeof command === "string" &&
+    isHeavyCommand(command, extraPatterns(env), () => isHeavyQueueShim(heavyQueuePath), { cwd, hasGitHook })
+  );
 };
 
 export interface HookIo {
@@ -303,6 +984,8 @@ export interface HookIo {
   lease?: Partial<LeaseOptions>;
   /** Test seam: where heavy-queue lives (default `~/.local/share/heavy-queue/heavy-queue`). */
   heavyQueuePath?: string;
+  /** Test seam: git hook probe for `git push`. */
+  hasGitHook?: GitHookProbe;
 }
 
 const WAIT_MS = 450_000;
@@ -348,7 +1031,8 @@ async function handleEvent(stdin: string, io: HookIo): Promise<void> {
     releaseHolder(opts, id);
     return;
   }
-  if (!isHeavyInput(input, env, io.heavyQueuePath ?? defaultHeavyQueuePath())) return;
+  const cwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
+  if (!isHeavyInput(input, env, io.heavyQueuePath ?? defaultHeavyQueuePath(), io.hasGitHook, cwd)) return;
   const sessionPid = Number(env.CO_LEASE_SESSION_PID);
   if (!isPid(sessionPid)) return;
   // A hook with no session PID or no usable options stays inert, background calls included. A lease directory that
@@ -356,7 +1040,6 @@ async function handleEvent(stdin: string, io: HookIo): Promise<void> {
   if (input.tool_input?.run_in_background === true) return io.out(decision({ permissionDecision: "deny", permissionDecisionReason: DENY_BACKGROUND }));
   const now = opts.now ?? Date.now;
   const timeoutMs = callTimeoutMs(input, env);
-  const cwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
   // `expiresAt` is a getter so it counts from admission, not from the start of a wait that can last 450 s.
   const detached = { id, sessionPid, get expiresAt() { return now() + timeoutMs + GRACE_MS; } };
   const command = String(input.tool_input!.command);
@@ -393,7 +1076,7 @@ export interface HookEntry {
  * the pipe because node's parent inside a pipeline is a forked subshell. `cliLeasePath` is this build's own `cli-lease.js`.
  */
 export function settingsEntries(cliLeasePath: string = defaultCliLeasePath()): { hooks: Record<"PreToolUse" | "PostToolUse" | "PostToolUseFailure", [HookEntry]> } {
-  const words = [...new Set(DEFAULT_PATTERNS.map(([word]) => word.replaceAll(" ", GAP)))].join("|");
+  const words = [...new Set([...DEFAULT_PATTERNS.map(([word]) => word), ...EXTRA_PREFILTER_WORDS].map((word) => word.replaceAll(" ", GAP)))].join("|");
   const cli = shellQuote(cliLeasePath);
   const missing = shellQuote(`claude-orchestrator-lease hook: ${cliLeasePath} is missing; print the settings entries again and install them`);
   const command =
