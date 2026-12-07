@@ -20,7 +20,8 @@ const DEFAULT_MAX_WAIT_SEC = 100;
 const ANCESTOR_DEPTH = 32;
 const GRACE_MS = 10_000;
 const FORWARDED = ["SIGINT", "SIGTERM", "SIGHUP"];
-const TASKPOLICY = "/usr/sbin/taskpolicy";
+const NICE = "/usr/bin/nice";
+const NICE_INCREMENT = "10";
 const EX_CONFIG = 78;
 const GOVERN_MS = 2_000;
 /** Commands whose work runs outside their own process group, so SIGSTOP would pause only the client (heavy-queue's `UNSUSPENDABLE`). */
@@ -127,8 +128,9 @@ export async function runLeased(args, d) {
     const maxWaitMs = args.uncapped ? undefined : (args.maxWaitSec ?? fromEnv ?? DEFAULT_MAX_WAIT_SEC) * 1000;
     const [cmd, cmdArgs] = args.shell !== undefined ? ["/bin/sh", ["-c", args.shell]] : [args.argv[0], args.argv.slice(1)];
     const high = args.priority === "high";
-    // A high run keeps its own group (`background`) but not the low CPU priority.
-    const [file, fileArgs] = args.background && !high ? [TASKPOLICY, ["-b", cmd, ...cmdArgs]] : [cmd, cmdArgs];
+    // A high run keeps its own group (`background`) at full CPU priority; normal background runs use `nice -n 10`
+    // (not `taskpolicy -b`, whose PRIO_DARWIN_BG + IOPOL_THROTTLE starves builds to 0% CPU under normal-priority load).
+    const [file, fileArgs] = args.background && !high ? [NICE, ["-n", NICE_INCREMENT, cmd, ...cmdArgs]] : [cmd, cmdArgs];
     const ownHolder = args.gated || args.background || args.suspendable;
     const command = args.shell ?? args.argv.join(" ");
     // Only a holder that governs itself is ranked as a suspension candidate: a background group and a governor.
