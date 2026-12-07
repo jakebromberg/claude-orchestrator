@@ -609,7 +609,7 @@ describe("runLeased", () => {
         spawnOpts.length = 0;
       });
 
-      it("spawns the command itself, with no taskpolicy -b, in its own group, and records the group", async () => {
+      it("spawns the command itself, with no nice -n 10, in its own group, and records the group", async () => {
         const done = run({ background: true, priority: "high", argv: ["npm", "test"] }, withSpawnOpts);
         await finishWith(0);
         await done;
@@ -647,11 +647,11 @@ describe("runLeased", () => {
       it.each<[string, Partial<RunArgs>]>([
         ["no priority", {}],
         ["priority normal", { priority: "normal" }],
-      ])("with %s still runs under taskpolicy -b, suspendable, with no priority in the meta", async (_n, args) => {
+      ])("with %s still runs under nice -n 10, suspendable, with no priority in the meta", async (_n, args) => {
         const done = run({ gated: true, suspendable: true, background: true, ...args }, governed);
         await finishWith(0);
         await done;
-        expect(spawned[0]).toMatchObject({ file: "/usr/sbin/taskpolicy", args: ["-b", "npm", "test"] });
+        expect(spawned[0]).toMatchObject({ file: "/usr/bin/nice", args: ["-n", "10", "npm", "test"] });
         expect(meta()).toMatchObject({ suspendable: true });
         expect(meta()).not.toHaveProperty("priority");
       });
@@ -665,14 +665,14 @@ describe("runLeased", () => {
       expect(spawned[0]).toMatchObject({ file: "npm" });
     });
 
-    it("spawns background through taskpolicy -b in its own group and records the pgid", async () => {
+    it("spawns background through nice -n 10 in its own group and records the pgid", async () => {
       let opts: { detached?: boolean } | undefined;
       const done = run({ background: true, argv: ["npm", "test"] }, {
         spawn: (f, a, o) => (spawned.push({ file: f, args: a, env: o.env }), (opts = o), child),
       });
       await finishWith(0);
       await done;
-      expect(spawned[0]).toMatchObject({ file: "/usr/sbin/taskpolicy", args: ["-b", "npm", "test"] });
+      expect(spawned[0]).toMatchObject({ file: "/usr/bin/nice", args: ["-n", "10", "npm", "test"] });
       expect(opts?.detached).toBe(true);
       expect(handle.setChildPid).toHaveBeenCalledExactlyOnceWith(4321, 4321);
     });

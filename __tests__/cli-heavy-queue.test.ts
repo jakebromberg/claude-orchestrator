@@ -143,11 +143,11 @@ describe("runHeavyQueue", () => {
   });
 
   describe("parity with heavy-queue", () => {
-    it("runs under taskpolicy -b in its own group (heavy-queue's taskpolicy)", async () => {
+    it("runs under nice -n 10 in its own group", async () => {
       const done = runHeavyQueue(["run", "--label", "x", "--shell", "npm test"], deps());
       await finishWith(0);
       await done;
-      expect(spawned[0]).toMatchObject({ file: "/usr/sbin/taskpolicy", args: ["-b", "/bin/sh", "-c", "npm test"] });
+      expect(spawned[0]).toMatchObject({ file: "/usr/bin/nice", args: ["-n", "10", "/bin/sh", "-c", "npm test"] });
     });
 
     it("gates the ticket, marks the holder suspendable and schedules the governor tick", async () => {
@@ -192,7 +192,7 @@ describe("runHeavyQueue", () => {
       it.each<[string, string[], string, string[]]>([
         ["--shell", ["run", "--priority", "high", "--shell", "npm test"], "/bin/sh", ["-c", "npm test"]],
         ["-- argv", ["run", "--priority", "high", "--", "npm", "test"], "npm", ["test"]],
-      ])("spawns %s without taskpolicy -b, still in its own group", async (_n, argv, file, args) => {
+      ])("spawns %s without nice -n 10, still in its own group", async (_n, argv, file, args) => {
         await runHigh(argv);
         expect(spawned[0]).toMatchObject({ file, args });
         expect(spawnOpts[0]).toMatchObject({ detached: true });
@@ -217,9 +217,9 @@ describe("runHeavyQueue", () => {
         expect(ticks).toEqual([]);
       });
 
-      it("leaves a normal run as it was: taskpolicy -b, suspendable and no priority in the meta", async () => {
+      it("leaves a normal run as it was: nice -n 10, suspendable and no priority in the meta", async () => {
         const meta = await runHigh(["run", "--priority", "normal", "--", "sleep", "100"]);
-        expect(spawned[0]).toMatchObject({ file: "/usr/sbin/taskpolicy", args: ["-b", "sleep", "100"] });
+        expect(spawned[0]).toMatchObject({ file: "/usr/bin/nice", args: ["-n", "10", "sleep", "100"] });
         expect(meta).not.toHaveProperty("priority");
         expect(meta).toMatchObject({ suspendable: true });
         expect(ticks).toHaveLength(1);
