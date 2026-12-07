@@ -67,7 +67,7 @@ const TICKET_FRESH_MS = 15_000;
 /** The longest a detached holder may be set to live: the largest Bash call timeout (10 min) plus hook mode's 60 s grace. */
 export const DETACHED_TTL_MAX_MS = 660_000;
 /** A gated ticket is admitted only while CPU busy is under this, nothing is suspended and the last gated start was this long ago (heavy-queue's gates). */
-const GATE_CPU_BUSY = 0.75;
+const GATE_CPU_BUSY = 0.90;
 const GATE_SPACING_MS = 20_000;
 /** A suspendable holder's front end suspends it only while CPU busy is at or above this or the free memory percentage is at or under the second (heavy-queue's thresholds), or at step 0. */
 const SUSPEND_CPU_BUSY = 0.95;
@@ -76,7 +76,7 @@ const SUSPEND_FREE_PCT = 12;
 export const SUSPEND_MIN_RUN_MS = 20_000;
 const SUSPEND_SPACING_MS = 15_000;
 /** A suspended holder is resumed only while CPU busy is under this and, in count mode, the free memory percentage is above the second (heavy-queue's thresholds). */
-const RESUME_CPU_BUSY = 0.85;
+const RESUME_CPU_BUSY = 0.90;
 const RESUME_FREE_PCT = 20;
 /** The `remindAt` of a record the lease writes; the watchdog reports a lease suspension this old. */
 const SUSPEND_REMIND_MS = 30 * 60_000;
@@ -184,7 +184,7 @@ export interface HolderMeta {
   label?: string;
   cwd: string;
   detached?: { id: string; sessionPid: number; expiresAt: number };
-  /** Admit only while heavy-queue's gates pass (CPU under 0.75, nothing suspended, 20 s since the last gated start), or when nothing is live. Set only by the heavy-queue front end. */
+  /** Admit only while heavy-queue's gates pass (CPU under 0.90, nothing suspended, 20 s since the last gated start), or when nothing is live. Set only by the heavy-queue front end. */
   gated?: boolean;
   /** Marks a holder whose front end owns its process group and may suspend it under overload. Set only by the heavy-queue front end. */
   suspendable?: boolean;
@@ -668,7 +668,7 @@ export function suspendNewest(opts: LeaseOptions, handle: LeaseHandle, pgid: num
  * can tick (alive and not `silent`; a dead owner's group is `attempt()`'s to continue, and a stopped front end's group stays stopped) and the machine
  * has recovered, and returns `"resumed"`. The signals are sampled before the mutex; under it the decision is made and `cont` (SIGCONT of `pgid`) runs
  * after it is released, then the holder's mark is cleared, then the record is removed, so a crash leaves a mark or a record on a running group and never
- * a stopped group without either. Recovered is CPU busy under 0.85 (`cpuBusy`; null means not yet), in count mode a free percentage above 20 (none
+ * a stopped group without either. Recovered is CPU busy under 0.90 (`cpuBusy`; null means not yet), in count mode a free percentage above 20 (none
  * means not yet; in weight mode the room test below is stricter, since it cannot hold inside the reserve), a step of at least 1, and room: the weights
  * `weigh` gives the running holders plus this one fit its budget, with admission's slack. When no other holder is running, step 0 and room do not
  * apply, but memory still does: in weight mode free memory above the reserve (`weigh`'s `FreeBudget`), or without a free reading a budget above 0.
