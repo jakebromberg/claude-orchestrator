@@ -1221,8 +1221,8 @@ describe("lease", () => {
       });
 
       it.each<[string, () => void, boolean]>([
-        ["CPU busy just under 0.75", () => cpuReading(5_000, 0.74), true],
-        ["CPU busy at 0.75", () => cpuReading(5_000, 0.75), false],
+        ["CPU busy just under 0.90", () => cpuReading(5_000, 0.89), true],
+        ["CPU busy at 0.90", () => cpuReading(5_000, 0.90), false],
         ["CPU busy at 0.95", () => cpuReading(5_000, 0.95), false],
         ["a reading 2 s old, which gets a delta, not its stored busy", () => cpuReading(2_000, 0.5, 0.9), true],
         ["a reading under 2 s old, gated on its stored busy (low)", () => cpuReading(1_999, 0.99, 0.1), true],
