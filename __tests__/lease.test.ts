@@ -1103,7 +1103,7 @@ describe("lease", () => {
       ["an owner with fewer slots, none left for it", 1, { capacity: 1 }, 2, true],
       ["an owner whose slot count could take the free slot", 1, { capacity: 2 }, 2, false],
       ["a ticket from a build that records no capacity", 1, {}, 2, false],
-      ["a gated owner whose gates failed at its last poll", 1, { capacity: 2, ready: false }, 2, true],
+      ["a gated owner whose gates failed at its last poll, which still takes the free slot", 1, { capacity: 2, ready: false }, 2, false],
       ["a gated owner whose gates passed at its last poll", 1, { capacity: 2, ready: true }, 2, false],
     ])("with a ticket ahead of %s", async (_name, holders, ticket, ceiling, admitted) => {
       for (let i = 0; i < holders; i++) leasedHolder(`4242-live${i}`, {}, 0);
@@ -1307,9 +1307,9 @@ describe("lease", () => {
       });
 
       it.each<[string, { ready?: boolean }, boolean]>([
-        ["a gated ticket ahead that failed its gates", { ready: false }, true],
+        ["a gated ticket ahead that failed its gates", { ready: false }, false],
         ["a gated ticket ahead that passed its gates", { ready: true }, false],
-      ])("admits an ungated waiter past %s only when it does not block", async (_name, ticket, admitted) => {
+      ])("holds an ungated waiter behind %s, which takes the last slot whatever its gates said", async (_name, ticket, admitted) => {
         leasedHolder("4242-live", {}, 0);
         alive.add(4242);
         queued("g", 1, { gated: true, capacity: 2, ...ticket });
