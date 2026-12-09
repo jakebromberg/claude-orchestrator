@@ -183,7 +183,7 @@ describe("count capacity in weight mode", () => {
       live("4242-b");
       const r = await once(at({ inheritedHolderId: "4242-a" }), ungated());
       expect(isHandle(r) && r.id).toBe("4242-a");
-      expect(isHandle(r) && r.borrowed).toBe(true);
+      expect(isHandle(r) && (r as LeaseHandle & { borrowed?: boolean }).borrowed).toBe(true);
       expect(holders().sort()).toEqual(["4242-a.json", "4242-b.json"]);
       expect(wire("acquire")).toEqual([]);
     });
@@ -205,7 +205,7 @@ describe("count capacity in weight mode", () => {
   });
 
   describe("blocked reasons", () => {
-    const reasons = async (meta: HolderMeta, over: Partial<LeaseOptions> = {}): Promise<Record<string, unknown>> => {
+    const reasons = async (meta: HolderMeta, over: Parameters<typeof at>[0] = {}): Promise<Record<string, unknown>> => {
       await once(at(over), meta);
       const [event, ...rest] = wire("blocked");
       expect(rest).toEqual([]);
