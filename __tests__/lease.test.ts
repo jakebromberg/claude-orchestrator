@@ -1270,7 +1270,7 @@ describe("lease", () => {
       it("computes busy from the delta and rewrites cpu.json on the lease clock", async () => {
         cpuReading(5_000, 0.5);
         expect(await attemptGated()).toBe(true);
-        expect(JSON.parse(readFileSync(cpuFile(), "utf8"))).toEqual({ at: fake.ms, ticks, busy: 0.5 });
+        expect(JSON.parse(readFileSync(cpuFile(), "utf8"))).toEqual({ at: fake.ms, ticks, busy: 0.5, samples: [{ at: fake.ms, ticks }] });
       });
 
       it("stores its ticks and fails a cold poll, then admits the next on a real delta", async () => {

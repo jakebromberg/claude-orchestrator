@@ -39,12 +39,12 @@ export interface RunArgs {
   shell?: string;
   /** Front-end options (heavy-queue); no CLI flag sets them. Any one of the three skips the ancestor hook-slot borrow. */
   gated?: boolean;
-  /** Runs the command under `nice -n 10` (unless `priority` is high) in its own process group; signals go to the group after a SIGCONT. */
+  /** Runs the command under `nice -n 10`, whatever its priority, in its own process group; signals go to the group after a SIGCONT. */
   background?: boolean;
   /** Marks the holder as one the front end may suspend, unless `noSuspend` or `HEAVY_QUEUE_NO_SUSPEND=1` in `deps.env`. */
   suspendable?: boolean;
   noSuspend?: boolean;
-  /** `"high"` (heavy-queue's `--priority high`): the ticket goes first in line, the command runs without `nice -n 10` (still in its own group when `background`) and the holder is never suspendable. Every capacity, weight and gate limit still applies. */
+  /** `"high"` (heavy-queue's `--priority high`): the ticket goes first in line, the command runs at the same `nice -n 10` as a normal run (in its own group when `background`) and the holder is never suspendable. Every capacity, weight and gate limit still applies. */
   priority?: LeasePriority;
   /** Waits for a slot with no cap, ignoring `maxWaitSec` and `CO_LEASE_MAX_WAIT` (heavy-queue's wait); no CLI flag sets it. */
   uncapped?: boolean;
@@ -191,9 +191,9 @@ export async function runLeased(args: RunArgs, d: LeaseCliDeps): Promise<number>
   const maxWaitMs = args.uncapped ? undefined : (args.maxWaitSec ?? fromEnv ?? DEFAULT_MAX_WAIT_SEC) * 1000;
   const [cmd, cmdArgs] = args.shell !== undefined ? ["/bin/sh", ["-c", args.shell]] : [args.argv![0]!, args.argv!.slice(1)];
   const high = args.priority === "high";
-  // A high run keeps its own group (`background`) at full CPU priority; normal background runs use `nice -n 10`
+  // Every background run, high or normal, uses `nice -n 10`, so priority only orders the line and never starves an older holder of CPU
   // (not `taskpolicy -b`, whose PRIO_DARWIN_BG + IOPOL_THROTTLE starves builds to 0% CPU under normal-priority load).
-  const [file, fileArgs] = args.background && !high ? [NICE, ["-n", NICE_INCREMENT, cmd!, ...cmdArgs!]] : [cmd!, cmdArgs!];
+  const [file, fileArgs] = args.background ? [NICE, ["-n", NICE_INCREMENT, cmd!, ...cmdArgs!]] : [cmd!, cmdArgs!];
   const ownHolder = args.gated || args.background || args.suspendable;
   const command = args.shell ?? args.argv!.join(" ");
   // Only a holder that governs itself is ranked as a suspension candidate: a background group and a governor.

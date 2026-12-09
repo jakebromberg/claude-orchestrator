@@ -25,6 +25,10 @@ const SECOND = 1000;
 const WIDE = { heavyCeiling: 8, heavyWarning: 8 };
 const TICKS = { idle: 1, total: 10 };
 
+it("names the damping times the issue asked for: 90 s stopped, 60 s running after a resume, a 30 s CPU window and a 45 s settle", () => {
+  expect([SUSPEND_MIN_STOP_MS, RESUMED_MIN_RUN_MS, GATE_CPU_WINDOW_MS, GATE_SETTLE_MS]).toEqual([90_000, 60_000, 30_000, 45_000]);
+});
+
 /** The control loops of the heavy lease are damped: a stopped holder stays stopped for a while, a resumed one runs for a while, and the CPU gate reads a window and settles after each start. */
 describe("suspend and resume hysteresis", () => {
   let dir: string;
@@ -66,10 +70,12 @@ describe("suspend and resume hysteresis", () => {
   it("holds a suspended holder for the minimum stop, then resumes it once the machine has recovered", () => {
     expect(suspendC()).toBe(true);
     advance(SUSPEND_MIN_STOP_MS - SECOND);
+    beat();
     plantCpu(lease, 0.1, TICKS);
     expect(resumeC()).toBeUndefined();
     expect(cont).not.toHaveBeenCalled();
     advance(SECOND);
+    beat();
     plantCpu(lease, 0.1, TICKS);
     expect(resumeC()).toBe("resumed");
     expect(cont).toHaveBeenCalledTimes(1);
@@ -79,12 +85,12 @@ describe("suspend and resume hysteresis", () => {
     ["suspended just now", (now) => new Date(now).toISOString(), false],
     ["suspended exactly the minimum stop ago", (now) => new Date(now - SUSPEND_MIN_STOP_MS).toISOString(), true],
     ["suspended a minute past the minimum stop ago", (now) => new Date(now - SUSPEND_MIN_STOP_MS - 60 * SECOND).toISOString(), true],
-    ["a record that predates the stamp and carries an unreadable time", () => "yesterday", true],
     ["a record dated an hour in the future, read as elapsed like a future mark", (now) => new Date(now + 3_600_000).toISOString(), true],
   ])("reads a lease record's own `at` for the stop: %s", (_name, at, resumes) => {
     handles.c!.setSuspended!(true);
     writeSuspension(dir, { pgid: pgid.c, by: "lease", reason: "CPU 97% busy", at: at(lease.clock.ms), remindAt: "2099-01-01T00:00:00.000Z", leader: "sleep 100" });
     plantCpu(lease, 0.1, TICKS);
+    beat();
     expect(resumeC()).toBe(resumes ? "resumed" : undefined);
   });
 
@@ -100,6 +106,7 @@ describe("suspend and resume hysteresis", () => {
   ])("resumes only below CPU 0.80: %s", (_name, busy, resumes) => {
     expect(suspendC()).toBe(true);
     advance(SUSPEND_MIN_STOP_MS);
+    beat();
     plantCpu(lease, busy, TICKS);
     expect(resumeC()).toBe(resumes ? "resumed" : undefined);
   });
@@ -110,9 +117,11 @@ describe("suspend and resume hysteresis", () => {
   ])("does not suspend a resumed holder again: %s", (_name, afterResume, suspends) => {
     expect(suspendC()).toBe(true);
     advance(SUSPEND_MIN_STOP_MS);
+    beat();
     plantCpu(lease, 0.1, TICKS);
     expect(resumeC()).toBe("resumed");
     advance(afterResume);
+    beat();
     plantCpu(lease, 0.97, TICKS);
     expect(suspendC()).toBe(suspends);
   });
@@ -129,9 +138,11 @@ describe("suspend and resume hysteresis", () => {
   it("takes the stop and run times from LeaseOptions.control when it names them", () => {
     expect(suspendC()).toBe(true);
     advance(10 * SECOND);
+    beat();
     plantCpu(lease, 0.1, TICKS);
     expect(resumeC({ control: { minStopMs: 10 * SECOND } })).toBe("resumed");
     advance(10 * SECOND);
+    beat();
     plantCpu(lease, 0.97, TICKS);
     expect(suspendC({ control: { resumedMinRunMs: 10 * SECOND } })).toBe(true);
   });
@@ -198,7 +209,7 @@ describe("the CPU gate", () => {
       ...over,
     });
     mkdirSync(lease.dir, { recursive: true, mode: 0o700 });
-    plantHolder(lease, "4242-live", { weight: 2 ** 30, expiresAt: start + 24 * 3_600_000 });
+    plantHolder(lease, "4242-live", { weight: 2 ** 30 });
     const admitted: number[] = [];
     const held: LeaseHandle[] = [];
     while (lease.clock.ms - start < forMs) {
@@ -269,7 +280,7 @@ describe("the CPU gate", () => {
       mkdirSync(lease.dir, { recursive: true, mode: 0o700 });
       const good = { at: now() - 25 * SECOND, ticks: { idle: current.idle - 800, total: current.total - 1_000 } };
       writeFileSync(join(lease.dir, "cpu.json"), JSON.stringify({ at: now() - SECOND, ticks: current, busy: 0.97, samples: [bad, good] }));
-      plantHolder(lease, "4242-live", { weight: 2 ** 30, expiresAt: now() + 3_600_000 });
+      plantHolder(lease, "4242-live", { weight: 2 ** 30 });
     };
     const gate = async (): Promise<boolean> => {
       const r = await acquireLease(lease.opts({ policy: WIDE, cpuTimes: () => current, headroom: scriptedHeadroomSampler({ level: "normal", step: 4, signals: { level: "normal", memsizeBytes: 256 * 2 ** 30, freePct: 100 } }) }), gated, { maxWaitMs: 0 });

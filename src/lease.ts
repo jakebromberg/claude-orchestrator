@@ -77,21 +77,34 @@ export interface ControlTimings {
   /** After a gated start the next waits this long. */
   settleMs: number;
 }
+/** Under overload a stopped holder frees the machine at once, so a resume threshold alone resumes it within a tick and the next tick stops it again: it stays stopped this long first. */
 export const SUSPEND_MIN_STOP_MS = 90_000;
+/** A resumed holder takes a while to load the machine again, so it is not stopped again before it has run this long (a holder never resumed keeps `SUSPEND_MIN_RUN_MS` from its start). */
 export const RESUMED_MIN_RUN_MS = 60_000;
+/** A newly admitted job takes tens of seconds to show its load, so a single reading sees a dip and admits a burst: the gate reads the average over this window. */
 export const GATE_CPU_WINDOW_MS = 30_000;
+/** After a gated start the next waits this long, longer than the averaging window so that the average has taken in the start's load before it is judged. */
 export const GATE_SETTLE_MS = 45_000;
-/** A gated ticket is admitted only while CPU busy is under this, nothing is suspended and the last gated start was this long ago (heavy-queue's gates). */
+const CONTROL_DEFAULTS: ControlTimings = { minStopMs: SUSPEND_MIN_STOP_MS, resumedMinRunMs: RESUMED_MIN_RUN_MS, cpuWindowMs: GATE_CPU_WINDOW_MS, settleMs: GATE_SETTLE_MS };
+/** The control-loop timings in force: `LeaseOptions.control` over the defaults; a field that is not a finite non-negative number reads as its default. */
+const controlOf = (opts: LeaseOptions): ControlTimings => {
+  const ok = (v: unknown, d: number): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : d);
+  const c = opts.control;
+  return { minStopMs: ok(c?.minStopMs, CONTROL_DEFAULTS.minStopMs), resumedMinRunMs: ok(c?.resumedMinRunMs, CONTROL_DEFAULTS.resumedMinRunMs), cpuWindowMs: ok(c?.cpuWindowMs, CONTROL_DEFAULTS.cpuWindowMs), settleMs: ok(c?.settleMs, CONTROL_DEFAULTS.settleMs) };
+};
+/** A gated ticket is admitted only while the average CPU busy share (over `GATE_CPU_WINDOW_MS`) is under this, nothing is suspended and the last gated start was `GATE_SETTLE_MS` ago (heavy-queue's gates). */
 const GATE_CPU_BUSY = 0.90;
-const GATE_SPACING_MS = 20_000;
 /** A suspendable holder's front end suspends it only while CPU busy is at or above this or the free memory percentage is at or under the second (heavy-queue's thresholds), or at step 0. */
 const SUSPEND_CPU_BUSY = 0.95;
 const SUSPEND_FREE_PCT = 12;
 /** A holder is suspended only after running this long, and at most one is suspended per `SUSPEND_SPACING_MS`, machine-wide. */
 export const SUSPEND_MIN_RUN_MS = 20_000;
 const SUSPEND_SPACING_MS = 15_000;
-/** A suspended holder is resumed only while CPU busy is under this and, in count mode, the free memory percentage is above the second (heavy-queue's thresholds). */
-const RESUME_CPU_BUSY = 0.90;
+/**
+ * A suspended holder is resumed, after `SUSPEND_MIN_STOP_MS`, only while CPU busy is under this and, in count mode, the free memory percentage is above the second.
+ * Well under `SUSPEND_CPU_BUSY`, so that the load of the one holder just resumed does not read as the overload that stopped it; the admission gate's 0.90 is a different test (a new start, averaged).
+ */
+const RESUME_CPU_BUSY = 0.80;
 const RESUME_FREE_PCT = 20;
 /** The `remindAt` of a record the lease writes; the watchdog reports a lease suspension this old. */
 const SUSPEND_REMIND_MS = 30 * 60_000;
@@ -536,20 +549,33 @@ function writeTicket(opts: LeaseOptions, cls: LeaseClass, t: Ticket): void {
   writeFileAtomic(file, JSON.stringify(t), { mtimeMs: (opts.now ?? Date.now)() });
 }
 
-interface CpuReading {
+interface CpuSample {
   at: number;
   ticks: CpuTicks;
-  busy: number | null;
 }
+
+interface CpuReading extends CpuSample {
+  busy: number | null;
+  /** The gate's recent readings, oldest first, for its window average. Optional: a file an older build wrote, or one a build without the gate rewrote, has none, and the gate then reads the short reading as before. */
+  samples?: CpuSample[];
+}
+
+const isTicks = (t: unknown): t is CpuTicks => Number.isFinite((t as CpuTicks | undefined)?.idle) && Number.isFinite((t as CpuTicks | undefined)?.total);
 
 function parseCpuReading(text: string): CpuReading | null {
   try {
     const r = JSON.parse(text);
-    return Number.isFinite(r?.at) && Number.isFinite(r.ticks?.idle) && Number.isFinite(r.ticks.total) && (r.busy === null || Number.isFinite(r.busy)) ? r : null;
+    if (!(Number.isFinite(r?.at) && isTicks(r.ticks) && (r.busy === null || Number.isFinite(r.busy)))) return null;
+    // A malformed sample is dropped, not the reading: the short reading does not depend on them.
+    const samples = Array.isArray(r.samples) ? r.samples.filter((x: CpuSample) => Number.isFinite(x?.at) && isTicks(x.ticks)) : undefined;
+    return { at: r.at, ticks: r.ticks, busy: r.busy, ...(samples && { samples }) };
   } catch {
     return null;
   }
 }
+
+/** The most samples `cpu.json` keeps: the gate polls every few seconds, so a window of a minute never needs more. */
+const CPU_SAMPLES_MAX = 40;
 
 /**
  * The CPU busy share, under the mutex: 1 minus the idle share of the ticks since the reading in `cpu.json`. A reading
@@ -557,22 +583,41 @@ function parseCpuReading(text: string): CpuReading | null {
  * future-dated or missing one is replaced and yields `null`, so the next poll has a delta. Unknown CPU reads as 0 (idle).
  */
 export function cpuBusy(opts: LeaseOptions, nowMs: number): number | null {
+  return cpuReadings(opts, nowMs).busy;
+}
+
+/**
+ * `cpuBusy`, and with `windowMs` the gate's average too, under the mutex. The short reading is `cpuBusy`'s, unchanged. With a window, this poll's ticks join the
+ * `samples` kept in `cpu.json` (one per `CPU_REUSE_MS` at most, none older than the window, at most `CPU_SAMPLES_MAX`), and `average` is the busy share between the oldest of them and now:
+ * null while that is under half the window (so a gate with no history reads the short reading, as it did before the window), after a counter reset, and with the CPU unknown (which reads as idle, as `busy` does).
+ * Without a window the samples are carried over as found, so the suspender's short reads never cut the gate's history; a future-dated one is dropped, like a future-dated reading.
+ */
+function cpuReadings(opts: LeaseOptions, nowMs: number, windowMs?: number): { busy: number | null; average: number | null } {
   let ticks: CpuTicks | undefined;
   try {
     ticks = opts.cpuTimes?.();
   } catch {
-    return 0;
+    return { busy: 0, average: 0 };
   }
-  if (!ticks || !(ticks.total > 0)) return 0;
+  if (!ticks || !(ticks.total > 0)) return { busy: 0, average: 0 };
   const file = join(opts.dir, "cpu.json");
   const record = readLeaseRecord(opts.dir, "cpu.json");
   const prev = record && parseCpuReading(record.text);
   const age = prev ? nowMs - prev.at : -1;
-  if (prev && age >= 0 && age < CPU_REUSE_MS) return prev.busy;
+  const kept = (prev?.samples ?? []).filter((x) => x.at <= nowMs && ticks.total >= x.ticks.total);
+  const last = kept.at(-1);
+  const samples = windowMs === undefined ? kept : [...kept.filter((x) => nowMs - x.at <= windowMs), ...(last && nowMs - last.at < CPU_REUSE_MS ? [] : [{ at: nowMs, ticks }])].slice(-CPU_SAMPLES_MAX);
+  const base = windowMs === undefined ? undefined : samples[0];
+  const average = base && windowMs !== undefined && nowMs - base.at >= windowMs / 2 && ticks.total > base.ticks.total ? 1 - (ticks.idle - base.ticks.idle) / (ticks.total - base.ticks.total) : null;
+  const withSamples = (r: { at: number; ticks: CpuTicks; busy: number | null }): string => JSON.stringify({ ...r, ...(samples.length > 0 && { samples }) });
+  if (prev && age >= 0 && age < CPU_REUSE_MS) {
+    if (windowMs !== undefined) writeFileAtomic(file, withSamples({ at: prev.at, ticks: prev.ticks, busy: prev.busy }));
+    return { busy: prev.busy, average };
+  }
   const span = prev ? ticks.total - prev.ticks.total : 0;
   const busy = prev && age >= 0 && age <= CPU_DELTA_MAX_MS && span > 0 ? 1 - (ticks.idle - prev.ticks.idle) / span : null;
-  writeFileAtomic(file, JSON.stringify({ at: nowMs, ticks, busy }));
-  return busy;
+  writeFileAtomic(file, withSamples({ at: nowMs, ticks, busy }));
+  return { busy, average };
 }
 
 /** Whether `ms` has passed since the mark `name` in the lease directory; a missing mark, or one from the future, reads as elapsed. */
@@ -591,9 +636,11 @@ export function writeMark(dir: string, name: string, nowMs: number): void {
  * since each poll keeps `cpu.json`'s delta fresh; a `lastAdmit` mark from the future reads as elapsed, and an unknown CPU share fails.
  */
 function gateFailures(opts: LeaseOptions, live: HolderInfo[], nowMs: number): GateFailures {
-  const busy = cpuBusy(opts, nowMs);
-  const spaced = markElapsed(opts.dir, "lastAdmit", nowMs, GATE_SPACING_MS);
-  return { cpu: !(busy !== null && busy < GATE_CPU_BUSY), spacing: !spaced, suspended: live.some((h) => h.suspended) };
+  const { cpuWindowMs, settleMs } = controlOf(opts);
+  const { busy, average } = cpuReadings(opts, nowMs, cpuWindowMs);
+  const spaced = markElapsed(opts.dir, "lastAdmit", nowMs, settleMs);
+  const reading = average ?? busy;
+  return { cpu: !(reading !== null && reading < GATE_CPU_BUSY), spacing: !spaced, suspended: live.some((h) => h.suspended) };
 }
 
 const byAge = (a: HolderInfo, b: HolderInfo): number => a.startedAt - b.startedAt || (a.id < b.id ? -1 : 1);
@@ -617,7 +664,7 @@ function recordSuspension(dir: string, record: SuspensionRecord): boolean {
  * `suspensions.ts`), the holder mark and the mark are written in that order; `stop` (SIGSTOP of `pgid`) runs after the mutex is released.
  * A running group therefore always has a record and a mark by the time it stops. An owner's record on the group means no mark and no signal.
  * A failed write or a `stop` that returns false or throws takes the record and the mark back. Never the oldest running holder, never one
- * under 20 s old, and more holders than the step allows is not a trigger. `leader` is the group leader's command, for the record.
+ * under 20 s old, never one resumed under `RESUMED_MIN_RUN_MS` ago, and more holders than the step allows is not a trigger. `leader` is the group leader's command, for the record.
  */
 export function suspendNewest(opts: LeaseOptions, handle: LeaseHandle, pgid: number, leader: string | null, stop: (pgid: number) => boolean): boolean {
   if (!handle.setSuspended) return false;
@@ -652,7 +699,8 @@ export function suspendNewest(opts: LeaseOptions, handle: LeaseHandle, pgid: num
       const newest = running.slice(1).filter((h) => h.suspendable).at(-1);
       // A resumedAt after now is read as absent, like a future-dated mark in `markElapsed`: it must not hold the newest holder, and with it every suspension, until the clock catches up.
       const resumedAt = newest?.resumedAt !== undefined && newest.resumedAt <= nowMs ? newest.resumedAt : 0;
-      if (newest?.id === handle.id && nowMs - Math.max(newest.startedAt, resumedAt) >= SUSPEND_MIN_RUN_MS) {
+      // A holder that was resumed (by the lease, or by its owner) runs `resumedMinRunMs` before it can be stopped again; one never resumed, `SUSPEND_MIN_RUN_MS` from its start.
+      if (newest?.id === handle.id && nowMs - newest.startedAt >= SUSPEND_MIN_RUN_MS && (resumedAt === 0 || nowMs - resumedAt >= controlOf(opts).resumedMinRunMs)) {
         const at = new Date(nowMs).toISOString();
         go = recordSuspension(opts.dir, { pgid, by: "lease", reason: why, at, remindAt: new Date(nowMs + SUSPEND_REMIND_MS).toISOString(), leader });
         if (go) {
@@ -685,20 +733,21 @@ export function suspendNewest(opts: LeaseOptions, handle: LeaseHandle, pgid: num
  * can tick (alive and not `silent`; a dead owner's group is `attempt()`'s to continue, and a stopped front end's group stays stopped) and the machine
  * has recovered, and returns `"resumed"`. The signals are sampled before the mutex; under it the decision is made and `cont` (SIGCONT of `pgid`) runs
  * after it is released, then the holder's mark is cleared, then the record is removed, so a crash leaves a mark or a record on a running group and never
- * a stopped group without either. Recovered is CPU busy under 0.90 (`cpuBusy`; null means not yet), in count mode a free percentage above 20 (none
+ * a stopped group without either. Recovered is the holder having been stopped for `SUSPEND_MIN_STOP_MS` (by the record's own `at`; one in the future reads as long enough), CPU busy under 0.80 (`cpuBusy`; null means not yet), in count mode a free percentage above 20 (none
  * means not yet; in weight mode the room test below is stricter, since it cannot hold inside the reserve), a step of at least 1, and room: the weights
  * `weigh` gives the running holders plus this one fit its budget, with admission's slack. When no other holder is running, step 0 and room do not
  * apply, but memory still does: in weight mode free memory above the reserve (`weigh`'s `FreeBudget`), or without a free reading a budget above 0.
  * When the group has no record of the lease's (the owner resumed it, or replaced the record with their own) the mark is cleared at once, whatever the
  * load, with no signal and no mutex, and the result is `"cleared"`; the record is checked again right before `cont`, which narrows the window in which
  * an owner's suspend between the decision and the signal is undone. A `cont` that reports the group gone still clears the mark and the record.
- * Every exit that clears the mark, `"cleared"` included, stamps `resumedAt` with the same write, so an owner's resume gets the 20 s run time too. The stamp
+ * Every exit that clears the mark, `"cleared"` included, stamps `resumedAt` with the same write, so an owner's resume gets the `RESUMED_MIN_RUN_MS` run time too. The stamp
  * is written after the `SIGCONT` (or, on `"cleared"`, with no signal) and outside the mutex, which is safe: only a holder's own front end suspends its group,
  * synchronously in the tick that is running this call, and the mark stays set until that one write clears it and stamps `resumedAt`.
  */
 export function resumeOldest(opts: LeaseOptions, handle: LeaseHandle, pgid: number, cont: (pgid: number) => boolean): "resumed" | "cleared" | undefined {
   if (!handle.setSuspended) return undefined;
-  if (!leaseSuspension(opts.dir, pgid)) {
+  const held = leaseSuspension(opts.dir, pgid);
+  if (!held) {
     handle.setSuspended(false, (opts.now ?? Date.now)());
     return "cleared";
   }
@@ -707,12 +756,16 @@ export function resumeOldest(opts: LeaseOptions, handle: LeaseHandle, pgid: numb
   if (!lock) return undefined;
   let why = "";
   try {
-    const busy = cpuBusy(opts, (opts.now ?? Date.now)());
+    const nowMs = (opts.now ?? Date.now)();
+    const busy = cpuBusy(opts, nowMs);
+    // The record's own `at` dates the stop (`parseSuspension` refuses one that is not a date); one in the future reads as long enough, like a future-dated mark in `markElapsed`.
+    const stoppedAt = Date.parse(held.at);
+    const stoppedLongEnough = stoppedAt > nowMs || nowMs - stoppedAt >= controlOf(opts).minStopMs;
     const { live } = scanHolders(opts, HEAVY);
     // A suspended holder whose front end cannot tick does not hold the line: one whose front end is gone is `attempt()`'s to continue, and one that has stopped beating (a stopped shell) stays stopped, as its owner left it.
     // The caller's own holder can tick by definition, whatever its last beat says.
     const [oldest] = live.filter((h) => h.suspended && (h.id === handle.id || (!h.silent && (opts.isAlive ?? pidAlive)(h.pid)))).sort(byAge);
-    if (oldest?.id === handle.id && busy !== null && busy < RESUME_CPU_BUSY) {
+    if (oldest?.id === handle.id && stoppedLongEnough && busy !== null && busy < RESUME_CPU_BUSY) {
       const running = live.filter((h) => !h.suspended);
       // Weighed over the holders summed below only: another suspended holder's weight would otherwise be added back to the free budget without being charged against it.
       const { usable, budget, of, free } = weigh(opts, HEAVY, snap, [...running, oldest]);
