@@ -14,8 +14,9 @@
  * quoted arguments, heredoc bodies or comments are ignored (except heredocs fed to `sh`/`bash`/`zsh`). Each segment
  * strips leading assignments, prefix words and wrappers (`env`, `time`, `nice`, `timeout`, `taskpolicy`), unwraps
  * shell `-c` scripts and `git rebase -x/--exec` commands, and matches against anchored heavy patterns while excluding
- * light informational/dry-run invocations. `git push` is heavy only when `--no-verify` is absent and the target repo
- * (from `-C <dir>` or `cwd`) has an executable `pre-push` hook (failing safe to heavy if the repo cannot be resolved).
+ * light informational/dry-run invocations. `git push` is never heavy (owner rule, 2026-12-09): no hook, flag or repo
+ * condition makes it so, and the matcher reads nothing from disk for it. A chain that holds a push and a separately heavy
+ * segment is heavy because of that segment. `git bisect run` is heavy, and `git rebase -x/--exec` is as heavy as its command.
  *
  * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorHookCommand`, same two rules):
  * `xcodebuild` with a `test` or `test-without-building` action and a destination that names an iOS simulator (or a bare `id=`, taken as
@@ -23,35 +24,21 @@
  */
 import { type LeaseOptions } from "./lease.js";
 /**
- * Probes whether a git hook (e.g. `pre-push`) exists and is executable in `repoDir`.
- * Returns `true` if executable, `false` if absent/non-executable, or `undefined` if the repo cannot be resolved
- * (not a git repo, git missing, timeout, or I/O error), which the classifier treats as heavy (fail-safe).
- */
-export type GitHookProbe = (repoDir: string, hookName: string, extraGitArgs?: readonly string[]) => boolean | undefined;
-export interface HeavyCommandOptions {
-    /** Working directory for resolving repo-relative checks (e.g. `git push` pre-push hook). */
-    cwd?: string;
-    /** Test seam for git hook resolution; defaults to {@link defaultGitHookProbe}. */
-    hasGitHook?: GitHookProbe;
-}
-/** Default bounded git probe for hook existence: at most 2 git calls in the common case (3 for relative `core.hooksPath`). */
-export declare function defaultGitHookProbe(repoDir: string, hookName: string, extraGitArgs?: readonly string[]): boolean | undefined;
-/**
  * Whether `command` is heavy: it does not mention this CLI (`cli-lease.js`, `claude-orchestrator-lease` or the
  * heavy-queue front end's names), nor `heavy-queue run` while `heavyQueueShim()` says the shim is installed, and a
- * parsed command segment matches a default rule, a git rule (`git push` with an executable `pre-push` hook,
- * `git bisect run`, or `git rebase -x/--exec` running a heavy command), or an `extraPatterns` regex.
+ * parsed command segment matches a default rule, a git rule (`git bisect run`, or `git rebase -x/--exec` running a heavy
+ * command), or an `extraPatterns` regex. `git push` is never heavy (owner rule, 2026-12-09).
  */
-export declare function isHeavyCommand(command: string, extraPatterns?: readonly string[], heavyQueueShim?: () => boolean, options?: HeavyCommandOptions): boolean;
+export declare function isHeavyCommand(command: string, extraPatterns?: readonly string[], heavyQueueShim?: () => boolean): boolean;
 /** Whether `command` runs tests or apps on an iOS simulator, whatever else it names: a `claude-orchestrator-lease` mention does not hide it (`runLeased` classifies the command it was given). Errs toward a match. */
 export declare const runsOnSimulator: (command: string) => boolean;
 /** `runsOnSimulator` under the hook's exclusions, the same as `isHeavyCommand`'s: a command that names this CLI, or `heavy-queue run` while the shim is installed, is not one. */
 export declare const isSimulatorHookCommand: (command: string, heavyQueueShim?: () => boolean) => boolean;
 /**
  * Whether a hook's stdin is a heavy `PreToolUse` `Bash` call with the gate (`CO_LEASE_HOOK=on`) open.
- * Reads only `hook_event_name`, `tool_name`, `cwd` and `tool_input.command`; malformed input is not heavy and never throws.
+ * Reads only `hook_event_name`, `tool_name` and `tool_input.command`; malformed input is not heavy and never throws.
  */
-export declare function isHeavyHookCall(stdin: string, env: NodeJS.ProcessEnv, heavyQueuePath?: string, hasGitHook?: GitHookProbe): boolean;
+export declare function isHeavyHookCall(stdin: string, env: NodeJS.ProcessEnv, heavyQueuePath?: string): boolean;
 export interface HookIo {
     env: NodeJS.ProcessEnv;
     readStdin(): Promise<string>;
@@ -60,8 +47,6 @@ export interface HookIo {
     lease?: Partial<LeaseOptions>;
     /** Test seam: where heavy-queue lives (default `~/.local/share/heavy-queue/heavy-queue`). */
     heavyQueuePath?: string;
-    /** Test seam: git hook probe for `git push`. */
-    hasGitHook?: GitHookProbe;
 }
 /** The `hook` subcommand's arguments after `hook`. Always returns 0 for live hook invocations; `--write-entry-script` propagates build errors. */
 export declare function runHook(args: string[], io: HookIo): Promise<number>;
