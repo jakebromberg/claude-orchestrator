@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -63,6 +63,19 @@ describe("leased postSessionCheck", () => {
     expect(seen.map((s) => s.env)).toEqual([{ CO_LEASE_HOLDER: id }, { CO_LEASE_HOLDER: id }]);
     expect(events.map((e) => e.type)).toEqual(["acquire", "release"]);
     expect(leaseStatus(leaseOptions()).live).toEqual([]);
+  });
+
+  it("records the job label `post-check: <ref>` on the holder record and the acquire event, beside the unchanged display label (issue #356)", async () => {
+    let record: Record<string, unknown> | undefined;
+    const runCommand = vi.fn(async () => {
+      const dir = join(lease.dir, "holders");
+      record = JSON.parse(readFileSync(join(dir, readdirSync(dir)[0]!), "utf8")) as Record<string, unknown>;
+      return "";
+    });
+    const hooks = deriveHooks(makeYaml(), { runCommand });
+    await hooks.postSessionCheck!(issue, "/tmp/worktrees/foo", { lease: leaseOptions() });
+    expect(record).toMatchObject({ command: "post-check 7", label: "post-check: 7" });
+    expect(events.find((e) => e.type === "acquire")).toMatchObject({ label: "post-check: 7", priority: "normal" });
   });
 
   // The slot covers the whole command loop, so it weighs the largest rule any command matches.

@@ -249,7 +249,7 @@ describe("session holder class", () => {
         );
         const got = await row.acquire(o, weighted ? { ...meta, weight: 8 * GIB } : meta, { maxWaitMs: 1_000 });
         expect(got).toMatchObject({ refused: "disk-full", code: "ENOSPC" });
-        expect(lease.events).toContainEqual({ type: "timeout", refused: "disk-full", waitedMs: expect.any(Number), class: row.cls });
+        expect(lease.events).toContainEqual({ type: "timeout", refused: "disk-full", waitedMs: expect.any(Number), class: row.cls, ...(row.cls === "heavy" && { priority: "normal" }) });
         expect(lease.events.some((e) => e.type === "fail-open")).toBe(false);
         if (row.write === "ticket") {
           expect(attempted).not.toHaveLength(0);
@@ -263,7 +263,7 @@ describe("session holder class", () => {
     it("tryAcquireLease emits its own disk-full timeout event on a holder write", () => {
       restore = failFsCall("writeFileSync", (p) => p.includes("/holders/"), "ENOSPC");
       expect(tryAcquireLease(opts(), meta)).toBeNull();
-      expect(lease.events).toContainEqual({ type: "timeout", refused: "disk-full", waitedMs: 0, class: "heavy" });
+      expect(lease.events).toContainEqual({ type: "timeout", refused: "disk-full", waitedMs: 0, class: "heavy", priority: "normal" });
     });
   });
 

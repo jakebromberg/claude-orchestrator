@@ -131,16 +131,18 @@ export type LeaseEvent = (
       capacity: number;
       override?: true;
       weights?: Weights & { weight: number };
+      priority?: LeasePriority;
+      label?: string;
       /** Only on a ticket that was refused at least once, as on `timeout`: see `BlockedSummary`. `backfillMs` is the time of polls where the waiter fit against the live holders alone and no gate, `behindGated` or step 0 held it. Each interval between two refused polls goes to the earlier poll's reasons. */
       blockedMs?: Partial<Record<BlockedReason, number>>;
       backfillMs?: number;
     }
   /** A refused poll of a ticketed waiter whose reason set differs from its previous poll's (at most 20 per ticket); `waitedMs` is the wait so far. */
   | ({ type: "blocked"; id: string; waitedMs: number; level: PressureLevel; step: number } & BlockedDetail)
-  | { type: "release"; id: string; heldMs: number; exitCode?: number }
+  | { type: "release"; id: string; heldMs: number; exitCode?: number; priority?: LeasePriority; label?: string }
   | { type: "reap"; id: string; reason: ReapReason }
   /** `level` is the confirmed level of a `stopped` refusal. */
-  | ({ type: "timeout"; refused: "max-wait" | "stopped" | "disk-full"; waitedMs: number; level?: PressureLevel } & Partial<BlockedSummary>)
+  | ({ type: "timeout"; refused: "max-wait" | "stopped" | "disk-full"; waitedMs: number; level?: PressureLevel; priority?: LeasePriority; label?: string } & Partial<BlockedSummary>)
   /** `code` and `message` describe the I/O error; a busy mutex has neither. */
   | { type: "fail-open"; reason: "mutex-busy" | "io-error"; waitedMs: number; code?: string; message?: string }
   /** A SIGSTOP or SIGCONT the lease sent to a holder's group; `reason` is the trigger, or `dead-owner` for the continue of a group whose front end is gone. */
@@ -218,6 +220,7 @@ export type LeasePriority = "normal" | "high";
 export interface HolderMeta {
   command: string;
   label?: string;
+  jobLabel?: string;
   cwd: string;
   detached?: { id: string; sessionPid: number; expiresAt: number };
   /** Admit only while heavy-queue's gates pass (the average CPU busy share under 0.90, nothing suspended, `GATE_SETTLE_MS` since the last gated start), or when nothing is live. Set only by the heavy-queue front end. */
@@ -246,6 +249,7 @@ interface HolderRecord {
   suspendable?: true;
   /** Written only for a high holder; absent reads as normal. */
   priority?: "high";
+  label?: string | null;
   command: string;
   cwd: string;
   startedAt: number;
