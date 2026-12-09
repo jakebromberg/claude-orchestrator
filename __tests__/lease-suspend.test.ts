@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runLeased, type LeaseCliDeps } from "../src/cli-lease.js";
-import { acquireLease, acquireSessionLease, RESUMED_MIN_RUN_MS, SUSPEND_MIN_RUN_MS, suspendNewest, tryAcquireLease, type LeaseHandle, type LeaseOptions } from "../src/lease.js";
+import { acquireLease, acquireSessionLease, RESUMED_MIN_RUN_MS, SUSPEND_MIN_RUN_MS, SUSPEND_MIN_STOP_MS, suspendNewest, tryAcquireLease, type LeaseHandle, type LeaseOptions } from "../src/lease.js";
 import { readSuspensions, writeSuspension, type SuspensionRecord } from "../src/suspensions.js";
 import { scriptedHeadroomSampler } from "../src/testing.js";
 import { failFsCall, plantCpu, scriptedLease, type ScriptedLease } from "./helpers/lease.js";
@@ -477,12 +477,13 @@ describe("runLeased governor tick", () => {
     first.release();
   });
 
-  /** Suspends the run's group (it is the newer of two), then lets the machine recover. */
+  /** Suspends the run's group (it is the newer of two), then lets the machine recover once the minimum stop has passed. */
   const suspendThenRecover = async (): Promise<{ done: Promise<number>; first: LeaseHandle }> => {
     const started = await startNewest();
     tickFns[0]!();
     expect(sigstops()).toHaveLength(1);
-    lease.clock.ms += SECOND;
+    lease.clock.ms += SUSPEND_MIN_STOP_MS;
+    readdirSync(join(dir, "holders")).forEach((f) => utimesSync(join(dir, "holders", f), lease.clock.ms / 1000, lease.clock.ms / 1000));
     plantCpu(lease, 0.1, TICKS);
     return started;
   };
