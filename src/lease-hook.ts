@@ -14,16 +14,15 @@
  * quoted arguments, heredoc bodies or comments are ignored (except heredocs fed to `sh`/`bash`/`zsh`). Each segment
  * strips leading assignments, prefix words and wrappers (`env`, `time`, `nice`, `timeout`, `taskpolicy`), unwraps
  * shell `-c` scripts and `git rebase -x/--exec` commands, and matches against anchored heavy patterns while excluding
- * light informational/dry-run invocations. `git push` is heavy only when `--no-verify` is absent and the target repo
- * (from `-C <dir>` or `cwd`) has an executable `pre-push` hook (failing safe to heavy if the repo cannot be resolved).
+ * light informational/dry-run invocations. `git push` is never heavy (owner rule, 2026-12-09): no hook, flag or repo
+ * condition makes it so, and the matcher reads nothing from disk for it. A chain that holds a push and a separately heavy
+ * segment is heavy because of that segment. `git bisect run` is heavy, and `git rebase -x/--exec` is as heavy as its command.
  *
  * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorHookCommand`, same two rules):
  * `xcodebuild` with a `test` or `test-without-building` action and a destination that names an iOS simulator (or a bare `id=`, taken as
  * one) or `-sdk iphonesimulator`, a repo's iOS test wrapper script (`scripts/ios-unit-tests.sh`), or `simctl boot`; a `platform=macOS` destination is not one.
  */
 
-import { execFileSync } from "node:child_process";
-import { accessSync, constants as fsConstants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,7 +32,6 @@ import { acquireLease, defaultLeaseOptions, DETACHED_TTL_MAX_MS, isPid, leaseSta
 import { formatAdmitted, formatRefusal } from "./lease-messages.js";
 import { weightFor } from "./lease-weights.js";
 import { shellQuote } from "./shell-quote.js";
-import { WEIGHT_GIT_TIMEOUT_MS } from "./sync-budget.js";
 
 /**
  * Package-manager options before the subcommand: valued options take a separate argument, and any other option stands
@@ -96,9 +94,9 @@ const DEFAULT_PATTERNS: readonly (readonly [word: string, pattern: string])[] = 
   [`scripts/ci${END}`, "scripts/ci"],
 ];
 
-/** Extra pre-filter words for commands classified structurally (`git push`, `git bisect run`, `git rebase -x`). */
+/** Extra pre-filter words for commands classified structurally (`git bisect run`, `git rebase -x`); `git push` is never heavy, so it has no word. */
 const EXTRA_PREFILTER_WORDS: readonly string[] = [
-  "git.*(push|bisect|rebase)",
+  "git.*(bisect|rebase)",
 ];
 
 const CLI = /cli-lease\.js|claude-orchestrator-lease|cli-heavy-queue\.js|claude-orchestrator-heavy-queue/;
@@ -131,68 +129,6 @@ const isRegex = (source: string): boolean => {
     return false;
   }
 };
-
-/**
- * Probes whether a git hook (e.g. `pre-push`) exists and is executable in `repoDir`.
- * Returns `true` if executable, `false` if absent/non-executable, or `undefined` if the repo cannot be resolved
- * (not a git repo, git missing, timeout, or I/O error), which the classifier treats as heavy (fail-safe).
- */
-export type GitHookProbe = (repoDir: string, hookName: string, extraGitArgs?: readonly string[]) => boolean | undefined;
-
-export interface HeavyCommandOptions {
-  /** Working directory for resolving repo-relative checks (e.g. `git push` pre-push hook). */
-  cwd?: string;
-  /** Test seam for git hook resolution; defaults to {@link defaultGitHookProbe}. */
-  hasGitHook?: GitHookProbe;
-}
-
-/** Default bounded git probe for hook existence: at most 2 git calls in the common case (3 for relative `core.hooksPath`). */
-export function defaultGitHookProbe(repoDir: string, hookName: string, extraGitArgs: readonly string[] = []): boolean | undefined {
-  const runGit = (args: string[]): string =>
-    execFileSync("git", ["-C", repoDir, ...extraGitArgs, ...args], {
-      encoding: "utf8",
-      timeout: WEIGHT_GIT_TIMEOUT_MS,
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-
-  let commonDir: string;
-  try {
-    commonDir = runGit(["rev-parse", "--git-common-dir"]);
-    if (!commonDir) return undefined;
-  } catch {
-    return undefined;
-  }
-
-  let hooksDir: string | undefined;
-  try {
-    const configured = runGit(["config", "--path", "--get", "core.hooksPath"]);
-    if (configured) {
-      if (path.isAbsolute(configured)) {
-        hooksDir = configured;
-      } else {
-        const toplevel = runGit(["rev-parse", "--show-toplevel"]);
-        if (!toplevel) return undefined;
-        hooksDir = path.resolve(toplevel, configured);
-      }
-    }
-  } catch (err) {
-    // `git config --get` exits 1 when the key is unset; any other failure stays unknown (heavy).
-    if ((err as { status?: number }).status !== 1) return undefined;
-  }
-
-  hooksDir ??= path.resolve(repoDir, commonDir, "hooks");
-  const hookFile = path.join(hooksDir, hookName);
-  try {
-    const st = statSync(hookFile);
-    if (!st.isFile()) return false;
-    accessSync(hookFile, fsConstants.X_OK);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES") return false;
-    return undefined;
-  }
-}
 
 interface ShellToken {
   /** Unquoted text of the token. */
@@ -591,56 +527,14 @@ const GIT_VALUED_GLOBAL_OPTS = new Set(["-C", "-c", "--git-dir", "--work-tree", 
 interface ParsedGitInvocation {
   subcommand: string;
   subArgs: string[];
-  repoDir: string | undefined;
-  /** `-c`, `--git-dir`, `--work-tree` forwarded when probing git config/hooks. */
-  extraGitArgs: string[];
 }
 
 /** Parses a `git` invocation's global options and subcommand from `args` (the tokens after `git`). */
-function parseGitInvocation(args: readonly string[], cwd: string | undefined): ParsedGitInvocation | undefined {
-  let repoDir = cwd;
-  const extraGitArgs: string[] = [];
+function parseGitInvocation(args: readonly string[]): ParsedGitInvocation | undefined {
   let i = 0;
   while (i < args.length) {
     const tok = args[i]!;
     if (tok === "--") return undefined;
-    if (tok === "-C") {
-      const dir = args[i + 1];
-      if (dir === undefined) return undefined;
-      repoDir = repoDir !== undefined ? path.resolve(repoDir, dir) : dir;
-      i += 2;
-      continue;
-    }
-    if (tok.startsWith("-C") && tok.length > 2) {
-      const dir = tok.slice(2);
-      repoDir = repoDir !== undefined ? path.resolve(repoDir, dir) : dir;
-      i++;
-      continue;
-    }
-    if (tok === "-c") {
-      const kv = args[i + 1];
-      if (kv === undefined) return undefined;
-      extraGitArgs.push("-c", kv);
-      i += 2;
-      continue;
-    }
-    if (tok.startsWith("-c") && tok.length > 2) {
-      extraGitArgs.push("-c", tok.slice(2));
-      i++;
-      continue;
-    }
-    if (tok === "--git-dir" || tok === "--work-tree") {
-      const val = args[i + 1];
-      if (val === undefined) return undefined;
-      extraGitArgs.push(tok, val);
-      i += 2;
-      continue;
-    }
-    if (tok.startsWith("--git-dir=") || tok.startsWith("--work-tree=")) {
-      extraGitArgs.push(tok);
-      i++;
-      continue;
-    }
     if (GIT_VALUED_GLOBAL_OPTS.has(tok)) {
       if (i + 1 >= args.length) return undefined;
       i += 2;
@@ -650,7 +544,7 @@ function parseGitInvocation(args: readonly string[], cwd: string | undefined): P
       i++;
       continue;
     }
-    return { subcommand: tok, subArgs: args.slice(i + 1), repoDir, extraGitArgs };
+    return { subcommand: tok, subArgs: args.slice(i + 1) };
   }
   return undefined;
 }
@@ -710,21 +604,18 @@ function isLightDefaultInvocation(cmdBase: string, args: readonly string[]): boo
 /**
  * Whether `command` is heavy: it does not mention this CLI (`cli-lease.js`, `claude-orchestrator-lease` or the
  * heavy-queue front end's names), nor `heavy-queue run` while `heavyQueueShim()` says the shim is installed, and a
- * parsed command segment matches a default rule, a git rule (`git push` with an executable `pre-push` hook,
- * `git bisect run`, or `git rebase -x/--exec` running a heavy command), or an `extraPatterns` regex.
+ * parsed command segment matches a default rule, a git rule (`git bisect run`, or `git rebase -x/--exec` running a heavy
+ * command), or an `extraPatterns` regex. `git push` is never heavy (owner rule, 2026-12-09).
  */
 export function isHeavyCommand(
   command: string,
   extraPatterns: readonly string[] = [],
   heavyQueueShim: () => boolean = () => false,
-  options?: HeavyCommandOptions,
 ): boolean {
   if (namesLeaseCli(command, heavyQueueShim)) return false;
   const defaultRe = new RegExp(`(?:${DEFAULT_PATTERNS.map(([, p]) => `(?:${p})`).join("|")})(?![\\w./-])`, "y");
   const validExtras = extraPatterns.filter(isRegex);
   const extraRe = validExtras.length > 0 ? new RegExp(`(?:${validExtras.map((p) => `(?:${p})`).join("|")})(?![\\w./-])`, "y") : undefined;
-  const cwd = options?.cwd;
-  const hookProbe = options?.hasGitHook ?? defaultGitHookProbe;
 
   const checkText = (src: string, depth: number): boolean =>
     anySegment(
@@ -735,7 +626,7 @@ export function isHeavyCommand(
         const args = tokens.slice(1).map((t) => t.value);
 
         if (from === cmdWord.lastIndexOf("/") + 1 && cmdBase === "git") {
-          if (isHeavyGit(args, cwd, hookProbe, (nested) => depth < MAX_UNWRAP_DEPTH && checkText(nested, depth + 1))) {
+          if (isHeavyGit(args, (nested) => depth < MAX_UNWRAP_DEPTH && checkText(nested, depth + 1))) {
             return true;
           }
         }
@@ -756,23 +647,18 @@ export function isHeavyCommand(
   return checkText(command, 0);
 }
 
-/** Classifies a `git` invocation: `push` (when pre-push hook is executable and `--no-verify` is absent), `bisect run`, and `rebase -x/--exec`. */
+/**
+ * Classifies a `git` invocation: `bisect run` and `rebase -x/--exec`. Any other subcommand is light, `push` included:
+ * git push is never heavy (owner rule, 2026-12-09); do not reintroduce a pre-push or any other condition. A pre-push
+ * hook exists in every repo that installs a cheap guard hook, so a hook-existence or hook-content test made nearly every push wait.
+ */
 function isHeavyGit(
   args: readonly string[],
-  cwd: string | undefined,
-  hookProbe: GitHookProbe,
   classifyNested: (cmd: string) => boolean,
 ): boolean {
-  const parsed = parseGitInvocation(args, cwd);
+  const parsed = parseGitInvocation(args);
   if (!parsed) return false;
   const pre = beforeDoubleDash(parsed.subArgs);
-  if (parsed.subcommand === "push") {
-    if (pre.some((a) => a === "--help" || a === "-h")) return false;
-    if (pre.includes("--no-verify")) return false;
-    if (parsed.repoDir === undefined) return true;
-    const hasHook = hookProbe(parsed.repoDir, "pre-push", parsed.extraGitArgs);
-    return hasHook !== false;
-  }
 
   if (parsed.subcommand === "bisect") {
     const actionIdx = pre.findIndex((a) => !a.startsWith("-"));
@@ -944,17 +830,16 @@ function extraPatterns(env: NodeJS.ProcessEnv): string[] {
 
 /**
  * Whether a hook's stdin is a heavy `PreToolUse` `Bash` call with the gate (`CO_LEASE_HOOK=on`) open.
- * Reads only `hook_event_name`, `tool_name`, `cwd` and `tool_input.command`; malformed input is not heavy and never throws.
+ * Reads only `hook_event_name`, `tool_name` and `tool_input.command`; malformed input is not heavy and never throws.
  */
 export function isHeavyHookCall(
   stdin: string,
   env: NodeJS.ProcessEnv,
   heavyQueuePath: string = defaultHeavyQueuePath(),
-  hasGitHook?: GitHookProbe,
 ): boolean {
   if (env.CO_LEASE_HOOK !== "on") return false;
   try {
-    return isHeavyInput(JSON.parse(stdin) as HookInput, env, heavyQueuePath, hasGitHook);
+    return isHeavyInput(JSON.parse(stdin) as HookInput, env, heavyQueuePath);
   } catch {
     return false;
   }
@@ -964,16 +849,13 @@ const isHeavyInput = (
   input: HookInput,
   env: NodeJS.ProcessEnv,
   heavyQueuePath: string,
-  hasGitHook?: GitHookProbe,
-  fallbackCwd?: string,
 ): boolean => {
   const command = input.tool_input?.command;
-  const cwd = typeof input.cwd === "string" ? input.cwd : fallbackCwd;
   return (
     input.hook_event_name === "PreToolUse" &&
     input.tool_name === "Bash" &&
     typeof command === "string" &&
-    isHeavyCommand(command, extraPatterns(env), () => isHeavyQueueShim(heavyQueuePath), { cwd, hasGitHook })
+    isHeavyCommand(command, extraPatterns(env), () => isHeavyQueueShim(heavyQueuePath))
   );
 };
 
@@ -985,8 +867,6 @@ export interface HookIo {
   lease?: Partial<LeaseOptions>;
   /** Test seam: where heavy-queue lives (default `~/.local/share/heavy-queue/heavy-queue`). */
   heavyQueuePath?: string;
-  /** Test seam: git hook probe for `git push`. */
-  hasGitHook?: GitHookProbe;
 }
 
 const WAIT_MS = 450_000;
@@ -1033,7 +913,7 @@ async function handleEvent(stdin: string, io: HookIo): Promise<void> {
     return;
   }
   const cwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
-  if (!isHeavyInput(input, env, io.heavyQueuePath ?? defaultHeavyQueuePath(), io.hasGitHook, cwd)) return;
+  if (!isHeavyInput(input, env, io.heavyQueuePath ?? defaultHeavyQueuePath())) return;
   const sessionPid = Number(env.CO_LEASE_SESSION_PID);
   if (!isPid(sessionPid)) return;
   // A hook with no session PID or no usable options stays inert, background calls included. A lease directory that
