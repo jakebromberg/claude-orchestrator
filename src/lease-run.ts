@@ -35,6 +35,7 @@ export interface RunArgs {
   kind: "run";
   maxWaitSec?: number;
   label?: string;
+  jobLabel?: string;
   argv?: string[];
   shell?: string;
   /** Front-end options (heavy-queue); no CLI flag sets them. Any one of the three skips the ancestor hook-slot borrow. */

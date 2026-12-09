@@ -613,7 +613,7 @@ describe("hook events", () => {
       expect(await run(call(event))).toEqual({ code: 0, out: "" });
       expect(holders()).toEqual([]);
       expect(await run(call(event))).toEqual({ code: 0, out: "" });
-      expect(events.filter((e) => e.type === "release")).toEqual([{ type: "release", id: "hook-toolu_1", heldMs: 5_000, class: "heavy" }]);
+      expect(events.filter((e) => e.type === "release")).toEqual([{ type: "release", id: "hook-toolu_1", heldMs: 5_000, class: "heavy", priority: "normal" }]);
     });
 
     it("leaves another call's holder alone, and does nothing with the gate off", async () => {

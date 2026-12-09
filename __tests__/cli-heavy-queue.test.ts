@@ -13,13 +13,13 @@ const FRONT_END = { gated: true, background: true, suspendable: true, uncapped: 
 describe("parseHeavyQueueArgs", () => {
   it.each<[string, string[], unknown]>([
     ["status", ["status"], { kind: "status" }],
-    ["--label, then --shell", ["run", "--label", "s: lint", "--shell", "npm run lint && npm test"], { kind: "run", label: "s: lint", shell: "npm run lint && npm test", ...FRONT_END }],
-    ["--label, then -- argv", ["run", "--label", "s: t", "--", "npm", "test"], { kind: "run", label: "s: t", argv: ["npm", "test"], ...FRONT_END }],
-    ["--no-suspend after the label", ["run", "--label", "x", "--no-suspend", "--", "make"], { kind: "run", label: "x", argv: ["make"], noSuspend: true, ...FRONT_END }],
-    ["--priority high before --label", ["run", "--priority", "high", "--label", "x", "--", "make"], { kind: "run", label: "x", argv: ["make"], priority: "high", ...FRONT_END }],
-    ["--priority high after --label", ["run", "--label", "x", "--priority", "high", "--", "make"], { kind: "run", label: "x", argv: ["make"], priority: "high", ...FRONT_END }],
-    ["--priority high between --label and --no-suspend", ["run", "--label", "x", "--priority", "high", "--no-suspend", "--", "make"], { kind: "run", label: "x", argv: ["make"], priority: "high", noSuspend: true, ...FRONT_END }],
-    ["--no-suspend before --label", ["run", "--no-suspend", "--label", "x", "--", "make"], { kind: "run", label: "x", argv: ["make"], noSuspend: true, ...FRONT_END }],
+    ["--label, then --shell", ["run", "--label", "s: lint", "--shell", "npm run lint && npm test"], { kind: "run", label: "s: lint", jobLabel: "s: lint", shell: "npm run lint && npm test", ...FRONT_END }],
+    ["--label, then -- argv", ["run", "--label", "s: t", "--", "npm", "test"], { kind: "run", label: "s: t", jobLabel: "s: t", argv: ["npm", "test"], ...FRONT_END }],
+    ["--no-suspend after the label", ["run", "--label", "x", "--no-suspend", "--", "make"], { kind: "run", label: "x", jobLabel: "x", argv: ["make"], noSuspend: true, ...FRONT_END }],
+    ["--priority high before --label", ["run", "--priority", "high", "--label", "x", "--", "make"], { kind: "run", label: "x", jobLabel: "x", argv: ["make"], priority: "high", ...FRONT_END }],
+    ["--priority high after --label", ["run", "--label", "x", "--priority", "high", "--", "make"], { kind: "run", label: "x", jobLabel: "x", argv: ["make"], priority: "high", ...FRONT_END }],
+    ["--priority high between --label and --no-suspend", ["run", "--label", "x", "--priority", "high", "--no-suspend", "--", "make"], { kind: "run", label: "x", jobLabel: "x", argv: ["make"], priority: "high", noSuspend: true, ...FRONT_END }],
+    ["--no-suspend before --label", ["run", "--no-suspend", "--label", "x", "--", "make"], { kind: "run", label: "x", jobLabel: "x", argv: ["make"], noSuspend: true, ...FRONT_END }],
     ["--priority high alone, with --shell", ["run", "--priority", "high", "--shell", "npm test"], { kind: "run", label: "unlabelled", shell: "npm test", priority: "high", ...FRONT_END }],
     ["--priority normal", ["run", "--priority", "normal", "--", "make"], { kind: "run", label: "unlabelled", argv: ["make"], ...FRONT_END }],
     ["no label", ["run", "--", "make"], { kind: "run", label: "unlabelled", argv: ["make"], ...FRONT_END }],
@@ -260,6 +260,55 @@ describe("runHeavyQueue", () => {
       expect(seen.length).toBeGreaterThan(1);
       for (const s of seen.slice(0, -1)) expect(s).toEqual({ tickets: [expect.stringMatching(/\.json$/)], holders: ["other.json"] });
       expect(err.filter((l) => l.startsWith("lease: waiting"))).not.toEqual([]);
+    });
+  });
+
+  describe("the job label (issue #356)", () => {
+    /** Runs `argv` to completion, reading the holder record of the class at the moment the command spawns. */
+    const runRecording = async (argv: string[], sub: string): Promise<{ record: Record<string, unknown> }> => {
+      let record: Record<string, unknown> | undefined;
+      const spawn: LeaseCliDeps["spawn"] = (file, args, o) => {
+        spawned.push({ file, args, env: o.env });
+        const [name] = readdirSync(join(lease.dir, sub));
+        record = JSON.parse(readFileSync(join(lease.dir, sub, name!), "utf8")) as Record<string, unknown>;
+        return child;
+      };
+      const done = runHeavyQueue(argv, deps({ spawn }));
+      await vi.waitFor(() => expect(record).toBeDefined());
+      child.emit("close", 0, null);
+      await done;
+      return { record: record! };
+    };
+    const jobEvents = (type: string, cls: string) => lease.events.filter((e) => e.type === type && e.class === cls);
+
+    it("keeps `unlabelled` as the holder's command and records no label, on the record or on either event, without --label", async () => {
+      const { record } = await runRecording(["run", "--", "true"], "holders");
+      expect(record).toMatchObject({ command: "unlabelled", label: null });
+      for (const e of [...jobEvents("acquire", "heavy"), ...jobEvents("release", "heavy")]) {
+        expect(e).toMatchObject({ priority: "normal" });
+        expect(e).not.toHaveProperty("label");
+      }
+      expect(jobEvents("acquire", "heavy")).toHaveLength(1);
+      expect(jobEvents("release", "heavy")).toHaveLength(1);
+    });
+
+    it("records the given label on the record and on both events", async () => {
+      const { record } = await runRecording(["run", "--label", "x: y", "--", "true"], "holders");
+      expect(record).toMatchObject({ command: "x: y", label: "x: y" });
+      expect(jobEvents("acquire", "heavy")).toEqual([expect.objectContaining({ label: "x: y", priority: "normal" })]);
+      expect(jobEvents("release", "heavy")).toEqual([expect.objectContaining({ label: "x: y", priority: "normal" })]);
+    });
+
+    it("records a high priority beside the label", async () => {
+      await runRecording(["run", "--label", "x: y", "--priority", "high", "--", "true"], "holders");
+      expect(jobEvents("acquire", "heavy")).toEqual([expect.objectContaining({ label: "x: y", priority: "high" })]);
+    });
+
+    it("carries the label of a simulator command on its simulator-class events and record", async () => {
+      const { record } = await runRecording(["run", "--label", "app: ui", "--shell", "xcodebuild test -scheme App"], "simulator");
+      expect(record).toMatchObject({ label: "app: ui" });
+      expect(jobEvents("acquire", "simulator")).toEqual([expect.objectContaining({ label: "app: ui", priority: "normal" })]);
+      expect(jobEvents("release", "simulator")).toEqual([expect.objectContaining({ label: "app: ui", priority: "normal" })]);
     });
   });
 

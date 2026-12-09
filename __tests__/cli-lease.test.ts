@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -24,7 +24,7 @@ import {
   type LeaseStatus,
 } from "../src/lease.js";
 import { scriptedPressureSampler } from "../src/testing.js";
-import { scriptedLease, unwritableLeaseDir } from "./helpers/lease.js";
+import { scriptedLease, unwritableLeaseDir, type ScriptedLease } from "./helpers/lease.js";
 
 describe("lease messages", () => {
   const holder = (pid: number, command: string): HolderInfo => ({ id: `${pid}-ab`, pid, command, cwd: "/", startedAt: 0, level: "warning", ageSec: 1 });
@@ -48,7 +48,7 @@ describe("lease messages", () => {
 describe("parseLeaseArgs", () => {
   it.each<[string, string[], unknown]>([
     ["argv after --", ["--", "npm", "test"], { kind: "run", argv: ["npm", "test"] }],
-    ["flags before --", ["--max-wait", "5", "--label", "ci", "--", "npm", "test"], { kind: "run", maxWaitSec: 5, label: "ci", argv: ["npm", "test"] }],
+    ["flags before --", ["--max-wait", "5", "--label", "ci", "--", "npm", "test"], { kind: "run", maxWaitSec: 5, label: "ci", jobLabel: "ci", argv: ["npm", "test"] }],
     ["a second -- belongs to the command", ["--", "npm", "test", "--", "--bail"], { kind: "run", argv: ["npm", "test", "--", "--bail"] }],
     ["--shell", ["--shell", "a && b"], { kind: "run", shell: "a && b" }],
     ["--max-wait 0", ["--max-wait", "0", "--shell", "true"], { kind: "run", maxWaitSec: 0, shell: "true" }],
@@ -452,6 +452,45 @@ describe("runLeased", () => {
       child.emit("close", 0, null);
       await done;
       expect(seen).toBe(recorded);
+    });
+  });
+
+  describe("the job label (issue #356)", () => {
+    let dir: string;
+    let lease: ScriptedLease;
+    beforeEach(() => {
+      dir = mkdtempSync(join(tmpdir(), "cli-lease-job-label-"));
+      lease = scriptedLease(dir);
+    });
+    afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+    it.each<[string, string[], string | undefined]>([
+      ["no --label", ["--", "true"], undefined],
+      ["--label", ["--label", "ci: unit", "--", "true"], "ci: unit"],
+    ])("with %s writes it on the record and on both events only when the caller gave one", async (_name, argv, label) => {
+      let record: Record<string, unknown> | undefined;
+      const over: Partial<LeaseCliDeps> = {
+        leaseOptions: () => lease.opts(),
+        acquire: acquireLease,
+        leaseStatus,
+        spawn: () => {
+          const [name] = readdirSync(join(lease.dir, "holders"));
+          record = JSON.parse(readFileSync(join(lease.dir, "holders", name!), "utf8")) as Record<string, unknown>;
+          return child;
+        },
+      };
+      const done = runLeased(parseLeaseArgs(argv) as RunArgs, deps(over));
+      await vi.waitFor(() => expect(record).toBeDefined());
+      child.emit("close", 0, null);
+      await done;
+      expect(record).toHaveProperty("label", label ?? null);
+      for (const type of ["acquire", "release"]) {
+        const [e, ...more] = lease.events.filter((x) => x.type === type && x.class === "heavy");
+        expect(more).toEqual([]);
+        expect(e).toMatchObject({ priority: "normal" });
+        if (label === undefined) expect(e).not.toHaveProperty("label");
+        else expect(e).toMatchObject({ label });
+      }
     });
   });
 

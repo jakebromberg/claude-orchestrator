@@ -82,7 +82,7 @@ describe("lease", () => {
       a.release({ exitCode: 0 });
       const c = tryAcquireLease(opts(), meta);
       expect(c?.leased).toBe(true);
-      expect(events.filter((e) => e.type === "release")).toEqual([{ type: "release", id: a.id, heldMs: 0, exitCode: 0, class: "heavy" }]);
+      expect(events.filter((e) => e.type === "release")).toEqual([{ type: "release", id: a.id, heldMs: 0, exitCode: 0, class: "heavy", priority: "normal" }]);
       b.release();
       c!.release();
     });
@@ -126,7 +126,7 @@ describe("lease", () => {
 
     it("records the holder and reports it through leaseStatus", () => {
       const h = tryAcquireLease(opts(), { command: "npm test", cwd: "/work" })!;
-      expect(readHolder(h)).toEqual({ id: h.id, pid: process.pid, command: "npm test", cwd: "/work", startedAt: fake.ms, level: "normal" });
+      expect(readHolder(h)).toEqual({ id: h.id, pid: process.pid, command: "npm test", cwd: "/work", startedAt: fake.ms, level: "normal", label: null });
       h.setChildPid(777);
       expect(readHolder(h).childPid).toBe(777);
       const status = leaseStatus(opts());
@@ -527,7 +527,7 @@ describe("lease", () => {
         fake.ms += 4_000;
         expect(releaseHolder(opts(), "hook-toolu_1")).toBe(true);
         expect(existsSync(holderFile("hook-toolu_1"))).toBe(false);
-        expect(events.filter((e) => e.type === "release")).toEqual([{ type: "release", id: "hook-toolu_1", heldMs: 4_000, class: "heavy" }]);
+        expect(events.filter((e) => e.type === "release")).toEqual([{ type: "release", id: "hook-toolu_1", heldMs: 4_000, class: "heavy", priority: "normal" }]);
       });
 
       it("is idempotent: a holder that is already gone returns false and emits nothing", () => {
@@ -865,7 +865,7 @@ describe("lease", () => {
       expect(fake.sleeps.reduce((a, b) => a + b, 0)).toBe(5_000);
       expect(onWait).toHaveBeenCalledWith(expect.objectContaining({ capacity: 1 }));
       // The one live holder fills the one slot for the whole wait, and a backfill would not have fit either.
-      expect(events).toContainEqual({ type: "timeout", refused: "max-wait", waitedMs: 5_000, class: "heavy", blockedMs: { memory: 5_000 }, backfillMs: 0 });
+      expect(events).toContainEqual({ type: "timeout", refused: "max-wait", waitedMs: 5_000, class: "heavy", priority: "normal", blockedMs: { memory: 5_000 }, backfillMs: 0 });
     });
 
     it("stops on the first poll where stopWhen holds and a fresh read confirms it", async () => {
@@ -1439,8 +1439,8 @@ describe("lease", () => {
       h.release({ exitCode: 1 });
       g.release();
       expect(events.filter((e) => e.type === "release")).toStrictEqual([
-        { type: "release", id: h.id, heldMs: 12_345, exitCode: 1, class: "heavy" },
-        { type: "release", id: g.id, heldMs: 12_345, class: "heavy" },
+        { type: "release", id: h.id, heldMs: 12_345, exitCode: 1, class: "heavy", priority: "normal" },
+        { type: "release", id: g.id, heldMs: 12_345, class: "heavy", priority: "normal" },
       ]);
     });
 
@@ -1449,8 +1449,8 @@ describe("lease", () => {
       await acquireLease(opts(), meta, { stopWhen: (s) => s.level === "critical" });
       await acquireLease(opts(), meta, { maxWaitMs: 0 });
       expect(events.filter((e) => e.type === "timeout")).toStrictEqual([
-        { type: "timeout", refused: "stopped", waitedMs: 0, level: "critical", class: "heavy", blockedMs: { memory: 0, step0: 0 }, backfillMs: 0 },
-        { type: "timeout", refused: "max-wait", waitedMs: 0, class: "heavy", blockedMs: { memory: 0, step0: 0 }, backfillMs: 0 },
+        { type: "timeout", refused: "stopped", waitedMs: 0, level: "critical", class: "heavy", priority: "normal", blockedMs: { memory: 0, step0: 0 }, backfillMs: 0 },
+        { type: "timeout", refused: "max-wait", waitedMs: 0, class: "heavy", priority: "normal", blockedMs: { memory: 0, step0: 0 }, backfillMs: 0 },
       ]);
     });
 
@@ -1483,7 +1483,7 @@ describe("lease", () => {
       expect(tryAcquireLease(opts(), meta)).toSatisfy((t: unknown) => (refused ? t === null : (t as LeaseHandle).leased === false));
       if (refused) {
         expect(got).toMatchObject({ refused: "disk-full", code });
-        expect(events).toContainEqual({ type: "timeout", refused: "disk-full", waitedMs: 0, class: "heavy" });
+        expect(events).toContainEqual({ type: "timeout", refused: "disk-full", waitedMs: 0, class: "heavy", priority: "normal" });
         expect(events.some((e) => e.type === "fail-open")).toBe(false);
       } else {
         expect(got).toMatchObject({ leased: false });
@@ -1505,7 +1505,7 @@ describe("lease", () => {
       const got = await acquireLease(opts(full), meta);
       expect(got).toMatchObject({ refused: "disk-full" });
       expect(events.filter((e) => e.type === "timeout")).toEqual([
-        { type: "timeout", refused: "disk-full", waitedMs: fake.sleeps[0], class: "heavy", blockedMs: { memory: fake.sleeps[0] }, backfillMs: 0 },
+        { type: "timeout", refused: "disk-full", waitedMs: fake.sleeps[0], class: "heavy", priority: "normal", blockedMs: { memory: fake.sleeps[0] }, backfillMs: 0 },
       ]);
     });
   });
