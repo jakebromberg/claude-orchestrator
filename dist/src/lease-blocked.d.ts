@@ -4,7 +4,7 @@
  * a poll back, and keeps the per-ticket bookkeeping that turns polls into events. Imports only types from `lease.ts`.
  */
 /** The conditions that can hold a ticketed waiter's poll back, in the fixed order a reason list is written. */
-export declare const BLOCKED_REASONS: readonly ["memory", "cpu", "spacing", "suspended", "behindGated", "ahead", "exclusive", "step0"];
+export declare const BLOCKED_REASONS: readonly ["memory", "slots", "cpu", "spacing", "suspended", "behindGated", "ahead", "exclusive", "step0"];
 export type BlockedReason = (typeof BLOCKED_REASONS)[number];
 /** Which of a gated ticket's gates failed at one poll. */
 export interface GateFailures {
@@ -26,6 +26,8 @@ export interface BlockedHead {
 export interface BlockInputs {
     /** `attempt()`'s `fits`: the live weights, those of the tickets ahead, and the waiter's own fit the budget (or it runs alone). */
     fits: boolean;
+    /** `attempt()`'s `slotsFree`: the live holders and the tickets that could take a slot, ready or not, leave one of the capacity for the waiter. */
+    slotsFree: boolean;
     /** `attempt()`'s `ready`: not gated, gates passed, or admitted past them because nothing is live. */
     ready: boolean;
     /** Set only for a gated waiter. */

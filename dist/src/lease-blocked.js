@@ -4,7 +4,7 @@
  * a poll back, and keeps the per-ticket bookkeeping that turns polls into events. Imports only types from `lease.ts`.
  */
 /** The conditions that can hold a ticketed waiter's poll back, in the fixed order a reason list is written. */
-export const BLOCKED_REASONS = ["memory", "cpu", "spacing", "suspended", "behindGated", "ahead", "exclusive", "step0"];
+export const BLOCKED_REASONS = ["memory", "slots", "cpu", "spacing", "suspended", "behindGated", "ahead", "exclusive", "step0"];
 /**
  * The reasons for one refused poll. A gate counts only when it held the poll: a gated waiter admitted past failed gates by
  * the no-wedge clause (`ready`) has none. `ahead` describes the line and is never the only reason of a refused poll.
@@ -12,6 +12,8 @@ export const BLOCKED_REASONS = ["memory", "cpu", "spacing", "suspended", "behind
 export function describeBlock(i) {
     const held = {
         memory: !i.fits,
+        // Step 0 has no slots, which `step0` already says. In count mode `fits` is the count rule over the tickets that are ready, so a refusal it already names is not named twice.
+        slots: !i.slotsFree && i.step > 0 && (i.weighed || i.fits),
         cpu: !i.ready && i.gate?.cpu === true,
         spacing: !i.ready && i.gate?.spacing === true,
         suspended: !i.ready && i.gate?.suspended === true,
