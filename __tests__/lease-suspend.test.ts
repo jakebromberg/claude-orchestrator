@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runLeased, type LeaseCliDeps } from "../src/cli-lease.js";
-import { acquireLease, acquireSessionLease, SUSPEND_MIN_RUN_MS, suspendNewest, tryAcquireLease, type LeaseHandle, type LeaseOptions } from "../src/lease.js";
+import { acquireLease, acquireSessionLease, RESUMED_MIN_RUN_MS, SUSPEND_MIN_RUN_MS, suspendNewest, tryAcquireLease, type LeaseHandle, type LeaseOptions } from "../src/lease.js";
 import { readSuspensions, writeSuspension, type SuspensionRecord } from "../src/suspensions.js";
 import { scriptedHeadroomSampler } from "../src/testing.js";
 import { failFsCall, plantCpu, scriptedLease, type ScriptedLease } from "./helpers/lease.js";
@@ -114,12 +114,12 @@ describe("suspending the newest suspendable holder", () => {
   });
 
   it.each<[string, number | undefined, boolean]>([
-    ["resumed 15 s ago", 15 * SECOND, false],
-    ["resumed 20 s ago", 20 * SECOND, true],
+    ["resumed 59 s ago, which holds it for the run time after a resume", RESUMED_MIN_RUN_MS - SECOND, false],
+    ["resumed 60 s ago", RESUMED_MIN_RUN_MS, true],
     ["never resumed", undefined, true],
     ["a wrongly typed resumedAt", -1, true],
     ["a resumedAt 10 minutes in the future, read as absent", -10 * 60 * SECOND, true],
-  ])("measures run time from the later of startedAt and resumedAt: %s", (_n, ago, suspends) => {
+  ])("measures run time from startedAt, and from resumedAt for a holder that was resumed: %s", (_n, ago, suspends) => {
     const file = join(dir, "holders", `${handles.c!.id}.json`);
     const rec = JSON.parse(readFileSync(file, "utf8"));
     if (ago !== undefined) rec.resumedAt = ago === -1 ? "soon" : lease.clock.ms - ago;
