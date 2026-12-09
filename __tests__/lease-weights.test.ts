@@ -67,8 +67,8 @@ describe("heavy admission by summed memory weight", () => {
       expect(n).toBe(ceiling);
     });
 
-    // The budget is proportional (`usable × step / 4`) and an unmatched weight is `usable / ceiling`, so a step admits floor(ceiling × step / 4) holders, at least one above step 0.
-    // That equals the count rule `min(ceiling, step)` at the default ceiling of 4 and differs at other `CO_LEASE_SLOTS` values (owner decision on #218).
+    // The budget is proportional (`usable × step / 4`) and an unmatched weight is `usable / ceiling`, so the bytes alone admit floor(ceiling × step / 4) holders, at least one above step 0.
+    // That equals the count rule `min(ceiling, step)` at the default ceiling of 4 and differs at other `CO_LEASE_SLOTS` values (owner decision on #218); the count capacity applies as well (issue #345), so a step admits the lesser of the two.
     it.each([
       { ceiling: 8, step: 0, weights: 0, count: 0 },
       { ceiling: 8, step: 1, weights: 2, count: 1 },
@@ -79,11 +79,11 @@ describe("heavy admission by summed memory weight", () => {
       { ceiling: 2, step: 2, weights: 1, count: 2 },
       { ceiling: 2, step: 3, weights: 1, count: 2 },
       { ceiling: 3, step: 2, weights: 1, count: 2 },
-    ])("admits $weights, not the count rule's $count, at step $step with a ceiling of $ceiling", ({ ceiling, step, weights, count }) => {
+    ])("admits the lesser of the bytes' $weights and the count rule's $count at step $step with a ceiling of $ceiling", ({ ceiling, step, weights, count }) => {
       const o = at(step, { policy: { heavyCeiling: ceiling, heavyWarning: 1 } });
       let n = 0;
       while (take(o)) n++;
-      expect(n).toBe(weights);
+      expect(n).toBe(Math.min(weights, count));
       expect(headroomCapacity(step, ceiling)).toBe(count);
       // With the machine's memory unknown the count rule applies at any ceiling.
       rmSync(join(dir, "holders"), { recursive: true, force: true });
@@ -113,15 +113,15 @@ describe("heavy admission by summed memory weight", () => {
     it.each<[name: string, step: number, live: unknown[], weight: number | undefined, expected: boolean]>([
       ["fits exactly", 4, [5 * GB, 5 * GB], 2 * GB, true],
       ["is a byte over", 4, [5 * GB, 5 * GB], 2 * GB + 2, false],
-      ["fits beside many light holders", 4, [GB, GB, GB, GB, GB], 6 * GB, true],
+      ["fits beside several light holders", 4, [GB, GB, GB], 6 * GB, true],
       ["is refused by one heavy holder though few are live", 4, [11 * GB], 2 * GB, false],
       ["counts an unweighted holder as 3 GB", 4, [undefined, undefined, 5 * GB], 1 * GB, true],
       ["counts an unweighted holder as 3 GB, and refuses past it", 4, [undefined, undefined, 5 * GB], 1 * GB + 2, false],
       ["takes the unmatched weight itself when it passes none", 4, [3 * GB, 3 * GB, 3 * GB], undefined, true],
-      ["is refused at the unmatched weight past the budget", 4, [3 * GB, 3 * GB, 3 * GB, GB], undefined, false],
+      ["is refused at the unmatched weight past the budget", 4, [3 * GB, 3 * GB, 3 * GB + 2], undefined, false],
       ["reads a holder weight of zero as unmatched", 4, [0, 0, 0], 3 * GB, true],
-      ["reads a holder weight of zero as unmatched, and refuses past it", 4, [0, 0, 0, 0], 3 * GB, false],
-      ["reads a negative or text holder weight as unmatched", 4, [-5, "heavy", null, 3 * GB], 3 * GB, false],
+      ["reads a holder weight of zero as unmatched, and refuses past it", 4, [0, 0, 0], 3 * GB + 2, false],
+      ["reads a negative or text holder weight as unmatched", 4, [-5, "heavy", null], 3 * GB + 2, false],
       ["fits the lower step's budget", 2, [3 * GB], 3 * GB, true],
       ["is refused past the lower step's budget", 2, [3 * GB], 3 * GB + 2, false],
       ["is refused at step 0 however light", 0, [], 1, false],

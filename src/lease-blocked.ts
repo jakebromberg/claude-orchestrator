@@ -5,7 +5,7 @@
  */
 
 /** The conditions that can hold a ticketed waiter's poll back, in the fixed order a reason list is written. */
-export const BLOCKED_REASONS = ["memory", "cpu", "spacing", "suspended", "behindGated", "ahead", "exclusive", "step0"] as const;
+export const BLOCKED_REASONS = ["memory", "slots", "cpu", "spacing", "suspended", "behindGated", "ahead", "exclusive", "step0"] as const;
 export type BlockedReason = (typeof BLOCKED_REASONS)[number];
 
 /** Which of a gated ticket's gates failed at one poll. */
@@ -30,6 +30,8 @@ export interface BlockedHead {
 export interface BlockInputs {
   /** `attempt()`'s `fits`: the live weights, those of the tickets ahead, and the waiter's own fit the budget (or it runs alone). */
   fits: boolean;
+  /** `attempt()`'s `slotsFree`: the live holders and the tickets that could take a slot, ready or not, leave one of the capacity for the waiter. */
+  slotsFree: boolean;
   /** `attempt()`'s `ready`: not gated, gates passed, or admitted past them because nothing is live. */
   ready: boolean;
   /** Set only for a gated waiter. */
@@ -68,6 +70,8 @@ export interface BlockedDetail {
 export function describeBlock(i: BlockInputs): BlockedDetail {
   const held: Record<BlockedReason, boolean> = {
     memory: !i.fits,
+    // Step 0 has no slots, which `step0` already says. In count mode `fits` is the count rule over the tickets that are ready, so a refusal it already names is not named twice.
+    slots: !i.slotsFree && i.step > 0 && (i.weighed || i.fits),
     cpu: !i.ready && i.gate?.cpu === true,
     spacing: !i.ready && i.gate?.spacing === true,
     suspended: !i.ready && i.gate?.suspended === true,
