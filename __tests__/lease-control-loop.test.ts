@@ -147,6 +147,19 @@ describe("suspend and resume hysteresis", () => {
     expect(suspendC({ control: { resumedMinRunMs: 10 * SECOND } })).toBe(true);
   });
 
+  it.each<[name: string, value: number]>([["a negative", -1], ["not a number", Number.NaN], ["infinite", Number.POSITIVE_INFINITY]])("reads a control timing that is %s as its default", (_name, value) => {
+    expect(suspendC()).toBe(true);
+    advance(SECOND);
+    beat();
+    plantCpu(lease, 0.1, TICKS);
+    // An unusable minStopMs must not turn the stop off (negative), nor hold the group for good (infinite): the default 90 s rule is the one in force.
+    expect(resumeC({ control: { minStopMs: value } })).toBeUndefined();
+    advance(SUSPEND_MIN_STOP_MS);
+    beat();
+    plantCpu(lease, 0.1, TICKS);
+    expect(resumeC({ control: { minStopMs: value } })).toBe("resumed");
+  });
+
   it("flaps at most once per stop plus run time when the CPU follows the holder's own state", () => {
     const suspendedAt: number[] = [];
     const stops: number[] = [];
@@ -257,6 +270,21 @@ describe("the CPU gate", () => {
     expect(admitted[0]).toBeLessThanOrEqual(9 * SECOND);
   });
 
+  it("reads the average over LeaseOptions.control's window: a longer one lags further behind a machine that went idle", async () => {
+    const busyAt = (t: number): number => (t < 90 * SECOND ? 0.97 : 0.2);
+    const first = async (over: Partial<LeaseOptions>): Promise<number | undefined> => {
+      const t = await poll(busyAt, 150 * SECOND, over);
+      return t[0];
+    };
+    const short = await first({});
+    // A fresh lease directory for the second run: the first one left its samples and its admission mark.
+    lease = scriptedLease(join(tmp, "lease2"), { policy: WIDE, alive: [process.pid, 4242] });
+    const long = await first({ control: { cpuWindowMs: 120 * SECOND } });
+    expect(short).toBeDefined();
+    expect(long).toBeDefined();
+    expect(long! - short!).toBeGreaterThanOrEqual(3 * SECOND);
+  });
+
   it("takes the window and the settle time from LeaseOptions.control when it names them", async () => {
     const admitted = await poll(() => 0.1, 60 * SECOND, { control: { settleMs: 6 * SECOND, cpuWindowMs: 6 * SECOND } });
     expect(admitted.length).toBeGreaterThanOrEqual(5);
@@ -291,6 +319,31 @@ describe("the CPU gate", () => {
     it("admits on the window average when every sample is sound (the control for the rows below)", async () => {
       plant({ at: now() - 28 * SECOND, ticks: { idle: current.idle - 2_000, total: current.total - 3_000 } });
       expect(await gate()).toBe(true);
+    });
+
+    /** A planted short reading of 0.97 a second old, with `samples` given as [age in ms, idle behind the current counters, total behind them]. */
+    const plantSamples = (samples: [number, number, number][]): void => {
+      mkdirSync(lease.dir, { recursive: true, mode: 0o700 });
+      writeFileSync(join(lease.dir, "cpu.json"), JSON.stringify({ at: now() - SECOND, ticks: current, busy: 0.97, samples: samples.map(([age, idle, total]) => ({ at: now() - age, ticks: { idle: current.idle - idle, total: current.total - total } })) }));
+      plantHolder(lease, "4242-live", { weight: 2 ** 30 });
+    };
+
+    it("reads the latest reading while the samples span under half the window, even when they say the machine was idle", async () => {
+      plantSamples([[2 * SECOND, 800, 1_000]]);
+      expect(await gate()).toBe(false);
+    });
+
+    it("does not average over a sample older than the window", async () => {
+      // 100 s ago the machine had been idle; the 20 s since, which are all the window holds, were 0.97 busy.
+      plantSamples([[100 * SECOND, 3_000, 4_000], [20 * SECOND, 30, 1_000]]);
+      expect(await gate()).toBe(false);
+    });
+
+    it("adds this poll's sample when the latest reading is reused, so a short read of another reader does not thin the window", async () => {
+      plantSamples([[25 * SECOND, 800, 1_000]]);
+      await gate();
+      const { samples } = JSON.parse(readFileSync(join(lease.dir, "cpu.json"), "utf8"));
+      expect(samples.at(-1).at).toBe(now());
     });
 
     it.each<[name: string, bad: () => { at: number; ticks: CpuTicks }]>([
