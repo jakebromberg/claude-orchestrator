@@ -9,7 +9,7 @@
  *
  * Installed as `claude-orchestrator-heavy-queue`, and behind a two-line `sh` shim at heavy-queue's old path (README, "Heavy-command lease").
  * A run waits with no cap (no `--max-wait`, `CO_LEASE_MAX_WAIT` ignored, never exit 75), in its own gated, background, suspendable
- * holder with no ancestor borrow, and returns the command's exit code (`--priority high`: first in line, no `nice -n 10`, never suspendable, every limit kept); a usage error exits 2, disk full 74, a bad lease directory 78.
+ * holder with no ancestor borrow, and returns the command's exit code (`--priority high`: first in line, the same `nice -n 10` as a normal run, never suspendable, every limit kept); a usage error exits 2, disk full 74, a bad lease directory 78.
  * `status` is the lease's own (`runStatus`); `watch` redraws the same view as tables every interval (2 s by default) until Ctrl-C (`heavy-queue-watch.ts`). The run function lives in `lease-run.ts`; this file never imports `cli-lease.ts`, which runs a startup check at load.
  */
 import { type LeaseArgs, type LeaseCliDeps } from "./lease-run.js";
