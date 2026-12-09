@@ -80,14 +80,14 @@ describe("replay of the 2026-10-18 window", () => {
   // alone from step 1 and nothing else fits. 24 GB (18 usable) admits a pre-push alone at step 1 and the 4.5 GB unmatched command at step 4.
   // 64 GB (48 usable) fits every request within budget, 12 + 12 + 8 + 12 = 44 GB, one more each step.
   // 24 GB with 8 GB used outside the lease (the 2026-10-18 case): free memory less the 6 GB reserve is 10 GB at every step, so one pre-push runs alone and
-  // nothing else fits, where the step rule admitted a second command at step 4. 64 GB with 8 GB outside has a 40 GB budget: the first three requests fit at
-  // step 1 and the 12 GB unmatched command would make 44 GB, so it never does.
+  // nothing else fits, where the step rule admitted a second command at step 4. 64 GB with 8 GB outside has a 40 GB budget: the first three requests fit it, and the count capacity (1, 2, then 3 at steps 1 to 3)
+  // admits them one more each step; the 12 GB unmatched command would make 44 GB, so it never does.
   it.each<[gb: number, outside: string, liveByStep: number[], oversizeAdmissions: number, outsideGB?: number]>([
     [16, "no free reading", [1, 1, 1, 1], 1, undefined],
     [24, "no free reading", [1, 1, 1, 2], 1, undefined],
     [64, "no free reading", [1, 2, 3, 4], 0, undefined],
     [24, "8 GB used outside", [1, 1, 1, 1], 1, 8],
-    [64, "8 GB used outside", [3, 3, 3, 3], 0, 8],
+    [64, "8 GB used outside", [1, 2, 3, 3], 0, 8],
   ])("keeps the admitted weight within the budget on a %i GB machine with %s", (gb, _outside, liveByStep, oversizeAdmissions, outsideGB) => {
     const usable = gb * GB * 0.75;
     const freePct = outsideGB === undefined ? undefined : ((gb - outsideGB) / gb) * 100;
