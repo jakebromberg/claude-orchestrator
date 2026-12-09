@@ -94,6 +94,59 @@ describe("suspend and resume hysteresis", () => {
     expect(resumeC()).toBe(resumes ? "resumed" : undefined);
   });
 
+  describe("a lone suspended holder (issue #346 review)", () => {
+    /** The other two holders exit: stopping the one left relieves no leased load, and a stopped holder with nothing else running would hold the whole line. */
+    const loneSuspended = (): void => {
+      expect(suspendC()).toBe(true);
+      handles.a!.release();
+      handles.b!.release();
+      advance(SECOND);
+      beat();
+    };
+
+    it.each<[name: string, busy: number]>([["CPU 0.85, above the resume threshold", 0.85], ["CPU 0.99", 0.99]])("resumes at once, whatever the minimum stop and the CPU: %s", (_name, busy) => {
+      loneSuspended();
+      plantCpu(lease, busy, TICKS);
+      expect(resumeC()).toBe("resumed");
+      expect(cont).toHaveBeenCalledTimes(1);
+    });
+
+    it("resumes with no CPU reading at all", () => {
+      loneSuspended();
+      plantCpu(lease, null, TICKS);
+      expect(resumeC()).toBe("resumed");
+    });
+
+    it("keeps the memory test: free memory at the reserve holds it", () => {
+      loneSuspended();
+      plantCpu(lease, 0.85, TICKS);
+      const lowFree = scriptedHeadroomSampler({ level: "normal", step: 4, signals: { level: "normal", freePct: 10 } });
+      expect(resumeC({ headroom: lowFree })).toBeUndefined();
+    });
+
+    it("still waits for the minimum stop and the CPU while another holder runs", () => {
+      expect(suspendC()).toBe(true);
+      advance(SECOND);
+      beat();
+      plantCpu(lease, 0.85, TICKS);
+      expect(resumeC()).toBeUndefined();
+    });
+  });
+
+  it.each<[name: string, reason: string, resumes: boolean]>([
+    ["a CPU stop", "CPU 97% busy", false],
+    ["a memory stop, which frees no memory and so is not held for the pager", "12% memory free", true],
+    ["a step 0 stop", "step 0", true],
+    ["a stop for CPU and memory together", "CPU 97% busy, 10% memory free", false],
+  ])("holds the minimum stop only for what it was meant for: %s", (_name, reason, resumes) => {
+    handles.c!.setSuspended!(true);
+    writeSuspension(dir, { pgid: pgid.c, by: "lease", reason, at: new Date(lease.clock.ms).toISOString(), remindAt: "2099-01-01T00:00:00.000Z", leader: "sleep 100" });
+    advance(SECOND);
+    beat();
+    plantCpu(lease, 0.1, TICKS);
+    expect(resumeC()).toBe(resumes ? "resumed" : undefined);
+  });
+
   it("clears the mark of a group the owner resumed at once, whatever the stop so far", () => {
     handles.c!.setSuspended!(true);
     expect(resumeC()).toBe("cleared");
@@ -310,8 +363,8 @@ describe("the CPU gate", () => {
       writeFileSync(join(lease.dir, "cpu.json"), JSON.stringify({ at: now() - SECOND, ticks: current, busy: 0.97, samples: [bad, good] }));
       plantHolder(lease, "4242-live", { weight: 2 ** 30 });
     };
-    const gate = async (): Promise<boolean> => {
-      const r = await acquireLease(lease.opts({ policy: WIDE, cpuTimes: () => current, headroom: scriptedHeadroomSampler({ level: "normal", step: 4, signals: { level: "normal", memsizeBytes: 256 * 2 ** 30, freePct: 100 } }) }), gated, { maxWaitMs: 0 });
+    const gate = async (over: Partial<LeaseOptions> = {}): Promise<boolean> => {
+      const r = await acquireLease(lease.opts({ policy: WIDE, cpuTimes: () => current, ...over, headroom: scriptedHeadroomSampler({ level: "normal", step: 4, signals: { level: "normal", memsizeBytes: 256 * 2 ** 30, freePct: 100 } }) }), gated, { maxWaitMs: 0 });
       if ("leased" in r) (r as LeaseHandle).release();
       return "leased" in r;
     };
@@ -337,6 +390,12 @@ describe("the CPU gate", () => {
       // 100 s ago the machine had been idle; the 20 s since, which are all the window holds, were 0.97 busy.
       plantSamples([[100 * SECOND, 3_000, 4_000], [20 * SECOND, 30, 1_000]]);
       expect(await gate()).toBe(false);
+    });
+
+    it("reads a window longer than the samples can span as the longest they can: 160 s", async () => {
+      // 100 s of samples at 0.2 busy behind a latest reading of 0.97. Unclamped, a 1000 s window never has half of itself to average, and the gate reads 0.97.
+      plantSamples([[100 * SECOND, 800, 1_000]]);
+      expect(await gate({ control: { cpuWindowMs: 1_000_000 } })).toBe(true);
     });
 
     it("adds this poll's sample when the latest reading is reused, so a short read of another reader does not thin the window", async () => {
