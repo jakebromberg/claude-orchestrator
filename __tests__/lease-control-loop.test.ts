@@ -138,6 +138,7 @@ describe("suspend and resume hysteresis", () => {
     ["a memory stop, which frees no memory and so is not held for the pager", "12% memory free", true],
     ["a step 0 stop", "step 0", true],
     ["a stop for CPU and memory together", "CPU 97% busy, 10% memory free", false],
+    ["a reason it does not recognize, which keeps the stop", "planted", false],
   ])("holds the minimum stop only for what it was meant for: %s", (_name, reason, resumes) => {
     handles.c!.setSuspended!(true);
     writeSuspension(dir, { pgid: pgid.c, by: "lease", reason, at: new Date(lease.clock.ms).toISOString(), remindAt: "2099-01-01T00:00:00.000Z", leader: "sleep 100" });
