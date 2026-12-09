@@ -93,8 +93,9 @@ describe("resuming the oldest suspended holder", () => {
   });
 
   it.each<[string, () => void, boolean]>([
-    ["CPU 0.89", () => plantCpu(lease, 0.89, TICKS), true],
-    ["CPU 0.90", () => plantCpu(lease, 0.90, TICKS), false],
+    ["CPU 0.79", () => plantCpu(lease, 0.79, TICKS), true],
+    ["CPU 0.80", () => plantCpu(lease, 0.80, TICKS), false],
+    ["CPU 0.89, which no longer resumes", () => plantCpu(lease, 0.89, TICKS), false],
     ["a null CPU reading", () => plantCpu(lease, null, TICKS), false],
     ["count mode, free memory 21%", () => { freePct = 21; }, true],
     ["count mode, free memory 20%", () => { freePct = 20; }, false],

@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   acquireLease,
   defaultLeaseOptions,
+  GATE_SETTLE_MS,
   leaseStatus,
   releaseHolder,
   tryAcquireLease,
@@ -1237,8 +1238,8 @@ describe("lease", () => {
         ["a live holder that is not suspended", () => (leasedHolder("4242-live", {}, 0), alive.add(4242)), true],
         ["a live holder that is suspended", suspendedHolder, false],
         ["no earlier gated admission", () => rmSync(markFile(), { force: true }), true],
-        ["a gated admission 19.999 s ago", () => plantMark(19_999), false],
-        ["a gated admission 20 s ago", () => plantMark(20_000), true],
+        ["a gated admission 1 ms under the settle time ago", () => plantMark(GATE_SETTLE_MS - 1), false],
+        ["a gated admission exactly the settle time ago", () => plantMark(GATE_SETTLE_MS), true],
         ["a gated admission dated in the future", () => plantMark(-60_000), true],
       ])("with %s", async (_name, setUp, admitted) => {
         leasedHolder("4242-live", {}, 0); // something runs, so the no-wedge rule stays out of it
@@ -1284,13 +1285,13 @@ describe("lease", () => {
         expect(await attemptGated()).toBe(true);
       });
 
-      it("marks the admission in lastAdmit on the lease clock, so the next gated start waits 20 s", async () => {
+      it("marks the admission in lastAdmit on the lease clock, so the next gated start waits the settle time", async () => {
         const first = (await acquireLease(gatedOpts(), gated, { maxWaitMs: 0 })) as LeaseHandle;
         expect(first.leased).toBe(true);
         expect(Math.abs(statSync(markFile()).mtimeMs - fake.ms)).toBeLessThan(2);
         cpuReading(5_000, 0.1);
         expect(await attemptGated()).toBe(false);
-        fake.ms += 20_000;
+        fake.ms += GATE_SETTLE_MS;
         cpuReading(5_000, 0.1);
         expect(await attemptGated()).toBe(true);
         first.release();

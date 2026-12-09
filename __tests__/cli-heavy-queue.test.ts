@@ -189,12 +189,12 @@ describe("runHeavyQueue", () => {
         spawnOpts = [];
       });
 
-      it.each<[string, string[], string, string[]]>([
-        ["--shell", ["run", "--priority", "high", "--shell", "npm test"], "/bin/sh", ["-c", "npm test"]],
-        ["-- argv", ["run", "--priority", "high", "--", "npm", "test"], "npm", ["test"]],
-      ])("spawns %s without nice -n 10, still in its own group", async (_n, argv, file, args) => {
+      it.each<[string, string[], string[]]>([
+        ["--shell", ["run", "--priority", "high", "--shell", "npm test"], ["/bin/sh", "-c", "npm test"]],
+        ["-- argv", ["run", "--priority", "high", "--", "npm", "test"], ["npm", "test"]],
+      ])("spawns %s under nice -n 10 like a normal run, in its own group", async (_n, argv, command) => {
         await runHigh(argv);
-        expect(spawned[0]).toMatchObject({ file, args });
+        expect(spawned[0]).toMatchObject({ file: "/usr/bin/nice", args: ["-n", "10", ...command] });
         expect(spawnOpts[0]).toMatchObject({ detached: true });
       });
 

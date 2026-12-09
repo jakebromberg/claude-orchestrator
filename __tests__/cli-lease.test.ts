@@ -609,20 +609,20 @@ describe("runLeased", () => {
         spawnOpts.length = 0;
       });
 
-      it("spawns the command itself, with no nice -n 10, in its own group, and records the group", async () => {
+      it("spawns the command under nice -n 10 like a normal run, in its own group, and records the group", async () => {
         const done = run({ background: true, priority: "high", argv: ["npm", "test"] }, withSpawnOpts);
         await finishWith(0);
         await done;
-        expect(spawned[0]).toMatchObject({ file: "npm", args: ["test"] });
+        expect(spawned[0]).toMatchObject({ file: "/usr/bin/nice", args: ["-n", "10", "npm", "test"] });
         expect(spawnOpts[0]).toMatchObject({ detached: true });
         expect(handle.setChildPid).toHaveBeenCalledExactlyOnceWith(4321, 4321);
       });
 
-      it("runs a --shell command under /bin/sh -c directly", async () => {
+      it("runs a --shell command under nice -n 10 and /bin/sh -c", async () => {
         const done = run({ background: true, priority: "high", argv: undefined, shell: "a && b" }, withSpawnOpts);
         await finishWith(0);
         await done;
-        expect(spawned[0]).toMatchObject({ file: "/bin/sh", args: ["-c", "a && b"] });
+        expect(spawned[0]).toMatchObject({ file: "/usr/bin/nice", args: ["-n", "10", "/bin/sh", "-c", "a && b"] });
       });
 
       it.each(["SIGINT", "SIGTERM", "SIGHUP"] as const)("forwards %s to the group after a SIGCONT, as a background run does", async (sig) => {

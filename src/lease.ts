@@ -66,6 +66,21 @@ const COMMAND_MAX = 200;
 const TICKET_FRESH_MS = 15_000;
 /** The longest a detached holder may be set to live: the largest Bash call timeout (10 min) plus hook mode's 60 s grace. */
 export const DETACHED_TTL_MAX_MS = 660_000;
+/** The damped control loops' timings. Each is a `LeaseOptions.control` field and defaults to the constant beside it. */
+export interface ControlTimings {
+  /** A suspended holder stays stopped at least this long before it may be resumed. */
+  minStopMs: number;
+  /** A holder that was resumed is not suspended again until it has run this long. */
+  resumedMinRunMs: number;
+  /** The gate reads the CPU busy share averaged over this window. */
+  cpuWindowMs: number;
+  /** After a gated start the next waits this long. */
+  settleMs: number;
+}
+export const SUSPEND_MIN_STOP_MS = 90_000;
+export const RESUMED_MIN_RUN_MS = 60_000;
+export const GATE_CPU_WINDOW_MS = 30_000;
+export const GATE_SETTLE_MS = 45_000;
 /** A gated ticket is admitted only while CPU busy is under this, nothing is suspended and the last gated start was this long ago (heavy-queue's gates). */
 const GATE_CPU_BUSY = 0.90;
 const GATE_SPACING_MS = 20_000;
@@ -157,6 +172,8 @@ export interface LeaseOptions {
   now?(): number;
   sleep?(ms: number): Promise<void>;
   pollMs?: number;
+  /** Overrides of the control loops' timings (`ControlTimings`); absent fields take `SUSPEND_MIN_STOP_MS`, `RESUMED_MIN_RUN_MS`, `GATE_CPU_WINDOW_MS` and `GATE_SETTLE_MS`. */
+  control?: Partial<ControlTimings>;
   /** Reads the CPU tick counters for the gated tickets' CPU gate; absent, or a throw or empty read, means the CPU is unknown and passes. */
   cpuTimes?(): CpuTicks;
   /** The `CO_LEASE_HOLDER` id this process inherited; a live one admits a nested acquire at once. */
