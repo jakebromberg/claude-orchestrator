@@ -305,7 +305,7 @@ describe("runHeavyQueue", () => {
     });
 
     it("carries the label of a simulator command on its simulator-class events and record", async () => {
-      const { record } = await runRecording(["run", "--label", "app: ui", "--shell", "xcodebuild test -scheme App"], "simulator");
+      const { record } = await runRecording(["run", "--label", "app: ui", "--shell", "xcrun simctl boot iPhone"], "simulator");
       expect(record).toMatchObject({ label: "app: ui" });
       expect(jobEvents("acquire", "simulator")).toEqual([expect.objectContaining({ label: "app: ui", priority: "normal" })]);
       expect(jobEvents("release", "simulator")).toEqual([expect.objectContaining({ label: "app: ui", priority: "normal" })]);

@@ -192,7 +192,7 @@ function acquireCheckLease(
   const weight = weightForCommands(commands, cwd, { ...process.env, CO_LEASE_DIR: lease.dir }, warn) ?? 0;
   return acquireLease(
     { ...lease, inheritedHolderId: undefined },
-    { command: commands[0] ?? "", label: `post-check ${issue.ref}`, cwd, ...(weight > 0 && { weight }) },
+    { command: commands[0] ?? "", label: `post-check ${issue.ref}`, jobLabel: `post-check: ${issue.ref}`, cwd, ...(weight > 0 && { weight }) },
     {
       onWait: throttledProgress((s) => (lease.warn ?? defaultWarn)(
         `Issue #${issue.number} post-check waiting for a lease slot (${s.level}, ${s.live.length}/${s.capacity} slots held)`,

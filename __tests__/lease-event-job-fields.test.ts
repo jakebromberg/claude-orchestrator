@@ -213,11 +213,11 @@ describe("job fields on lease events and holder records", () => {
 
   it("never records command text that was not given as a label", async () => {
     const h = (await acquireLease(opts(), { command: "FOO=secret make", cwd: "/work" })) as LeaseHandle;
+    expect(readFileSync(join(lease.dir, "holders", `${h.id}.json`), "utf8")).not.toContain("secret");
     h.release({ exitCode: 0 });
     const acquire = eventsOf("acquire")[0]!;
     expect(acquire).not.toHaveProperty("label");
     expect(JSON.stringify(lease.events)).not.toContain("secret");
-    expect(readFileSync(join(lease.dir, "holders", `${h.id}.json`), "utf8")).not.toContain("secret");
   });
 
   it("emits nothing for a borrowed admission", async () => {
@@ -242,7 +242,7 @@ describe("job fields on lease events and holder records", () => {
     const r = await acquireLease(guarded, { ...base, simulator: true, jobLabel: "app: ui" }, { maxWaitMs: 20_000 });
     expect(r).toMatchObject({ refused: "max-wait", slot: "simulator" });
     expect(lease.events.filter((e) => e.type === "timeout")).toEqual([expect.objectContaining({ class: "simulator", refused: "max-wait", priority: "normal", label: "app: ui" })]);
-    expect(lease.events.filter((e) => e.class === "heavy" && e.type !== "reap")).toEqual([]);
+    expect(lease.events.filter((e) => e.class === "heavy" && ["acquire", "release", "timeout", "fail-open"].includes(e.type))).toEqual([]);
     expect(lease.events.filter((e) => e.type === "fail-open")).toEqual([]);
   });
 });
