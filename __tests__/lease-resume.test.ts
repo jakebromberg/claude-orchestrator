@@ -120,11 +120,14 @@ describe("resuming the oldest suspended holder", () => {
     expect(tick("a")).toBe("resumed");
   });
 
-  it("a lone suspended holder at step 4 still needs CPU and free memory to have recovered", () => {
+  it("a lone suspended holder at step 4 resumes whatever the CPU (stopping it relieves no leased load), but still needs free memory", () => {
     handles.c!.release();
     handles.b!.release();
     plantCpu(lease, 0.9, TICKS);
+    freePct = 10;
     expect(tick("a")).toBeUndefined();
+    freePct = 60;
+    expect(tick("a")).toBe("resumed");
   });
 
   it("resumes only the oldest suspended holder, so the next one waits", () => {
