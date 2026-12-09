@@ -722,12 +722,18 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                 const machineStep = overridden ? 0 : snap.step;
                 const ticketStep = (t) => (t.override && machineStep === 0 ? 1 : machineStep);
                 const ticketCapacity = (t) => (t.ceiling === undefined ? (t.capacity ?? Infinity) : cls.capacity(ticketStep(t), t.ceiling));
-                const counts = (t) => (usable === undefined ? ticketCapacity(t) > live.length : ticketStep(t) > 0);
+                const hasSlot = (t) => ticketCapacity(t) > live.length;
+                const counts = (t) => (usable === undefined ? hasSlot(t) : ticketStep(t) > 0);
                 // Ahead means earlier in admission order: a higher priority, or the same priority and an older `seq`. Without a ticket every other ticket is ahead.
                 const mineRank = ticketRank({ priority: meta.priority === "high" ? "high" : undefined, holdsHeavy: from?.holdsHeavy });
                 const isAhead = (t) => ticketId === undefined || ticketRank(t) < mineRank || (ticketRank(t) === mineRank && t.seq < seq);
                 const others = line.filter((t) => t.eligible && t.id !== ticketId && isAhead(t) && counts(t));
                 const ahead = others.filter((t) => t.ready !== false);
+                // The heavy class's count capacity holds in both modes, for every acquire. Every ticket that could take a slot is ahead for it, ready or not, so an ungated
+                // acquire cannot pass a gated waiter whose gates are shut; the bytes (`ahead`, below) reserve memory only for tickets that are ready to start.
+                // The other classes have no gates, so their count is `fits` over `ahead`, as before.
+                const slotsAhead = others.filter(hasSlot);
+                const slotsFree = cls !== HEAVY || live.length + slotsAhead.length < capacity;
                 const taken = [...live, ...ahead].reduce((sum, x) => sum + weightOf(x), 0);
                 // A relative slack of 1e-12 absorbs the rounding of `usable / ceiling` sums and is far below a byte.
                 const fits = taken + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length + ahead.length === 0 && snap.step > 0);
@@ -737,7 +743,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                 // No-wedge: with nothing live, the oldest gated ticket is admitted past its gates, except at step 0 (capacity 0 already refuses there; the clause keeps the rule true if a policy ever gives step 0 a slot).
                 const gate = gated ? gateFailures(opts, live, nowMs) : undefined;
                 const ready = gate === undefined || !(gate.cpu || gate.spacing || gate.suspended) || (live.length === 0 && snap.step > 0);
-                if (ready && !behindGated && fits && (ticketId !== undefined || ahead.length === 0)) {
+                if (ready && !behindGated && fits && slotsFree && (ticketId !== undefined || ahead.length === 0)) {
                     if (gated)
                         writeMark(opts.dir, "lastAdmit", nowMs);
                     r = { kind: "admitted", handle: createHolder(opts, cls, meta, command, admission, from?.holderId, from?.parent) };
@@ -760,6 +766,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                                 const head = [...others].sort(byAdmission)[0];
                                 const detail = describeBlock({
                                     fits,
+                                    slotsFree,
                                     ready,
                                     gate,
                                     behindGated,
@@ -767,7 +774,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                                     weighed: usable !== undefined,
                                     budget,
                                     taken,
-                                    wouldFitLiveOnly: liveWeight + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length === 0 && snap.step > 0),
+                                    wouldFitLiveOnly: (liveWeight + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length === 0 && snap.step > 0)) && live.length < capacity,
                                     aheadCount: ahead.length,
                                     heaviest: Math.max(0, ...[...live, ...ahead].map(weightOf)),
                                     ...(head && { head: { seq: head.seq, ...(usable !== undefined && { weight: weightOf(head) }), ...(head.ready !== undefined && { ready: head.ready }), ...(head.fits !== undefined && { fits: head.fits }) } }),
