@@ -20,6 +20,25 @@ export declare const HEARTBEAT_MS = 30000;
 export declare const HEARTBEAT_STALE_MS = 90000;
 /** The longest a detached holder may be set to live: the largest Bash call timeout (10 min) plus hook mode's 60 s grace. */
 export declare const DETACHED_TTL_MAX_MS = 660000;
+/** The damped control loops' timings. Each is a `LeaseOptions.control` field and defaults to the constant beside it. */
+export interface ControlTimings {
+    /** A suspended holder stays stopped at least this long before it may be resumed. */
+    minStopMs: number;
+    /** A holder that was resumed is not suspended again until it has run this long. */
+    resumedMinRunMs: number;
+    /** The gate reads the CPU busy share averaged over this window. */
+    cpuWindowMs: number;
+    /** After a gated start the next waits this long. */
+    settleMs: number;
+}
+/** Under overload a stopped holder frees the machine at once, so a resume threshold alone resumes it within a tick and the next tick stops it again: it stays stopped this long first. */
+export declare const SUSPEND_MIN_STOP_MS = 90000;
+/** A resumed holder takes a while to load the machine again, so it is not stopped again before it has run this long (a holder never resumed keeps `SUSPEND_MIN_RUN_MS` from its start). */
+export declare const RESUMED_MIN_RUN_MS = 60000;
+/** A newly admitted job takes tens of seconds to show its load, so a single reading sees a dip and admits a burst: the gate reads the average over this window. */
+export declare const GATE_CPU_WINDOW_MS = 30000;
+/** After a gated start the next waits this long, longer than the averaging window so that the average has taken in the start's load before it is judged. */
+export declare const GATE_SETTLE_MS = 45000;
 /** A holder is suspended only after running this long, and at most one is suspended per `SUSPEND_SPACING_MS`, machine-wide. */
 export declare const SUSPEND_MIN_RUN_MS = 20000;
 type ReapReason = "stale-heartbeat" | "orphan-bound" | "corrupt" | "dead-session" | "expired";
@@ -110,6 +129,8 @@ export interface LeaseOptions {
     now?(): number;
     sleep?(ms: number): Promise<void>;
     pollMs?: number;
+    /** Overrides of the control loops' timings (`ControlTimings`); absent fields take `SUSPEND_MIN_STOP_MS`, `RESUMED_MIN_RUN_MS`, `GATE_CPU_WINDOW_MS` and `GATE_SETTLE_MS`. */
+    control?: Partial<ControlTimings>;
     /** Reads the CPU tick counters for the gated tickets' CPU gate; absent, or a throw or empty read, means the CPU is unknown and passes. */
     cpuTimes?(): CpuTicks;
     /** The `CO_LEASE_HOLDER` id this process inherited; a live one admits a nested acquire at once. */
@@ -296,7 +317,7 @@ export declare function writeMark(dir: string, name: string, nowMs: number): voi
  * `suspensions.ts`), the holder mark and the mark are written in that order; `stop` (SIGSTOP of `pgid`) runs after the mutex is released.
  * A running group therefore always has a record and a mark by the time it stops. An owner's record on the group means no mark and no signal.
  * A failed write or a `stop` that returns false or throws takes the record and the mark back. Never the oldest running holder, never one
- * under 20 s old, and more holders than the step allows is not a trigger. `leader` is the group leader's command, for the record.
+ * under 20 s old, never one resumed under `RESUMED_MIN_RUN_MS` ago, and more holders than the step allows is not a trigger. `leader` is the group leader's command, for the record.
  */
 export declare function suspendNewest(opts: LeaseOptions, handle: LeaseHandle, pgid: number, leader: string | null, stop: (pgid: number) => boolean): boolean;
 /**
@@ -304,14 +325,14 @@ export declare function suspendNewest(opts: LeaseOptions, handle: LeaseHandle, p
  * can tick (alive and not `silent`; a dead owner's group is `attempt()`'s to continue, and a stopped front end's group stays stopped) and the machine
  * has recovered, and returns `"resumed"`. The signals are sampled before the mutex; under it the decision is made and `cont` (SIGCONT of `pgid`) runs
  * after it is released, then the holder's mark is cleared, then the record is removed, so a crash leaves a mark or a record on a running group and never
- * a stopped group without either. Recovered is CPU busy under 0.90 (`cpuBusy`; null means not yet), in count mode a free percentage above 20 (none
+ * a stopped group without either. Recovered is the holder having been stopped for `SUSPEND_MIN_STOP_MS` (by the record's own `at`; one in the future reads as long enough), CPU busy under 0.80 (`cpuBusy`; null means not yet), in count mode a free percentage above 20 (none
  * means not yet; in weight mode the room test below is stricter, since it cannot hold inside the reserve), a step of at least 1, and room: the weights
  * `weigh` gives the running holders plus this one fit its budget, with admission's slack. When no other holder is running, step 0 and room do not
  * apply, but memory still does: in weight mode free memory above the reserve (`weigh`'s `FreeBudget`), or without a free reading a budget above 0.
  * When the group has no record of the lease's (the owner resumed it, or replaced the record with their own) the mark is cleared at once, whatever the
  * load, with no signal and no mutex, and the result is `"cleared"`; the record is checked again right before `cont`, which narrows the window in which
  * an owner's suspend between the decision and the signal is undone. A `cont` that reports the group gone still clears the mark and the record.
- * Every exit that clears the mark, `"cleared"` included, stamps `resumedAt` with the same write, so an owner's resume gets the 20 s run time too. The stamp
+ * Every exit that clears the mark, `"cleared"` included, stamps `resumedAt` with the same write, so an owner's resume gets the `RESUMED_MIN_RUN_MS` run time too. The stamp
  * is written after the `SIGCONT` (or, on `"cleared"`, with no signal) and outside the mutex, which is safe: only a holder's own front end suspends its group,
  * synchronously in the tick that is running this call, and the mark stays set until that one write clears it and stamps `resumedAt`.
  */

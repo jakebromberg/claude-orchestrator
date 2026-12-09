@@ -128,9 +128,9 @@ export async function runLeased(args, d) {
     const maxWaitMs = args.uncapped ? undefined : (args.maxWaitSec ?? fromEnv ?? DEFAULT_MAX_WAIT_SEC) * 1000;
     const [cmd, cmdArgs] = args.shell !== undefined ? ["/bin/sh", ["-c", args.shell]] : [args.argv[0], args.argv.slice(1)];
     const high = args.priority === "high";
-    // A high run keeps its own group (`background`) at full CPU priority; normal background runs use `nice -n 10`
+    // Every background run, high or normal, uses `nice -n 10`, so priority only orders the line and never starves an older holder of CPU
     // (not `taskpolicy -b`, whose PRIO_DARWIN_BG + IOPOL_THROTTLE starves builds to 0% CPU under normal-priority load).
-    const [file, fileArgs] = args.background && !high ? [NICE, ["-n", NICE_INCREMENT, cmd, ...cmdArgs]] : [cmd, cmdArgs];
+    const [file, fileArgs] = args.background ? [NICE, ["-n", NICE_INCREMENT, cmd, ...cmdArgs]] : [cmd, cmdArgs];
     const ownHolder = args.gated || args.background || args.suspendable;
     const command = args.shell ?? args.argv.join(" ");
     // Only a holder that governs itself is ranked as a suspension candidate: a background group and a governor.
