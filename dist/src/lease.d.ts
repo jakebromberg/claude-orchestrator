@@ -39,6 +39,8 @@ export declare const RESUMED_MIN_RUN_MS = 60000;
 export declare const GATE_CPU_WINDOW_MS = 30000;
 /** After a gated start the next waits this long, longer than the averaging window so that the average has taken in the start's load before it is judged. */
 export declare const GATE_SETTLE_MS = 45000;
+/** The longest window the gate can average over: `cpu.json` keeps at most 40 samples a poll apart (2 s at the least), which span 80 s, and the average needs half the window spanned; a longer one would never average, so it reads as this. */
+export declare const GATE_CPU_WINDOW_MAX_MS = 160000;
 /** A holder is suspended only after running this long, and at most one is suspended per `SUSPEND_SPACING_MS`, machine-wide. */
 export declare const SUSPEND_MIN_RUN_MS = 20000;
 type ReapReason = "stale-heartbeat" | "orphan-bound" | "corrupt" | "dead-session" | "expired";
@@ -160,7 +162,7 @@ export interface HolderMeta {
         sessionPid: number;
         expiresAt: number;
     };
-    /** Admit only while heavy-queue's gates pass (CPU under 0.90, nothing suspended, 20 s since the last gated start), or when nothing is live. Set only by the heavy-queue front end. */
+    /** Admit only while heavy-queue's gates pass (the average CPU busy share under 0.90, nothing suspended, `GATE_SETTLE_MS` since the last gated start), or when nothing is live. Set only by the heavy-queue front end. */
     gated?: boolean;
     /** Marks a holder whose front end owns its process group and may suspend it under overload. Set only by the heavy-queue front end. */
     suspendable?: boolean;
@@ -325,10 +327,10 @@ export declare function suspendNewest(opts: LeaseOptions, handle: LeaseHandle, p
  * can tick (alive and not `silent`; a dead owner's group is `attempt()`'s to continue, and a stopped front end's group stays stopped) and the machine
  * has recovered, and returns `"resumed"`. The signals are sampled before the mutex; under it the decision is made and `cont` (SIGCONT of `pgid`) runs
  * after it is released, then the holder's mark is cleared, then the record is removed, so a crash leaves a mark or a record on a running group and never
- * a stopped group without either. Recovered is the holder having been stopped for `SUSPEND_MIN_STOP_MS` (by the record's own `at`; one in the future reads as long enough), CPU busy under 0.80 (`cpuBusy`; null means not yet), in count mode a free percentage above 20 (none
+ * a stopped group without either. Recovered is the holder having been stopped for `SUSPEND_MIN_STOP_MS` (by the record's own `at`; one in the future reads as long enough; a stop whose reason names only memory or step 0 is not held for it, since it frees no CPU and a stopped job only gets paged out), CPU busy under 0.80 (`cpuBusy`; null means not yet), in count mode a free percentage above 20 (none
  * means not yet; in weight mode the room test below is stricter, since it cannot hold inside the reserve), a step of at least 1, and room: the weights
- * `weigh` gives the running holders plus this one fit its budget, with admission's slack. When no other holder is running, step 0 and room do not
- * apply, but memory still does: in weight mode free memory above the reserve (`weigh`'s `FreeBudget`), or without a free reading a budget above 0.
+ * `weigh` gives the running holders plus this one fit its budget, with admission's slack. When no other holder is running, the minimum stop, the CPU test, step 0 and room do not
+ * apply (the stopped holder would otherwise hold the whole line while load outside the lease keeps the CPU up), but memory still does: in weight mode free memory above the reserve (`weigh`'s `FreeBudget`), or without a free reading a budget above 0.
  * When the group has no record of the lease's (the owner resumed it, or replaced the record with their own) the mark is cleared at once, whatever the
  * load, with no signal and no mutex, and the result is `"cleared"`; the record is checked again right before `cont`, which narrows the window in which
  * an owner's suspend between the decision and the signal is undone. A `cont` that reports the group gone still clears the mark and the record.

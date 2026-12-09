@@ -58,12 +58,14 @@ export const RESUMED_MIN_RUN_MS = 60_000;
 export const GATE_CPU_WINDOW_MS = 30_000;
 /** After a gated start the next waits this long, longer than the averaging window so that the average has taken in the start's load before it is judged. */
 export const GATE_SETTLE_MS = 45_000;
+/** The longest window the gate can average over: `cpu.json` keeps at most 40 samples a poll apart (2 s at the least), which span 80 s, and the average needs half the window spanned; a longer one would never average, so it reads as this. */
+export const GATE_CPU_WINDOW_MAX_MS = 160_000;
 const CONTROL_DEFAULTS = { minStopMs: SUSPEND_MIN_STOP_MS, resumedMinRunMs: RESUMED_MIN_RUN_MS, cpuWindowMs: GATE_CPU_WINDOW_MS, settleMs: GATE_SETTLE_MS };
-/** The control-loop timings in force: `LeaseOptions.control` over the defaults; a field that is not a finite non-negative number reads as its default. */
+/** The control-loop timings in force: `LeaseOptions.control` over the defaults; a field that is not a finite non-negative number reads as its default, and the window is capped at `GATE_CPU_WINDOW_MAX_MS`. */
 const controlOf = (opts) => {
     const ok = (v, d) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : d);
     const c = opts.control;
-    return { minStopMs: ok(c?.minStopMs, CONTROL_DEFAULTS.minStopMs), resumedMinRunMs: ok(c?.resumedMinRunMs, CONTROL_DEFAULTS.resumedMinRunMs), cpuWindowMs: ok(c?.cpuWindowMs, CONTROL_DEFAULTS.cpuWindowMs), settleMs: ok(c?.settleMs, CONTROL_DEFAULTS.settleMs) };
+    return { minStopMs: ok(c?.minStopMs, CONTROL_DEFAULTS.minStopMs), resumedMinRunMs: ok(c?.resumedMinRunMs, CONTROL_DEFAULTS.resumedMinRunMs), cpuWindowMs: Math.min(ok(c?.cpuWindowMs, CONTROL_DEFAULTS.cpuWindowMs), GATE_CPU_WINDOW_MAX_MS), settleMs: ok(c?.settleMs, CONTROL_DEFAULTS.settleMs) };
 };
 /** A gated ticket is admitted only while the average CPU busy share (over `GATE_CPU_WINDOW_MS`) is under this, nothing is suspended and the last gated start was `GATE_SETTLE_MS` ago (heavy-queue's gates). */
 const GATE_CPU_BUSY = 0.90;
@@ -433,10 +435,10 @@ export function suspendNewest(opts, handle, pgid, leader, stop) {
  * can tick (alive and not `silent`; a dead owner's group is `attempt()`'s to continue, and a stopped front end's group stays stopped) and the machine
  * has recovered, and returns `"resumed"`. The signals are sampled before the mutex; under it the decision is made and `cont` (SIGCONT of `pgid`) runs
  * after it is released, then the holder's mark is cleared, then the record is removed, so a crash leaves a mark or a record on a running group and never
- * a stopped group without either. Recovered is the holder having been stopped for `SUSPEND_MIN_STOP_MS` (by the record's own `at`; one in the future reads as long enough), CPU busy under 0.80 (`cpuBusy`; null means not yet), in count mode a free percentage above 20 (none
+ * a stopped group without either. Recovered is the holder having been stopped for `SUSPEND_MIN_STOP_MS` (by the record's own `at`; one in the future reads as long enough; a stop whose reason names only memory or step 0 is not held for it, since it frees no CPU and a stopped job only gets paged out), CPU busy under 0.80 (`cpuBusy`; null means not yet), in count mode a free percentage above 20 (none
  * means not yet; in weight mode the room test below is stricter, since it cannot hold inside the reserve), a step of at least 1, and room: the weights
- * `weigh` gives the running holders plus this one fit its budget, with admission's slack. When no other holder is running, step 0 and room do not
- * apply, but memory still does: in weight mode free memory above the reserve (`weigh`'s `FreeBudget`), or without a free reading a budget above 0.
+ * `weigh` gives the running holders plus this one fit its budget, with admission's slack. When no other holder is running, the minimum stop, the CPU test, step 0 and room do not
+ * apply (the stopped holder would otherwise hold the whole line while load outside the lease keeps the CPU up), but memory still does: in weight mode free memory above the reserve (`weigh`'s `FreeBudget`), or without a free reading a budget above 0.
  * When the group has no record of the lease's (the owner resumed it, or replaced the record with their own) the mark is cleared at once, whatever the
  * load, with no signal and no mutex, and the result is `"cleared"`; the record is checked again right before `cont`, which narrows the window in which
  * an owner's suspend between the decision and the signal is undone. A `cont` that reports the group gone still clears the mark and the record.
@@ -462,22 +464,25 @@ export function resumeOldest(opts, handle, pgid, cont) {
         const busy = cpuBusy(opts, nowMs);
         // The record's own `at` dates the stop (`parseSuspension` refuses one that is not a date); one in the future reads as long enough, like a future-dated mark in `markElapsed`.
         const stoppedAt = Date.parse(held.at);
-        const stoppedLongEnough = stoppedAt > nowMs || nowMs - stoppedAt >= controlOf(opts).minStopMs;
+        // The minimum stop is there to stop CPU flapping; a stop for memory or step 0 frees no CPU and only gives the pager time to push the job out, so it is not held for.
+        const forCpu = /\bCPU\b/.test(held.reason) || !/memory free|step 0/.test(held.reason);
+        const stoppedLongEnough = !forCpu || stoppedAt > nowMs || nowMs - stoppedAt >= controlOf(opts).minStopMs;
         const { live } = scanHolders(opts, HEAVY);
         // A suspended holder whose front end cannot tick does not hold the line: one whose front end is gone is `attempt()`'s to continue, and one that has stopped beating (a stopped shell) stays stopped, as its owner left it.
         // The caller's own holder can tick by definition, whatever its last beat says.
         const [oldest] = live.filter((h) => h.suspended && (h.id === handle.id || (!h.silent && (opts.isAlive ?? pidAlive)(h.pid)))).sort(byAge);
-        if (oldest?.id === handle.id && stoppedLongEnough && busy !== null && busy < RESUME_CPU_BUSY) {
-            const running = live.filter((h) => !h.suspended);
+        const running = live.filter((h) => !h.suspended);
+        // With nothing else running, stopping this holder relieves no leased load (the CPU reading is work outside the lease), and a stopped holder is live: gated tickets are not ready and the count refuses every acquire. So it resumes whatever the CPU and the minimum stop; the memory test below still holds.
+        const alone = running.length === 0;
+        if (oldest?.id === handle.id && (alone || (stoppedLongEnough && busy !== null && busy < RESUME_CPU_BUSY))) {
             // Weighed over the holders summed below only: another suspended holder's weight would otherwise be added back to the free budget without being charged against it.
             const { usable, budget, of, free } = weigh(opts, HEAVY, snap, [...running, oldest]);
-            const alone = running.length === 0;
             const freePct = snap.signals?.freePct;
             const room = alone || running.reduce((sum, h) => sum + of(h), of(oldest)) <= budget * (1 + 1e-12);
             // In weight mode room is the memory test; alone, where room is waived, free memory must still clear the reserve.
             const memory = usable === undefined ? freePct !== undefined && freePct > RESUME_FREE_PCT : !alone || (free ? free.freeBytes > free.reserve : budget > 0);
             if (memory && room && (snap.step > 0 || alone))
-                why = `CPU ${Math.round(busy * 100)}% busy, step ${snap.step}`;
+                why = `CPU ${busy === null ? "unknown" : `${Math.round(busy * 100)}%`} busy, step ${snap.step}`;
         }
     }
     finally {
@@ -788,7 +793,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                 // A relative slack of 1e-12 absorbs the rounding of `usable / ceiling` sums and is far below a byte.
                 const fits = taken + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length + ahead.length === 0 && snap.step > 0);
                 // The gates are machine-wide, so a gated waiter waits for every older gated ticket that could be admitted, however many slots are free:
-                // FIFO holds among gated tickets, and the next gated start's 20 s spacing goes to the highest priority, then the oldest.
+                // FIFO holds among gated tickets, and the next gated start's settle time goes to the highest priority, then the oldest.
                 const behindGated = gated && others.some((t) => t.gated);
                 // No-wedge: with nothing live, the oldest gated ticket is admitted past its gates, except at step 0 (capacity 0 already refuses there; the clause keeps the rule true if a policy ever gives step 0 a slot).
                 const gate = gated ? gateFailures(opts, live, nowMs) : undefined;
