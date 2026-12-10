@@ -306,7 +306,15 @@ export interface LeaseStatus {
 }
 
 /** A waiting ticket as `leaseStatus` reports it. */
-export type WaitingTicket = { seq: number; label: string; gated: boolean; ready?: boolean; priority?: "high"; waitedSec?: number };
+export type WaitingTicket = {
+  seq: number;
+  label: string;
+  gated: boolean;
+  ready?: boolean;
+  priority?: "high";
+  /** Seconds the waiter has waited since its start: the wait its last refused poll recorded plus the ticket's age on the lease clock. Absent on a ticket from a build that records no `waitedMs`. */
+  waitedSec?: number;
+};
 
 /**
  * A holder stays live only while this process's event loop runs its 30 s heartbeat, or while a child PID recorded
@@ -540,18 +548,18 @@ function parseTicket(text: string): Ticket | null {
  * `eligible` while its mtime is within 15 s of the clock; a stale one (its waiter was stopped) is passed over, not reaped,
  * and keeps its `seq` for when the waiter resumes. An entry that is not a regular file this user owns is skipped, as in `scanHolders`.
  */
-function scanTickets(opts: LeaseOptions, cls: LeaseClass, reap = true): (Ticket & { eligible: boolean })[] {
+function scanTickets(opts: LeaseOptions, cls: LeaseClass, reap = true): (Ticket & { eligible: boolean; mtimeMs: number })[] {
   const { isAlive = pidAlive, now = Date.now } = opts;
   const dir = join(opts.dir, cls.waiting);
   const nowMs = now();
-  const found: (Ticket & { eligible: boolean })[] = [];
+  const found: (Ticket & { eligible: boolean; mtimeMs: number })[] = [];
   for (const name of (unlessGone(() => readdirSync(dir)) ?? []).filter((n) => n.endsWith(".json"))) {
     const entry = unlessGone(() => readOwnFile(join(dir, name)));
     if (entry === undefined) continue;
     const t = parseTicket(entry.text);
     if (!t || !isAlive(t.pid)) {
       if (reap) rmSync(join(dir, name), { force: true });
-    } else found.push({ ...t, eligible: isWithinWindow(entry.mtimeMs, nowMs, TICKET_FRESH_MS) });
+    } else found.push({ ...t, eligible: isWithinWindow(entry.mtimeMs, nowMs, TICKET_FRESH_MS), mtimeMs: entry.mtimeMs });
   }
   return found;
 }
@@ -1224,7 +1232,10 @@ function liveOf(opts: LeaseOptions, cls: LeaseClass): HolderInfo[] {
 /** The eligible tickets of `cls` in admission order (high priority first, then `seq`), read without the mutex and without removing any (status deletes nothing); an I/O error reads as none. */
 function waitingOf(opts: LeaseOptions, cls: LeaseClass): Pick<LeaseStatus, "waiting"> {
   try {
-    const waiting = scanTickets(opts, cls, false).filter((t) => t.eligible).sort(byAdmission).map(({ seq, label, gated, ready, priority }) => ({ seq, label, gated, ...(ready !== undefined && { ready }), ...(priority && { priority }) }));
+    const nowMs = (opts.now ?? Date.now)();
+    // `waitedMs` was measured on the lease clock just before the ticket was dated on it, so the age since that write is the time since the poll. Rounded to the millisecond first, so the clock's sub-millisecond noise never drops a second.
+    const waitedSec = (t: { waitedMs?: number; mtimeMs: number }): number | undefined => (t.waitedMs === undefined ? undefined : Math.max(0, Math.floor(Math.round(t.waitedMs + (nowMs - t.mtimeMs)) / 1000)));
+    const waiting = scanTickets(opts, cls, false).filter((t) => t.eligible).sort(byAdmission).map((t) => ({ seq: t.seq, label: t.label, gated: t.gated, ...(t.ready !== undefined && { ready: t.ready }), ...(t.priority && { priority: t.priority }), ...(waitedSec(t) !== undefined && { waitedSec: waitedSec(t)! }) }));
     return waiting.length > 0 ? { waiting } : {};
   } catch {
     return {};

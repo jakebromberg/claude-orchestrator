@@ -112,7 +112,7 @@ function frameLines(v: StatusView): string[] {
   const waiting = v.waiting ?? [];
   out.push("", `WAITING (${waiting.length})`);
   if (waiting.length === 0) out.push("  nothing waiting");
-  else out.push(...table([["#", "SEQ", "PRI", "GATE", "LABEL"], ...waiting.map((t, i) => [String(i + 1), String(t.seq), t.priority ?? "normal", gate(t), oneLine(t.label)])]));
+  else out.push(...table([["#", "SEQ", "PRI", "WAIT", "GATE", "LABEL"], ...waiting.map((t, i) => [String(i + 1), String(t.seq), t.priority ?? "normal", waited(t), gate(t), oneLine(t.label)])]));
   if (v.simulator) out.push(...simulatorLines(v.simulator));
   if (v.unowned) {
     const u = v.unowned;
@@ -128,9 +128,12 @@ function simulatorLines(s: NonNullable<StatusView["simulator"]>): string[] {
   if (s.live.length === 0) out.push("  free");
   else out.push(...table([["PID", "AGE", "COMMAND"], ...s.live.map((h) => [String(h.pid), age(h.ageSec), oneLine(h.command)])]));
   const waiting = s.waiting ?? [];
-  if (waiting.length > 0) out.push("", `SIMULATOR WAITING (${waiting.length})`, ...table([["#", "SEQ", "PRI", "LABEL"], ...waiting.map((t, i) => [String(i + 1), String(t.seq), t.priority ?? "normal", oneLine(t.label)])]));
+  if (waiting.length > 0) out.push("", `SIMULATOR WAITING (${waiting.length})`, ...table([["#", "SEQ", "PRI", "WAIT", "LABEL"], ...waiting.map((t, i) => [String(i + 1), String(t.seq), t.priority ?? "normal", waited(t), oneLine(t.label)])]));
   return out;
 }
+
+/** The wait so far, `?` for a ticket from a build that records none. */
+const waited = (t: { waitedSec?: number }): string => (t.waitedSec === undefined ? "?" : age(t.waitedSec));
 
 /** `ready` is absent on a ticket from a build that predates it, so its gate is unknown rather than blocked. */
 function gate(t: NonNullable<StatusView["waiting"]>[number]): string {

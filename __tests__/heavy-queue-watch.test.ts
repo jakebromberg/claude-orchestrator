@@ -88,11 +88,11 @@ describe("renderQueue", () => {
     const out = lines({ level: "normal", capacity: 1, live: [], waiting: [t], simulator: { capacity: 1, live: [], waiting: [{ ...t, seq: 6 }] } });
     const header = (title: string) => out.findIndex((l) => l.startsWith(title));
     const waiting = out.slice(header("WAITING") + 1, header("WAITING") + 3);
-    expect(waiting[0]).toMatch(/^ {2}#  SEQ  PRI {5}WAIT {2}GATE {5}LABEL$/);
-    expect(waiting[1]!.split(/\s{2,}/).slice(1)).toEqual(["5", "normal", cell, "ungated", "api: gate"]);
+    expect(waiting[0]).toMatch(/^ {2}#  SEQ  PRI {5}WAIT {2,}GATE {5}LABEL$/);
+    expect(waiting[1]!.split(/\s{2,}/).slice(1)).toEqual(["1", "5", "normal", cell, "ungated", "api: gate"]);
     const sim = out.slice(header("SIMULATOR WAITING") + 1, header("SIMULATOR WAITING") + 3);
-    expect(sim[0]).toMatch(/^ {2}#  SEQ  PRI {5}WAIT {2}LABEL$/);
-    expect(sim[1]!.split(/\s{2,}/).slice(1)).toEqual(["6", "normal", cell, "api: gate"]);
+    expect(sim[0]).toMatch(/^ {2}#  SEQ  PRI {5}WAIT {2,}LABEL$/);
+    expect(sim[1]!.split(/\s{2,}/).slice(1)).toEqual(["1", "6", "normal", cell, "api: gate"]);
   });
 
   it("names the memory the lease does not own, with the process's base name", () => {
