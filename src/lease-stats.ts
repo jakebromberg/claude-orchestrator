@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { BLOCKED_REASONS, type BlockedReason } from "./lease-blocked.js";
 import { isOwnDir, readOwnFile } from "./lease-dir.js";
 import { EVENTS_FILE } from "./lease-events.js";
-import type { HolderInfo, LeaseEvent, LeaseStatus, WaitingTicket } from "./lease.js";
+import type { HolderInfo, LeaseEvent, LeaseOptions, LeaseStatus, WaitingTicket } from "./lease.js";
 
 /** An event as `events.jsonl` stores it: the event with the `ts` its sink prefixed. */
 export type StatEvent = LeaseEvent & { ts: string };
@@ -330,6 +330,38 @@ export function computeQueueStats(events: readonly StatEvent[], current: Current
     reaps,
     notCovered: ["killed-waiters", "reaped-holders"],
   };
+}
+
+/** The 24 hour figures `status` and `watch` show: a few of `QueueStats`' own, taken for a window ending when the summary was computed. */
+export interface QueueSummary {
+  since: string;
+  started: number;
+  over60s: number;
+  medianWaitSec: number | null;
+  p90WaitSec: number | null;
+  maxWaitSec: number | null;
+  waitedHours: number;
+  heldHours: number;
+  waitedToHeld: number | null;
+  suspensions: number;
+  timeouts: number;
+  unattributed: number;
+}
+
+export function summaryOf(_stats: QueueStats): QueueSummary {
+  throw new Error("not implemented");
+}
+
+/** Holds a `QueueSummary` for 30 s. */
+export class StatsCache {
+  constructor(
+    _compute: (nowMs: number, opts: LeaseOptions, status: LeaseStatus) => QueueSummary,
+    _clock: () => number = Date.now,
+  ) {}
+
+  get(_opts: LeaseOptions, _status: LeaseStatus): QueueSummary {
+    throw new Error("not implemented");
+  }
 }
 
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;

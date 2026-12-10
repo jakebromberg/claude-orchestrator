@@ -767,6 +767,20 @@ describe("runLeased", () => {
     });
   });
 
+  describe("status's 24 hour summary", () => {
+    it("prints the summary the dependency gives as stats, statsError when it throws, and neither without it (issue #359)", () => {
+      const summary = { since: "2026-12-08T20:00:00.000Z", started: 0, over60s: 0, medianWaitSec: null, p90WaitSec: null, maxWaitSec: null, waitedHours: 0, heldHours: 0, waitedToHeld: null, suspensions: 0, timeouts: 0, unattributed: 0 };
+      expect(runStatus(deps({ queueSummary: () => summary }))).toBe(0);
+      expect(JSON.parse(out.join("")).stats).toEqual(summary);
+      out.length = 0;
+      expect(runStatus(deps({ queueSummary: () => { throw new Error("EIO"); } }))).toBe(0);
+      expect(JSON.parse(out.join(""))).toMatchObject({ statsError: true });
+      out.length = 0;
+      expect(runStatus(deps())).toBe(0);
+      expect(JSON.parse(out.join(""))).not.toHaveProperty("stats");
+    });
+  });
+
   describe("status", () => {
     it("prints level, capacity and live holders as pid/command/ageSec, plus override when set", () => {
       const status = deps({
