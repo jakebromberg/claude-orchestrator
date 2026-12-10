@@ -12,7 +12,7 @@ import { constants } from "node:os";
 import type { PressureSampler } from "./memory-pressure.js";
 import { describeBoundedFailure } from "./bounded-failure.js";
 import { runsOnSimulator } from "./lease-hook.js";
-import type { QueueSummary } from "./lease-stats.js";
+import { StatsCache, summarizeQueue, type QueueSummary } from "./lease-stats.js";
 import { weightFor } from "./lease-weights.js";
 import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT_MS, resumeOldest, SUSPEND_MIN_RUN_MS, suspendNewest, type HolderInfo, type LeaseOptions, type LeasePriority, type LeaseStatus } from "./lease.js";
 import { formatAdmitted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
@@ -177,11 +177,23 @@ export interface StatusView {
 const holderView = (h: HolderInfo): HolderView => ({ pid: h.pid, command: h.command, ageSec: h.ageSec, ...(h.override && { override: true as const }), ...(h.suspended && { suspended: true as const }), ...(h.priority && { priority: h.priority }) });
 
 /** Reads the lease into the shape `status` prints; throws what `leaseOptions` or `leaseStatus` throws. */
-export function statusView(d: Pick<LeaseCliDeps, "leaseStatus" | "unowned">, opts: LeaseOptions): StatusView {
-  const { level, capacity, live, weights, sessions, waiting, simulator } = d.leaseStatus(opts);
+export function statusView(d: Pick<LeaseCliDeps, "leaseStatus" | "unowned" | "queueSummary">, opts: LeaseOptions): StatusView {
+  const status = d.leaseStatus(opts);
+  const { level, capacity, live, weights, sessions, waiting, simulator } = status;
+  const summary = queueSummaryOf(d, opts, status);
   const unowned = d.unowned?.(opts, (sessions?.live ?? []).map((h) => h.pid), live.flatMap((h) => h.childPid ?? (h.expiresAt !== undefined ? h.pid : [])));
   const slot = simulator && { capacity: simulator.capacity, live: simulator.live.map(holderView), ...(simulator.waiting?.length && { waiting: simulator.waiting }) };
-  return { level, capacity, live: live.map(holderView), ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(slot && { simulator: slot }), ...(unowned && { unowned }) };
+  return { level, capacity, live: live.map(holderView), ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(slot && { simulator: slot }), ...(unowned && { unowned }), ...summary };
+}
+
+/** The view's `stats`, or `statsError` when the summary throws (a log problem never fails `status`), or neither with no `queueSummary`. */
+function queueSummaryOf(d: Pick<LeaseCliDeps, "queueSummary">, opts: LeaseOptions, status: LeaseStatus): { stats: QueueSummary } | { statsError: true } | undefined {
+  if (!d.queueSummary) return undefined;
+  try {
+    return { stats: d.queueSummary(opts, status) };
+  } catch {
+    return { statsError: true };
+  }
 }
 
 export function runStatus(d: LeaseCliDeps): number {
@@ -370,10 +382,12 @@ export async function runLeased(args: RunArgs, d: LeaseCliDeps): Promise<number>
  */
 export function cliLeaseDeps(err: (line: string) => void, base: { env?: NodeJS.ProcessEnv; level?: PressureSampler } = {}): LeaseCliDeps {
   const { env = process.env, level } = base;
+  const summaries = new StatsCache((nowMs, opts, status) => summarizeQueue(opts.dir, status, nowMs));
   return {
     leaseOptions: (warn = err) => defaultLeaseOptions(env, { warn, level }),
     acquire: acquireLease,
     leaseStatus,
+    queueSummary: (opts, status) => summaries.get(opts, status),
     unowned: (opts, sessionPids, leasedRoots) => sampleUnowned({ dir: opts.dir, now: opts.now }, sessionPids, leasedRoots),
     ancestors: () => psAncestors(process.ppid, ANCESTOR_DEPTH),
     governor: { every: (fn, ms) => { const t = setInterval(fn, ms); t.unref(); return () => clearInterval(t); } },
