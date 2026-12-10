@@ -43,12 +43,26 @@ export function renderQueue(view, o) {
     const notes = (o.notes ?? []).map((n) => `! ${oneLine(n)}`);
     const body = view instanceof Error ? ["", `status unavailable: ${oneLine(view.message)}`] : frameLines(view);
     const head = `heavy queue  ${time}${view instanceof Error ? "" : headline(view)}`;
-    let lines = [head, ...notes, ...body];
+    const summary = view instanceof Error ? undefined : summaryLine(view, o.timeZone);
+    let lines = [head, ...notes, ...(summary === undefined ? [] : [summary]), ...body];
     if (o.height !== undefined && lines.length > o.height) {
         const keep = Math.max(0, o.height - 1);
         lines = [...lines.slice(0, keep), `… ${lines.length - keep} more lines`];
     }
     return lines.map((l) => l.slice(0, Math.max(1, o.width))).join("\n");
+}
+/** The queue's last 24 hours on one line, with the time they were computed (24 hours after the window's start); the unavailable line for `statsError`, nothing with neither key. */
+function summaryLine(v, timeZone) {
+    if (v.statsError)
+        return "last 24 h  stats unavailable";
+    const s = v.stats;
+    if (!s)
+        return undefined;
+    const dur = (sec) => (sec === null ? "–" : age(sec));
+    const count = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
+    const asOf = new Date(Date.parse(s.since) + 24 * 3600 * 1000).toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit", ...(timeZone && { timeZone }) });
+    const ratio = s.waitedToHeld === null ? "–" : s.waitedToHeld.toFixed(2);
+    return `last 24 h  ${s.started} started  ${s.over60s} waited >60 s  wait median ${dur(s.medianWaitSec)} p90 ${dur(s.p90WaitSec)} max ${dur(s.maxWaitSec)}  waited ${s.waitedHours.toFixed(1)} h / held ${s.heldHours.toFixed(1)} h (${ratio})  ${count(s.suspensions, "suspension")}  ${count(s.timeouts, "timeout")}  (as of ${asOf})`;
 }
 function headline(v) {
     const w = v.weights;

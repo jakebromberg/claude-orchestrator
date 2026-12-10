@@ -35,6 +35,7 @@ export { acquireLease, acquireSessionLease, tryAcquireLease, leaseStatus, defaul
 export { createFileEngineRegistry } from "./engine-registry.js";
 export { jsonlSink, leaseEventSink, EVENTS_FILE } from "./lease-events.js";
 export { readEventWindow, computeQueueStats, formatQueueStats } from "./lease-stats.js";
+export { StatsCache } from "./lease-stats.js";
 export { isHeavyCommand } from "./lease-hook.js";
 export { createMain } from "./create-main.js";
 // YAML config

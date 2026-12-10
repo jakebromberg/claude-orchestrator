@@ -34,27 +34,40 @@ const FAIL_OPEN = "(fail-open)";
 const TS_AT = 7;
 const TS_LENGTH = 24;
 const EMPTY_WINDOW = { events: [], logFrom: null, skippedLines: 0 };
+const isMissing = (err) => err?.code === "ENOENT";
 /**
  * The events of `dir`'s log at or after `sinceMs`, oldest first. Read-only and lock-free: the directory must pass
  * `isOwnDir`, each file is read through `readOwnFile` (so a symlink, FIFO or foreign file reads as absent and nothing
  * blocks), a missing file reads as empty, and a line is parsed only when its `ts` prefix is in the window. A rotation
  * between the two reads leaves both names on one file; the later read, the rotated name, is kept so each event counts once.
+ * With `deps.strict`, only a missing directory or file reads as empty, and one that exists but is refused or fails to read throws.
  */
 export function readEventWindow(dir, sinceMs, deps = {}) {
     const read = deps.readOwnFile ?? readOwnFile;
+    const unreadable = (err) => {
+        if (deps.strict && !isMissing(err))
+            throw err;
+        return undefined;
+    };
+    let st;
     try {
-        if (!isOwnDir(lstatSync(dir)))
-            return EMPTY_WINDOW;
+        st = lstatSync(dir);
     }
-    catch {
+    catch (err) {
+        unreadable(err);
+        return EMPTY_WINDOW;
+    }
+    if (!isOwnDir(st)) {
+        unreadable(new Error(`${dir} is not a directory this user owns`));
         return EMPTY_WINDOW;
     }
     const file = (name) => {
+        const path = join(dir, name);
         try {
-            return read(join(dir, name));
+            return read(path) ?? unreadable(new Error(`${path} is not a regular file this user owns`));
         }
-        catch {
-            return undefined;
+        catch (err) {
+            return unreadable(err);
         }
     };
     const current = file(EVENTS_FILE);
@@ -264,6 +277,66 @@ export function computeQueueStats(events, current, sinceMs, nowMs, log = { logFr
         reaps,
         notCovered: ["killed-waiters", "reaped-holders"],
     };
+}
+/** The summary's window: the last 24 hours. */
+const SUMMARY_WINDOW_MS = DAY;
+/** How long a computed summary is served before the log is read again. */
+export const STATS_CACHE_MS = 30_000;
+/** The 24 hour figures of `stats`, for the view; the window's start is `since`, and the summary was computed 24 hours after it. */
+export function summaryOf(stats) {
+    const { all } = stats.waits;
+    return {
+        since: stats.window.since,
+        started: stats.started,
+        over60s: all.over60s,
+        medianWaitSec: all.medianSec,
+        p90WaitSec: all.p90Sec,
+        maxWaitSec: all.maxSec,
+        waitedHours: stats.hours.waited,
+        heldHours: stats.hours.held,
+        waitedToHeld: stats.hours.waitedToHeld,
+        suspensions: stats.suspensions.events,
+        timeouts: stats.timeouts.total,
+        unattributed: stats.unattributed,
+    };
+}
+/**
+ * The summary of the last 24 hours ending at `nowMs`, from the log under `dir` and the live queue in `status`. Read-only; a
+ * missing log is an empty window, and a log that exists but cannot be read throws (the strict read), so `status` reports
+ * `statsError` instead of an idle queue.
+ */
+export function summarizeQueue(dir, status, nowMs, deps = {}) {
+    const sinceMs = nowMs - SUMMARY_WINDOW_MS;
+    const window = readEventWindow(dir, sinceMs, { ...deps, strict: true });
+    return summaryOf(computeQueueStats(window.events, currentQueue(status), sinceMs, nowMs, window));
+}
+/**
+ * Serves one `QueueSummary` for 30 s: the first call after that recomputes whether or not the log changed, so the 24 hour
+ * window keeps moving over an idle log and the log is never read more often. A failed compute is held for the same 30 s and
+ * rethrown, so a broken log is not re-read at every frame. `status` and `watch` call it through `LeaseCliDeps.queueSummary`.
+ */
+export class StatsCache {
+    compute;
+    clock;
+    held;
+    constructor(compute, clock = Date.now) {
+        this.compute = compute;
+        this.clock = clock;
+    }
+    get(opts, status) {
+        const now = this.clock();
+        if (!this.held || now - this.held.at >= STATS_CACHE_MS) {
+            try {
+                this.held = { at: now, summary: this.compute(now, opts, status) };
+            }
+            catch (error) {
+                this.held = { at: now, error };
+            }
+        }
+        if ("error" in this.held)
+            throw this.held.error;
+        return this.held.summary;
+    }
 }
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const dash = "–";

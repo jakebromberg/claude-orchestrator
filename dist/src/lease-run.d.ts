@@ -7,6 +7,7 @@
  * interaction through `LeaseCliDeps`; `cliLeaseDeps` wires real I/O.
  */
 import type { PressureSampler } from "./memory-pressure.js";
+import { type QueueSummary } from "./lease-stats.js";
 import { acquireLease, type LeaseOptions, type LeasePriority, type LeaseStatus } from "./lease.js";
 import { type UnownedMemory } from "./unowned-memory.js";
 /** Exactly one of `argv` (spawned directly) and `shell` (run under `/bin/sh -c`) is set. */
@@ -45,6 +46,8 @@ export interface LeaseCliDeps {
     leaseOptions(warn?: (line: string) => void): LeaseOptions;
     acquire: typeof acquireLease;
     leaseStatus(opts: LeaseOptions): LeaseStatus;
+    /** The 24 hour summary `status` and `watch` show; absent, they show none. A throw is reported as `statsError`. */
+    queueSummary?(opts: LeaseOptions, status: LeaseStatus): QueueSummary;
     /** The memory the lease does not own, given the live session holders' pids and the heavy holders' owned roots (child pid, or a hook holder's session pid); absent or `undefined`, `status` omits it. */
     unowned?(opts: LeaseOptions, sessionPids: number[], leasedRoots: number[]): UnownedMemory | undefined;
     /** PIDs of this process's ancestors, nearest first; `[]` when they cannot be read. */
@@ -93,9 +96,13 @@ export interface StatusView {
         waiting?: NonNullable<LeaseStatus["waiting"]>;
     };
     unowned?: UnownedMemory;
+    /** The last 24 hours' summary; absent with no `queueSummary` dependency. */
+    stats?: QueueSummary;
+    /** Set instead of `stats` when the summary could not be read. */
+    statsError?: true;
 }
 /** Reads the lease into the shape `status` prints; throws what `leaseOptions` or `leaseStatus` throws. */
-export declare function statusView(d: Pick<LeaseCliDeps, "leaseStatus" | "unowned">, opts: LeaseOptions): StatusView;
+export declare function statusView(d: Pick<LeaseCliDeps, "leaseStatus" | "unowned" | "queueSummary">, opts: LeaseOptions): StatusView;
 export declare function runStatus(d: LeaseCliDeps): number;
 /** Waits for a slot, runs the command with it held, and returns the exit code to pass through. */
 export declare function runLeased(args: RunArgs, d: LeaseCliDeps): Promise<number>;

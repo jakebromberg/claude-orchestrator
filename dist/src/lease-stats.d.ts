@@ -1,5 +1,5 @@
 import { type BlockedReason } from "./lease-blocked.js";
-import type { HolderInfo, LeaseEvent, LeaseStatus, WaitingTicket } from "./lease.js";
+import type { HolderInfo, LeaseEvent, LeaseOptions, LeaseStatus, WaitingTicket } from "./lease.js";
 /** An event as `events.jsonl` stores it: the event with the `ts` its sink prefixed. */
 export type StatEvent = LeaseEvent & {
     ts: string;
@@ -10,13 +10,19 @@ export interface EventWindow {
     logFrom: string | null;
     skippedLines: number;
 }
-/** Injectable for tests: the one reader of a lease-directory file. */
+/** How the log is read: the one reader of a lease-directory file (injectable for tests), and whether a log that cannot be read throws. */
 export interface EventReadDeps {
     readOwnFile?: (path: string) => {
         text: string;
         mtimeMs: number;
         ino: number;
     } | undefined;
+    /**
+     * Off (the `stats` contract): a directory or file that cannot be read reads as empty. On: only a missing directory or
+     * file reads as empty, and one that exists but cannot be read (refused by `isOwnDir` or `readOwnFile`, or failing with an
+     * I/O error) throws, so the 24 hour summary shows a broken log as unavailable instead of as an idle queue.
+     */
+    strict?: boolean;
 }
 /** What `heavy-queue stats` reports for waits: counts and nearest-rank percentiles of the waits of jobs started. */
 export interface WaitStats {
@@ -106,6 +112,7 @@ export declare const REASON_NAMES: Record<BlockedReason, string>;
  * `isOwnDir`, each file is read through `readOwnFile` (so a symlink, FIFO or foreign file reads as absent and nothing
  * blocks), a missing file reads as empty, and a line is parsed only when its `ts` prefix is in the window. A rotation
  * between the two reads leaves both names on one file; the later read, the rotated name, is kept so each event counts once.
+ * With `deps.strict`, only a missing directory or file reads as empty, and one that exists but is refused or fails to read throws.
  */
 export declare function readEventWindow(dir: string, sinceMs: number, deps?: EventReadDeps): EventWindow;
 /**
@@ -117,6 +124,43 @@ export declare function computeQueueStats(events: readonly StatEvent[], current:
     logFrom: string | null;
     skippedLines: number;
 }): QueueStats;
+/** The 24 hour figures `status` and `watch` show: a few of `QueueStats`' own, taken for a window ending when the summary was computed. */
+export interface QueueSummary {
+    since: string;
+    started: number;
+    over60s: number;
+    medianWaitSec: number | null;
+    p90WaitSec: number | null;
+    maxWaitSec: number | null;
+    waitedHours: number;
+    heldHours: number;
+    waitedToHeld: number | null;
+    suspensions: number;
+    timeouts: number;
+    unattributed: number;
+}
+/** How long a computed summary is served before the log is read again. */
+export declare const STATS_CACHE_MS = 30000;
+/** The 24 hour figures of `stats`, for the view; the window's start is `since`, and the summary was computed 24 hours after it. */
+export declare function summaryOf(stats: QueueStats): QueueSummary;
+/**
+ * The summary of the last 24 hours ending at `nowMs`, from the log under `dir` and the live queue in `status`. Read-only; a
+ * missing log is an empty window, and a log that exists but cannot be read throws (the strict read), so `status` reports
+ * `statsError` instead of an idle queue.
+ */
+export declare function summarizeQueue(dir: string, status: LeaseStatus, nowMs: number, deps?: Pick<EventReadDeps, "readOwnFile">): QueueSummary;
+/**
+ * Serves one `QueueSummary` for 30 s: the first call after that recomputes whether or not the log changed, so the 24 hour
+ * window keeps moving over an idle log and the log is never read more often. A failed compute is held for the same 30 s and
+ * rethrown, so a broken log is not re-read at every frame. `status` and `watch` call it through `LeaseCliDeps.queueSummary`.
+ */
+export declare class StatsCache {
+    private readonly compute;
+    private readonly clock;
+    private held;
+    constructor(compute: (nowMs: number, opts: LeaseOptions, status: LeaseStatus) => QueueSummary, clock?: () => number);
+    get(opts: LeaseOptions, status: LeaseStatus): QueueSummary;
+}
 /** The text of `heavy-queue stats`: the tables of the README's example, with times in `timeZone` (default: the machine's). */
 export declare function formatQueueStats(stats: QueueStats, opts?: {
     timeZone?: string;

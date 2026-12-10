@@ -10,6 +10,7 @@ import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import { describeBoundedFailure } from "./bounded-failure.js";
 import { runsOnSimulator } from "./lease-hook.js";
+import { StatsCache, summarizeQueue } from "./lease-stats.js";
 import { weightFor } from "./lease-weights.js";
 import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT_MS, resumeOldest, SUSPEND_MIN_RUN_MS, suspendNewest } from "./lease.js";
 import { formatAdmitted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
@@ -105,10 +106,23 @@ function ancestorHookSlot(opts, d) {
 const holderView = (h) => ({ pid: h.pid, command: h.command, ageSec: h.ageSec, ...(h.override && { override: true }), ...(h.suspended && { suspended: true }), ...(h.priority && { priority: h.priority }) });
 /** Reads the lease into the shape `status` prints; throws what `leaseOptions` or `leaseStatus` throws. */
 export function statusView(d, opts) {
-    const { level, capacity, live, weights, sessions, waiting, simulator } = d.leaseStatus(opts);
+    const status = d.leaseStatus(opts);
+    const { level, capacity, live, weights, sessions, waiting, simulator } = status;
+    const summary = queueSummaryOf(d, opts, status);
     const unowned = d.unowned?.(opts, (sessions?.live ?? []).map((h) => h.pid), live.flatMap((h) => h.childPid ?? (h.expiresAt !== undefined ? h.pid : [])));
     const slot = simulator && { capacity: simulator.capacity, live: simulator.live.map(holderView), ...(simulator.waiting?.length && { waiting: simulator.waiting }) };
-    return { level, capacity, live: live.map(holderView), ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(slot && { simulator: slot }), ...(unowned && { unowned }) };
+    return { level, capacity, live: live.map(holderView), ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(slot && { simulator: slot }), ...(unowned && { unowned }), ...summary };
+}
+/** The view's `stats`, or `statsError` when the summary throws (a log problem never fails `status`), or neither with no `queueSummary`. */
+function queueSummaryOf(d, opts, status) {
+    if (!d.queueSummary)
+        return undefined;
+    try {
+        return { stats: d.queueSummary(opts, status) };
+    }
+    catch {
+        return { statsError: true };
+    }
 }
 export function runStatus(d) {
     const opts = optionsOrReport(d);
@@ -312,10 +326,12 @@ export async function runLeased(args, d) {
  */
 export function cliLeaseDeps(err, base = {}) {
     const { env = process.env, level } = base;
+    const summaries = new StatsCache((nowMs, opts, status) => summarizeQueue(opts.dir, status, nowMs));
     return {
         leaseOptions: (warn = err) => defaultLeaseOptions(env, { warn, level }),
         acquire: acquireLease,
         leaseStatus,
+        queueSummary: (opts, status) => summaries.get(opts, status),
         unowned: (opts, sessionPids, leasedRoots) => sampleUnowned({ dir: opts.dir, now: opts.now }, sessionPids, leasedRoots),
         ancestors: () => psAncestors(process.ppid, ANCESTOR_DEPTH),
         governor: { every: (fn, ms) => { const t = setInterval(fn, ms); t.unref(); return () => clearInterval(t); } },
