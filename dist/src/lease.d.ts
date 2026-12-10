@@ -262,6 +262,8 @@ export type WaitingTicket = {
     gated: boolean;
     ready?: boolean;
     priority?: "high";
+    /** Seconds the waiter has waited since its start: the wait its last refused poll recorded plus the ticket's age on the lease clock. Absent on a ticket from a build that records no `waitedMs`. */
+    waitedSec?: number;
 };
 /**
  * A holder stays live only while this process's event loop runs its 30 s heartbeat, or while a child PID recorded
