@@ -46,6 +46,90 @@ describe("resolveWeight", () => {
   it("resolves 1 GiB as 1073741824", () => expect(resolveWeight("git push", "/w", [push], git(down, down))).toBe(1073741824));
 });
 
+describe("resolveWeight with a leading cd", () => {
+  /** A lookup answering per directory: `dirs[d]` is `[toplevel, origin]`; an unlisted directory fails. */
+  const byDir = (dirs: Record<string, [toplevel: string, origin: string]>): GitLookup => ({
+    toplevel: (d) => { const hit = dirs[d]; if (!hit) throw down; return hit[0]; },
+    origin: (d) => { const hit = dirs[d]; if (!hit) throw down; return hit[1]; },
+  });
+  const here = "git@github.com:acme/here.git";
+  const there = "git@github.com:acme/there.git";
+  const dirs = byDir({ "/w": ["/w", here], "/wt": ["/wt", there], "/w/sub": ["/w/sub", there], "/home/me/x": ["/home/me/x", there], "/w/with space": ["/w/with space", there] });
+  const table: WeightRule[] = [{ pattern: "npm test", repo: "acme/there", gb: 8 }, { pattern: "npm test", repo: "acme/here", gb: 5 }, { pattern: "npm test", gb: 2 }];
+  const home = "/home/me";
+
+  // [name, command, expected GiB]: the cwd is /w (repo acme/here) and the table keys 8 GiB to acme/there, 5 to acme/here, 2 to neither.
+  it.each<[string, string, number]>([
+    ["an unquoted absolute directory", "cd /wt && npm test", 8],
+    ["a double-quoted directory with a space", 'cd "/w/with space" && npm test', 8],
+    ["a single-quoted directory with a space", "cd '/w/with space' && npm test", 8],
+    ["a relative directory, resolved against the cwd", "cd sub && npm test", 8],
+    ["a dot-dot relative directory", "cd ../wt && npm test", 8],
+    ["~/x, expanded from the home argument", "cd ~/x && npm test", 8],
+    ["a semicolon separator", "cd /wt; npm test", 8],
+    ["no space before the separator", "cd /wt&& npm test", 8],
+    ["leading whitespace", "  cd /wt && npm test", 8],
+    ["a directory that is the cwd's own repo", "cd /w && npm test", 5],
+    ["a directory git does not know falls to the repo-less rule", "cd /nowhere && npm test", 2],
+    ["no cd, so the cwd's repo", "npm test", 5],
+    ["a cd later in the command", "echo go && cd /wt && npm test", 5],
+    ["a cd inside a subshell is not leading", "(cd /wt && npm test)", 5],
+    ["cd -", "cd - && npm test", 5],
+    ["a bare cd", "cd && npm test", 5],
+    ["cd -- <dir>", "cd -- /wt && npm test", 5],
+    ["cd -P <dir>", "cd -P /wt && npm test", 5],
+    ["a variable", "cd $WT && npm test", 5],
+    ["a variable in double quotes", 'cd "$WT" && npm test', 5],
+    ["a glob", "cd /w* && npm test", 5],
+    ["a backslash-escaped space", "cd /w/with\\ space && npm test", 5],
+    ["a newline instead of the separator", "cd /wt\nnpm test", 5],
+    ["|| instead of &&", "cd /wt || npm test", 5],
+    ["a pipe instead of &&", "cd /wt | npm test", 5],
+    ["~user", "cd ~other/x && npm test", 5],
+    ["a quoted ~, which the shell does not expand: a relative directory git does not know", 'cd "~/x" && npm test', 2],
+  ])("%s", (_name, command, gib) => {
+    expect(resolveWeight(command, "/w", table, dirs, home)).toBe(gib * GIB);
+  });
+
+  it("falls back to the cwd for a cd with nothing after it", () => {
+    expect(resolveWeight("cd /wt &&", "/w", [{ pattern: "cd", repo: "acme/here", gb: 7 }], dirs)).toBe(7 * GIB);
+  });
+
+  it("falls back to the cwd for ~ when no home is given", () => {
+    expect(resolveWeight("cd ~/x && npm test", "/w", table, dirs)).toBe(5 * GIB);
+  });
+
+  it("matches the cd target's origin and not the cwd's", () => {
+    expect(resolveWeight("cd /wt && npm test", "/w", [{ pattern: "npm test", repo: "acme/there", gb: 8 }], dirs)).toBe(8 * GIB);
+    expect(resolveWeight("cd /wt && npm test", "/w", [{ pattern: "npm test", repo: "acme/here", gb: 8 }], dirs)).toBeUndefined();
+  });
+
+  it("matches the cwd's origin and not the cd target's when there is no cd", () => {
+    expect(resolveWeight("npm test", "/w", [{ pattern: "npm test", repo: "acme/here", gb: 8 }], dirs)).toBe(8 * GIB);
+    expect(resolveWeight("npm test", "/wt", [{ pattern: "npm test", repo: "acme/here", gb: 8 }], dirs)).toBeUndefined();
+  });
+
+  it("matches an absolute-path repo rule against the cd target's toplevel", () => {
+    expect(resolveWeight("cd /wt && npm test", "/w", [{ pattern: "npm test", repo: "/wt", gb: 8 }], dirs)).toBe(8 * GIB);
+    expect(resolveWeight("cd /wt && npm test", "/w", [{ pattern: "npm test", repo: "/w", gb: 8 }], dirs)).toBeUndefined();
+  });
+
+  it("matches an anchored pattern against the text after the cd clause", () => {
+    expect(resolveWeight("cd /wt && scripts/ci", "/w", [{ pattern: "^scripts/ci", gb: 6 }], dirs)).toBe(6 * GIB);
+    expect(resolveWeight("cd /wt;   scripts/ci --fast  ", "/w", [{ pattern: "^scripts/ci", gb: 6 }], dirs)).toBe(6 * GIB);
+  });
+
+  it("still matches a pattern that spans the cd clause, against the whole command", () => {
+    expect(resolveWeight("cd /wt && scripts/ci", "/w", [{ pattern: "^cd /wt && scripts", gb: 6 }], dirs)).toBe(6 * GIB);
+  });
+
+  it("does not match an anchored pattern past a cd that is not leading, or when there is no cd", () => {
+    expect(resolveWeight("scripts/ci", "/w", [{ pattern: "^scripts/ci", gb: 6 }], dirs)).toBe(6 * GIB);
+    expect(resolveWeight("echo && cd /wt && scripts/ci", "/w", [{ pattern: "^scripts/ci", gb: 6 }], dirs)).toBeUndefined();
+    expect(resolveWeight("cd - && scripts/ci", "/w", [{ pattern: "^scripts/ci", gb: 6 }], dirs)).toBeUndefined();
+  });
+});
+
 describe("loadWeightTable", () => {
   let tmp: string;
   let warnings: string[];

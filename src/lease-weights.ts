@@ -74,7 +74,7 @@ export function loadWeightTable(env: NodeJS.ProcessEnv, warn: (line: string) => 
 }
 
 /** Bytes for the first rule matching `command` (and `cwd`'s repo, when keyed); `undefined` when none does. */
-export function resolveWeight(command: string, cwd: string, table: WeightRule[], lookup: GitLookup = realGit): number | undefined {
+export function resolveWeight(command: string, cwd: string, table: WeightRule[], lookup: GitLookup = realGit, _home?: string): number | undefined {
   const known = (get: () => string): string | undefined => {
     try {
       return get() || undefined;

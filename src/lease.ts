@@ -179,6 +179,8 @@ export interface LeaseOptions {
   sessionSlots?: number;
   /** The percentage of the machine's memory the heavy class leaves unbudgeted (`CO_LEASE_RESERVE_PCT`, default 25). */
   reservePct?: number;
+  /** Stub: not read by `weigh()` yet. */
+  unmatchedBytes?: number;
   isAlive?(pid: number): boolean;
   /**
    * Wall-clock epoch milliseconds (default `Date.now`). It dates heartbeats, which are compared with mtimes the kernel

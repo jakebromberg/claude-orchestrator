@@ -77,6 +77,7 @@ export {
   readMemorySignals,
   sessionCapacity,
   reservePctFromEnv,
+  unmatchedBytesFromEnv,
   sessionSlotsFromEnv,
   stopAtCritical,
   usableBytes,

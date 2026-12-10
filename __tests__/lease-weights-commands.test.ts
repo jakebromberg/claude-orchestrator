@@ -42,6 +42,27 @@ describe("weightForCommands", () => {
     expect(git.calls).toEqual(["toplevel:/work", "origin:/work"]);
   });
 
+  it("makes one lookup per fact for the cd target of several commands, and none for the cwd (issue #347)", () => {
+    plantTable([{ pattern: "^a", repo: "/nowhere", gb: 1 }, { pattern: "^b", repo: "acme/other", gb: 1 }, { pattern: "^c", repo: "acme/app", gb: 3 }]);
+    const git = counting();
+    expect(weightForCommands(["cd /wt && a", "cd /wt && b", "cd /wt && c", "cd /wt; c"], "/work", env, () => {}, git)).toBe(3 * GB);
+    expect(git.calls).toEqual(["toplevel:/wt", "origin:/wt"]);
+  });
+
+  it("asks about the cwd and the cd target once each when commands mix both (issue #347)", () => {
+    plantTable([{ pattern: "^x", repo: "acme/app", gb: 3 }]);
+    const git = counting();
+    expect(weightForCommands(["x", "cd /wt && x", "x", "cd /wt && x"], "/work", env, () => {}, git)).toBe(3 * GB);
+    expect(git.calls).toEqual(["origin:/work", "origin:/wt"]);
+  });
+
+  it("expands a ~ target from env.HOME (issue #347)", () => {
+    plantTable([{ pattern: "^x", repo: "acme/app", gb: 3 }]);
+    const git = counting();
+    expect(weightForCommands(["cd ~/wt && x"], "/work", { ...env, HOME: "/home/me" }, () => {}, git)).toBe(3 * GB);
+    expect(git.calls).toEqual(["origin:/home/me/wt"]);
+  });
+
   it("memoizes per directory: each gets its own answer and one call", () => {
     const git = counting({ "/dir1": "/one", "/dir2": "/two" });
     const memo = memoizedGit(git);

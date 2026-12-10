@@ -12,6 +12,7 @@ import {
   readMemoryPressure,
   readMemorySignals,
   reservePctFromEnv,
+  unmatchedBytesFromEnv,
   resetMemsizeCache,
   sessionCapacity,
   stopAtCritical,
@@ -160,6 +161,35 @@ describe("the memory reserve", () => {
     [100, 33, 67],
   ])("leaves %i bytes with a %i%% reserve as %i usable", (memsize, pct, usable) => {
     expect(usableBytes(memsize, pct)).toBe(usable);
+  });
+});
+
+describe("the unmatched weight", () => {
+  const GIB = 2 ** 30;
+  it.each<[env: Record<string, string>, bytes: number, warned: boolean]>([
+    [{}, 4 * GIB, false],
+    [{ CO_LEASE_UNMATCHED_GB: "4" }, 4 * GIB, false],
+    [{ CO_LEASE_UNMATCHED_GB: "2" }, 2 * GIB, false],
+    [{ CO_LEASE_UNMATCHED_GB: "1.5" }, 1.5 * GIB, false],
+    [{ CO_LEASE_UNMATCHED_GB: " 3 " }, 3 * GIB, false],
+    [{ CO_LEASE_UNMATCHED_GB: "0.25" }, 0.25 * GIB, false],
+    [{ CO_LEASE_UNMATCHED_GB: "0" }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "0.0" }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "-1" }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "abc" }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "" }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "  " }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "0x10" }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "1e3" }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "Infinity" }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "1." }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: ".5" }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "4 GB" }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "9".repeat(400) }, 4 * GIB, true],
+  ])("reads CO_LEASE_UNMATCHED_GB from %j as %i bytes (issue #347)", (env, bytes, warned) => {
+    const warn = vi.fn();
+    expect(unmatchedBytesFromEnv(env, warn)).toBe(bytes);
+    expect(warn).toHaveBeenCalledTimes(warned ? 1 : 0);
   });
 });
 
