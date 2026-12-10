@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createServer, type Server } from "node:net";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -159,6 +159,28 @@ describe("readLeaseRecord and readRegularFile", () => {
 });
 
 // Opening a UNIX socket fails (ENXIO on Linux, EOPNOTSUPP on macOS): that is a refusal, not an I/O error.
+describe("readOwnFile", () => {
+  let tmp: string;
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), "lease-dir-ino-"));
+  });
+  afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+  it("returns the file's text, mtime and inode number (issue #358)", () => {
+    const path = join(tmp, "rec.json");
+    writeFileSync(path, "hello");
+    expect(readOwnFile(path)).toEqual({ text: "hello", mtimeMs: statSync(path).mtimeMs, ino: statSync(path).ino });
+  });
+
+  it("gives two names of one file the same inode number and two files different ones", () => {
+    writeFileSync(join(tmp, "a"), "x");
+    writeFileSync(join(tmp, "b"), "x");
+    renameSync(join(tmp, "a"), join(tmp, "c"));
+    expect(readOwnFile(join(tmp, "c"))!.ino).toBe(statSync(join(tmp, "c")).ino);
+    expect(readOwnFile(join(tmp, "c"))!.ino).not.toBe(readOwnFile(join(tmp, "b"))!.ino);
+  });
+});
+
 describe("a UNIX socket entry", () => {
   let tmp: string;
   let server: Server | undefined;

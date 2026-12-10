@@ -86,11 +86,11 @@ export function appendOwnLine(path: string, line: string): boolean {
  * symlink, FIFO, directory, foreign file). Never blocks. A missing file or any other I/O error throws, for a caller that
  * tells them apart (the lease's holder and ticket scans).
  */
-export function readOwnFile(path: string): { text: string; mtimeMs: number } | undefined {
+export function readOwnFile(path: string): { text: string; mtimeMs: number; ino: number } | undefined {
   const own = openOwnFile(path, constants.O_RDONLY);
   if (!own) return undefined;
   try {
-    return { text: readFileSync(own.fd, "utf-8"), mtimeMs: own.st.mtimeMs };
+    return { text: readFileSync(own.fd, "utf-8"), mtimeMs: own.st.mtimeMs, ino: 0 };
   } finally {
     closeSync(own.fd);
   }

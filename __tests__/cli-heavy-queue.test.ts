@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -13,6 +13,13 @@ const FRONT_END = { gated: true, background: true, suspendable: true, uncapped: 
 describe("parseHeavyQueueArgs", () => {
   it.each<[string, string[], unknown]>([
     ["status", ["status"], { kind: "status" }],
+    ["stats, defaulting to 24 h", ["stats"], { kind: "stats", sinceMs: 24 * 3_600_000, json: false }],
+    ["stats --json", ["stats", "--json"], { kind: "stats", sinceMs: 24 * 3_600_000, json: true }],
+    ["stats --since in minutes", ["stats", "--since", "90m"], { kind: "stats", sinceMs: 90 * 60_000, json: false }],
+    ["stats --since 1m, the shortest", ["stats", "--since", "1m"], { kind: "stats", sinceMs: 60_000, json: false }],
+    ["stats --since in hours, then --json", ["stats", "--since", "6h", "--json"], { kind: "stats", sinceMs: 6 * 3_600_000, json: true }],
+    ["stats --json, then --since in days", ["stats", "--json", "--since", "7d"], { kind: "stats", sinceMs: 7 * 86_400_000, json: true }],
+    ["stats --since 90d, the longest", ["stats", "--since", "90d"], { kind: "stats", sinceMs: 90 * 86_400_000, json: false }],
     ["--label, then --shell", ["run", "--label", "s: lint", "--shell", "npm run lint && npm test"], { kind: "run", label: "s: lint", jobLabel: "s: lint", shell: "npm run lint && npm test", ...FRONT_END }],
     ["--label, then -- argv", ["run", "--label", "s: t", "--", "npm", "test"], { kind: "run", label: "s: t", jobLabel: "s: t", argv: ["npm", "test"], ...FRONT_END }],
     ["--no-suspend after the label", ["run", "--label", "x", "--no-suspend", "--", "make"], { kind: "run", label: "x", jobLabel: "x", argv: ["make"], noSuspend: true, ...FRONT_END }],
@@ -45,6 +52,18 @@ describe("parseHeavyQueueArgs", () => {
     ["a repeated --label", ["run", "--label", "a", "--label", "b", "--", "make"]],
     ["a repeated --no-suspend", ["run", "--no-suspend", "--no-suspend", "--", "make"]],
     ["an unknown flag", ["run", "--max-wait", "5", "--", "make"]],
+    ["stats --since 0m", ["stats", "--since", "0m"]],
+    ["stats --since 0h", ["stats", "--since", "0h"]],
+    ["stats --since 91d", ["stats", "--since", "91d"]],
+    ["stats --since 2161h, past 90 days", ["stats", "--since", "2161h"]],
+    ["stats --since with no unit", ["stats", "--since", "24"]],
+    ["stats --since with a word", ["stats", "--since", "soon"]],
+    ["stats --since with a fraction", ["stats", "--since", "1.5h"]],
+    ["stats --since with a sign", ["stats", "--since", "-1h"]],
+    ["stats --since with no value", ["stats", "--since"]],
+    ["a repeated stats --since", ["stats", "--since", "1h", "--since", "2h"]],
+    ["a repeated stats --json", ["stats", "--json", "--json"]],
+    ["an extra stats argument", ["stats", "now"]],
   ])("rejects %s", (_name, argv) => {
     expect(parseHeavyQueueArgs(argv)).toBeUndefined();
   });
@@ -309,6 +328,70 @@ describe("runHeavyQueue", () => {
       expect(record).toMatchObject({ label: "app: ui" });
       expect(jobEvents("acquire", "simulator")).toEqual([expect.objectContaining({ label: "app: ui", priority: "normal" })]);
       expect(jobEvents("release", "simulator")).toEqual([expect.objectContaining({ label: "app: ui", priority: "normal" })]);
+    });
+  });
+
+  describe("stats", () => {
+    const planted = (): void => {
+      mkdirSync(lease.dir, { mode: 0o700 });
+      const ts = (agoMs: number): string => new Date(lease.clock.now() - agoMs).toISOString();
+      const lines = [
+        { ts: ts(3_600_000), type: "acquire", id: "a", waitedMs: 5000, level: "normal", step: 4, live: 0, capacity: 1, priority: "normal", label: "api: build" },
+        { ts: ts(1_800_000), type: "release", id: "a", heldMs: 600_000, priority: "normal", label: "api: build" },
+        { ts: ts(30 * 3_600_000), type: "acquire", id: "old", waitedMs: 0, level: "normal", step: 4, live: 0, capacity: 1, priority: "normal" },
+      ];
+      writeFileSync(join(lease.dir, "events.jsonl"), lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+    };
+
+    it("prints the figures as JSON over the last 24 hours with --json, and exits 0 (issue #358)", async () => {
+      planted();
+      expect(await runHeavyQueue(["stats", "--json"], deps())).toBe(0);
+      const s = JSON.parse(out.join(""));
+      expect(s.window).toMatchObject({ since: new Date(lease.clock.now() - 86_400_000).toISOString(), until: new Date(lease.clock.now()).toISOString(), skippedLines: 0 });
+      expect(s).toMatchObject({ started: 1, waits: { all: { started: 1, medianSec: 5 } }, hours: { held: 0.17 } });
+      expect(s.owners).toEqual([expect.objectContaining({ owner: "api", jobs: 1 })]);
+    });
+
+    it("reads --since as the window's start", async () => {
+      planted();
+      expect(await runHeavyQueue(["stats", "--json", "--since", "45m"], deps())).toBe(0);
+      const s = JSON.parse(out.join(""));
+      expect(s.window.since).toBe(new Date(lease.clock.now() - 45 * 60_000).toISOString());
+      expect(s.started).toBe(0);
+    });
+
+    it("prints the tables without --json", async () => {
+      planted();
+      expect(await runHeavyQueue(["stats"], deps())).toBe(0);
+      expect(out.join("")).toMatch(/^heavy queue stats {2}last 24 h {2}/);
+      expect(out.join("")).toMatch(/^WAITS \(jobs started in the window\)$/m);
+      expect(out.join("")).toMatch(/^SUSPENSIONS {2}0 \(0 jobs\)$/m);
+    });
+
+    it("writes nothing: no directory for a missing lease, and no record beside the log for a present one", async () => {
+      expect(await runHeavyQueue(["stats", "--json"], deps())).toBe(0);
+      expect(JSON.parse(out.join("")).started).toBe(0);
+      expect(existsSync(lease.dir)).toBe(false);
+      planted();
+      expect(await runHeavyQueue(["stats"], deps())).toBe(0);
+      expect(readdirSync(lease.dir)).toEqual(["events.jsonl"]);
+    });
+
+    it("counts a live holder and a waiting ticket from the lease's own status", async () => {
+      planted();
+      plantHolder(lease, "h", { pid: 4242, command: "make", label: "app: gate" });
+      lease.alive.add(4242);
+      plantTicket(lease, "w", 3, { label: "cmd", gated: true, ready: false, waitedMs: 10_000 }, { ageMs: 2_000 });
+      expect(await runHeavyQueue(["stats", "--json"], deps())).toBe(0);
+      const s = JSON.parse(out.join(""));
+      expect(s.hours.heldStillRunning).toBe(1);
+      expect(s.waitingNow).toEqual({ count: 1, longestSec: 12 });
+    });
+
+    it("exits 2 with the usage, naming stats, and 78 on a misconfigured lease", async () => {
+      expect(await runHeavyQueue(["stats", "--since", "0h"], deps())).toBe(2);
+      expect(err.join("\n")).toContain("heavy-queue stats [--since <duration>] [--json]");
+      expect(await runHeavyQueue(["stats"], deps({ leaseOptions: () => { throw new Error("CO_LEASE_DIR must be absolute"); } }))).toBe(78);
     });
   });
 

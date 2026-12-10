@@ -7,6 +7,9 @@ import { join } from "node:path";
 import { appendOwnLine, isOwnDir } from "./lease-dir.js";
 import { defaultWarn, type LeaseEvent } from "./lease.js";
 
+/** The file name of the lease's event log under the lease directory; its one rotated generation is `${EVENTS_FILE}.1`. */
+export const EVENTS_FILE = "events.jsonl";
+
 /** Size past which a sink rotates its file to `<file>.1`; one generation of each is kept. */
 export const ROTATE_BYTES = 5 * 1024 * 1024;
 
@@ -48,4 +51,4 @@ export function jsonlSink<T extends object>(dir: string, name: string, deps: Sin
 }
 
 /** The lease's `onEvent` sink: `events.jsonl` under `dir`. */
-export const leaseEventSink = (dir: string, deps: SinkDeps = {}): ((e: LeaseEvent) => void) => jsonlSink<LeaseEvent>(dir, "events.jsonl", deps);
+export const leaseEventSink = (dir: string, deps: SinkDeps = {}): ((e: LeaseEvent) => void) => jsonlSink<LeaseEvent>(dir, EVENTS_FILE, deps);

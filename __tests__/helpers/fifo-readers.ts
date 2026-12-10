@@ -5,6 +5,7 @@ import { defaultHeadroomSampler } from "../../src/headroom-sampler.js";
 import { cpuBusy, leaseStatus, releaseHolder, tryAcquireLease, type LeaseOptions } from "../../src/lease.js";
 import { readLeaseRecord, readRecordDir, readRegularFile } from "../../src/lease-dir.js";
 import { isHeavyHookCall } from "../../src/lease-hook.js";
+import { readEventWindow } from "../../src/lease-stats.js";
 import { loadWeightTable } from "../../src/lease-weights.js";
 import { persistedLevel } from "../../src/memory-pressure.js";
 import { scriptedHeadroomSampler, scriptedPressureSampler } from "../../src/testing.js";
@@ -63,6 +64,8 @@ export const FIFO_READERS: Record<string, { file: string; expected: unknown; run
       return isHeavyHookCall(call, { CO_LEASE_HOOK: "on", CO_LEASE_PATTERNS_FILE: join(dir, "p.json") });
     },
   },
+  "events.jsonl": { file: "events.jsonl", expected: [], run: (dir) => readEventWindow(dir, 0).events },
+  "events.jsonl.1": { file: "events.jsonl.1", expected: [], run: (dir) => readEventWindow(dir, 0).events },
   readRegularFile: {
     file: "plain.json",
     expected: "threw",
