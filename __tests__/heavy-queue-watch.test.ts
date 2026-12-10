@@ -69,11 +69,30 @@ describe("renderQueue", () => {
     const out = lines(busy);
     const at = out.indexOf("WAITING (3)");
     expect(out.slice(at + 1, at + 5)).toEqual([
-      "  #  SEQ  PRI     GATE     LABEL",
-      "  1  48   high    blocked  2858: build tests",
-      "  2  39   normal  ready    samplefit:csmd-loadtest",
-      "  3  52   normal  ungated  hook call",
+      "  #  SEQ  PRI     WAIT  GATE     LABEL",
+      "  1  48   high    ?     blocked  2858: build tests",
+      "  2  39   normal  ?     ready    samplefit:csmd-loadtest",
+      "  3  52   normal  ?     ungated  hook call",
     ]);
+  });
+
+  it.each<[string, number | undefined, string]>([
+    ["under a minute", 7, "0:07"],
+    ["minutes and seconds", 312, "5:12"],
+    ["just under an hour", 3599, "59:59"],
+    ["an hour", 3600, "1:00:00"],
+    ["hours, minutes and seconds", 9213, "2:33:33"],
+    ["no wait recorded", undefined, "?"],
+  ])("shows the wait of a waiting ticket and a simulator ticket: %s", (_name, waitedSec, cell) => {
+    const t = { seq: 5, label: "api: gate", gated: false, ...(waitedSec !== undefined && { waitedSec }) };
+    const out = lines({ level: "normal", capacity: 1, live: [], waiting: [t], simulator: { capacity: 1, live: [], waiting: [{ ...t, seq: 6 }] } });
+    const header = (title: string) => out.findIndex((l) => l.startsWith(title));
+    const waiting = out.slice(header("WAITING") + 1, header("WAITING") + 3);
+    expect(waiting[0]).toMatch(/^ {2}#  SEQ  PRI {5}WAIT {2}GATE {5}LABEL$/);
+    expect(waiting[1]!.split(/\s{2,}/).slice(1)).toEqual(["5", "normal", cell, "ungated", "api: gate"]);
+    const sim = out.slice(header("SIMULATOR WAITING") + 1, header("SIMULATOR WAITING") + 3);
+    expect(sim[0]).toMatch(/^ {2}#  SEQ  PRI {5}WAIT {2}LABEL$/);
+    expect(sim[1]!.split(/\s{2,}/).slice(1)).toEqual(["6", "normal", cell, "api: gate"]);
   });
 
   it("names the memory the lease does not own, with the process's base name", () => {
@@ -92,13 +111,13 @@ describe("renderQueue", () => {
 
   it("shows a gated ticket with no recorded readiness, from an older build, as unknown", () => {
     const out = lines({ level: "normal", capacity: 1, live: [], waiting: [{ seq: 4, label: "old", gated: true }] });
-    expect(out).toContain("  1  4    normal  unknown  old");
+    expect(out).toContain("  1  4    normal  ?     unknown  old");
   });
 
   it("puts control characters in a command or label on one line as spaces", () => {
     const out = lines({ level: "normal", capacity: 1, live: [{ pid: 1, command: "make a\nmake b\x1b[31m", ageSec: 0 }], waiting: [{ seq: 2, label: "x\ty", gated: false }] });
     expect(out).toContain("  1    0:00  normal  running  make a make b [31m");
-    expect(out).toContain("  1  2    normal  ungated  x y");
+    expect(out).toContain("  1  2    normal  ?     ungated  x y");
     expect(out.join("\n")).not.toMatch(/[\x00-\x09\x0b-\x1f\x7f]/);
   });
 
