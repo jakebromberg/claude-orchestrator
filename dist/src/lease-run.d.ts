@@ -14,6 +14,8 @@ export interface RunArgs {
     kind: "run";
     maxWaitSec?: number;
     label?: string;
+    /** The label the caller gave, recorded on events and the holder record (`HolderMeta.jobLabel`); `label` stays the display text. */
+    jobLabel?: string;
     argv?: string[];
     shell?: string;
     /** Front-end options (heavy-queue); no CLI flag sets them. Any one of the three skips the ancestor hook-slot borrow. */

@@ -30,6 +30,8 @@ function parseSeconds(text) {
     const n = Number(text);
     return text !== undefined && text.trim() !== "" && Number.isFinite(n) && n >= 0 ? n : undefined;
 }
+/** The label the caller gave, as the job label that reaches the events and the holder record; nothing when none was given. */
+const jobLabelOf = (label) => (label === undefined ? {} : { jobLabel: label });
 export function parseLeaseArgs(argv) {
     if (argv[0] && !argv[0].startsWith("-")) {
         if (argv[0] !== "status")
@@ -51,13 +53,13 @@ export function parseLeaseArgs(argv) {
         if (arg === "--") {
             if (i + 1 >= argv.length)
                 throw new Error("no command after --");
-            return { kind: "run", maxWaitSec, label, argv: argv.slice(i + 1) };
+            return { kind: "run", maxWaitSec, label, ...jobLabelOf(label), argv: argv.slice(i + 1) };
         }
         if (arg === "--shell") {
             const shell = value(i, "--shell");
             if (i + 2 !== argv.length)
                 throw new Error("--shell must be the last argument");
-            return { kind: "run", maxWaitSec, label, shell };
+            return { kind: "run", maxWaitSec, label, ...jobLabelOf(label), shell };
         }
         if (arg === "--max-wait") {
             if (maxWaitSec !== undefined)
@@ -186,7 +188,7 @@ export async function runLeased(args, d) {
     const weight = weightFor(command, d.cwd, d.env, d.err);
     // Classified from the command it was given, even one that names this CLI: the wrapper takes the slot for the command it runs.
     const simulator = runsOnSimulator(command);
-    const got = await d.acquire(hookSlot ? { ...opts, inheritedHolderId: hookSlot } : opts, { command, label: args.label, cwd: d.cwd, gated: args.gated, suspendable: suspendable || undefined, ...(high && { priority: "high" }), ...(weight !== undefined && { weight }), ...(simulator && { simulator: true }) }, {
+    const got = await d.acquire(hookSlot ? { ...opts, inheritedHolderId: hookSlot } : opts, { command, label: args.label, ...(args.jobLabel !== undefined && { jobLabel: args.jobLabel }), cwd: d.cwd, gated: args.gated, suspendable: suspendable || undefined, ...(high && { priority: "high" }), ...(weight !== undefined && { weight }), ...(simulator && { simulator: true }) }, {
         maxWaitMs,
         signal: waiting.signal,
         onWait: throttledProgress((s) => d.err(`lease: waiting ${seconds(s.waitedMs)}s for ${s.slot === "simulator" ? "the simulator slot" : "a slot"} (pressure=${s.level}, ${s.live.length}/${s.capacity} live)`), { skipFirst: true }),

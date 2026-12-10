@@ -56,6 +56,9 @@ export type LeaseEvent = ({
     weights?: Weights & {
         weight: number;
     };
+    /** The job's priority and the label its caller gave (see `HolderMeta.jobLabel`): written for the heavy and simulator classes (`priority` always, `label` only when given), never for sessions, and absent on an event an older build wrote. */
+    priority?: LeasePriority;
+    label?: string;
     /** Only on a ticket that was refused at least once, as on `timeout`: see `BlockedSummary`. `backfillMs` is the time of polls where the waiter fit against the live holders alone and no gate, `behindGated` or step 0 held it. Each interval between two refused polls goes to the earlier poll's reasons. */
     blockedMs?: Partial<Record<BlockedReason, number>>;
     backfillMs?: number;
@@ -72,6 +75,8 @@ export type LeaseEvent = ({
     id: string;
     heldMs: number;
     exitCode?: number;
+    priority?: LeasePriority;
+    label?: string;
 } | {
     type: "reap";
     id: string;
@@ -83,6 +88,8 @@ export type LeaseEvent = ({
     refused: "max-wait" | "stopped" | "disk-full";
     waitedMs: number;
     level?: PressureLevel;
+    priority?: LeasePriority;
+    label?: string;
 } & Partial<BlockedSummary>)
 /** `code` and `message` describe the I/O error; a busy mutex has neither. */
  | {
@@ -158,6 +165,8 @@ export type LeasePriority = "normal" | "high";
 export interface HolderMeta {
     command: string;
     label?: string;
+    /** The label the caller gave for the job, as `"<owner>: <what>"` by convention; the only label recorded on events and on the holder record (`label` is display text for `command`, which heavy-queue defaults to `"unlabelled"`). Heavy and simulator classes only; cut to 200 characters. Never filled from command text. */
+    jobLabel?: string;
     cwd: string;
     detached?: {
         id: string;
@@ -189,6 +198,8 @@ interface HolderRecord {
     suspendable?: true;
     /** Written only for a high holder; absent reads as normal. */
     priority?: "high";
+    /** Heavy and simulator holders: the cut job label, or `null` when the caller gave none. Absent on a record an older build wrote, and on a sessions holder. */
+    label?: string | null;
     command: string;
     cwd: string;
     startedAt: number;
