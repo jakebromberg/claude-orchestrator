@@ -26,11 +26,13 @@ import { leaseEventSink } from "./lease-events.js";
 import {
   DEFAULT_RESERVE_PCT,
   DEFAULT_SESSION_SLOTS,
+  DEFAULT_UNMATCHED_GB,
   freeBytes,
   leaseDirectory,
   pressurePolicyFromEnv,
   reservePctFromEnv,
   sessionSlotsFromEnv,
+  unmatchedBytesFromEnv,
   usableBytes,
   type MemorySignals,
   type PressureLevel,
@@ -179,7 +181,7 @@ export interface LeaseOptions {
   sessionSlots?: number;
   /** The percentage of the machine's memory the heavy class leaves unbudgeted (`CO_LEASE_RESERVE_PCT`, default 25). */
   reservePct?: number;
-  /** Stub: not read by `weigh()` yet. */
+  /** Bytes a heavy command with no weight of its own is charged, capped at the usable bytes (`CO_LEASE_UNMATCHED_GB`, default 4 GiB). Absent or not a positive number takes the default. */
   unmatchedBytes?: number;
   isAlive?(pid: number): boolean;
   /**
@@ -224,7 +226,7 @@ export interface HolderMeta {
   suspendable?: boolean;
   /** Heavy class only: `"high"` puts a waiter's ticket (`acquireLease`) ahead of every normal ticket whatever their `seq`, and tickets of one priority keep `seq` order. It changes who goes next, never how much runs at once. `tryAcquireLease` writes no ticket, so the field does not order it, but a holder it admits still records `priority: "high"`. Set only by the heavy-queue front end; absent or `"normal"` is the first-come order. */
   priority?: LeasePriority;
-  /** Heavy class only: the bytes of memory the command is expected to use. Absent, or not a positive number, takes the unmatched weight (`usable / heavyCeiling`). Ignored while the machine's memory is unknown. */
+  /** Heavy class only: the bytes of memory the command is expected to use. Absent, or not a positive number, takes the unmatched weight (`LeaseOptions.unmatchedBytes`). Ignored while the machine's memory is unknown. */
   weight?: number;
   /**
    * `acquireLease` only: the command runs tests or apps on an iOS simulator, so it takes the simulator slot (one at a time, FIFO with the same priority
@@ -966,7 +968,7 @@ function borrowedHandle(id: string, level: PressureLevel, capacity: number, live
 
 /**
  * The one weight rule: bytes when the class has a `budget` and the reading carries the machine's memory (a holder without a weight takes
- * the unmatched `usable / ceiling`), else every weight is 1 and the budget is the capacity, which is the count rule. With a free reading too,
+ * the unmatched weight, a fixed `unmatchedBytes` capped at `usable`), else every weight is 1 and the budget is the capacity, which is the count rule. With a free reading too,
  * the budget is free memory less the reserve plus the weight of the `live` holders older than `RAMP_MS` (younger ones have not grown into their
  * memory, so they are charged in full); without one it is the step's share of `usable`. `report` is the used/budget pair for the given
  * holders (with the `FreeBudget` inputs when asked, which `status` does), or `undefined` in count mode.
@@ -974,7 +976,7 @@ function borrowedHandle(id: string, level: PressureLevel, capacity: number, live
 function weigh(opts: LeaseOptions, cls: LeaseClass, { step, capacity = 0, signals }: Pick<Snapshot, "step" | "signals"> & Partial<Pick<Snapshot, "capacity">>, live: { weight?: number; startedAt: number }[]) {
   const memsize = positive(signals?.memsizeBytes);
   const usable = cls.budget && memsize !== undefined ? usableBytes(memsize, opts.reservePct ?? DEFAULT_RESERVE_PCT) : undefined;
-  const unmatched = usable === undefined ? 1 : usable / cls.ceiling(opts);
+  const unmatched = usable === undefined ? 1 : Math.min(positive(opts.unmatchedBytes) ?? DEFAULT_UNMATCHED_GB * 2 ** 30, usable);
   const of = (x: { weight?: number }): number => (usable === undefined ? 1 : (x.weight ?? unmatched));
   const freeNow = signals ? freeBytes(signals) : undefined;
   const nowMs = (opts.now ?? Date.now)();
@@ -988,7 +990,7 @@ function weigh(opts: LeaseOptions, cls: LeaseClass, { step, capacity = 0, signal
 
 /**
  * One admission attempt for a holder class: sample the step, then weigh and write holders under the mutex. Weights are bytes when the class
- * has a `budget` and the reading carries the machine's memory (the unmatched weight, `usable / ceiling`, stands in for a missing one),
+ * has a `budget` and the reading carries the machine's memory (the unmatched weight, a fixed `unmatchedBytes` capped at `usable`, stands in for a missing one),
  * else every weight is 1 and the budget is the capacity, which is the count rule. Admission is FIFO: a waiter (`ticketId` set) is
  * admitted when the live weights, those of the tickets that count as ahead of its own, and its own fit the budget, or when nothing
  * is live or ahead and the step is above 0 (a command heavier than the budget runs alone, and a head-of-line waiter blocks
@@ -1066,7 +1068,7 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
         const slotsAhead = others.filter(hasSlot);
         const slotsFree = cls !== HEAVY || live.length + slotsAhead.length < capacity;
         const taken = [...live, ...ahead].reduce((sum, x) => sum + weightOf(x), 0);
-        // A relative slack of 1e-12 absorbs the rounding of `usable / ceiling` sums and is far below a byte.
+        // A relative slack of 1e-12 absorbs the rounding of the step's share of `usable` and is far below a byte.
         const fits = taken + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length + ahead.length === 0 && snap.step > 0);
         // The gates are machine-wide, so a gated waiter waits for every older gated ticket that could be admitted, however many slots are free:
         // FIFO holds among gated tickets, and the next gated start's settle time goes to the highest priority, then the oldest.
@@ -1512,6 +1514,7 @@ export function defaultLeaseOptions(
     policy: pressurePolicyFromEnv(env, tagged),
     sessionSlots: sessionSlotsFromEnv(env, tagged),
     reservePct: reservePctFromEnv(env, tagged),
+    unmatchedBytes: unmatchedBytesFromEnv(env, tagged),
     inheritedHolderId: env.CO_LEASE_HOLDER || undefined,
     cpuTimes: osCpuTicks,
     processCommand: (pgid) => psField(pgid, "command", { timeoutMs: PROCESS_COMMAND_TIMEOUT_MS }),
