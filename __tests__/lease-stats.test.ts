@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { BLOCKED_REASONS } from "../src/lease-blocked.js";
 import type { HolderInfo, WaitingTicket } from "../src/lease.js";
-import { computeQueueStats, REASON_NAMES, type CurrentQueue, type StatEvent } from "../src/lease-stats.js";
+import type { LeaseOptions, LeaseStatus } from "../src/lease.js";
+import { computeQueueStats, REASON_NAMES, StatsCache, summaryOf, type CurrentQueue, type QueueSummary, type StatEvent } from "../src/lease-stats.js";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -224,5 +225,93 @@ describe("suspensions, timeouts, fail-open and reaps", () => {
     ]);
     expect(s.timeouts).toEqual({ total: 4, maxWait: 2, stopped: 1, diskFull: 1, simulator: 1 });
     expect(s.failOpen).toBe(1);
+  });
+});
+
+describe("summaryOf", () => {
+  it("takes the 24 h figures a view shows from the full figures (issue #359)", () => {
+    const s = stats([
+      acquire(HOUR, 5),
+      acquire(HOUR, 120, { priority: undefined }),
+      release(HOUR, 3 * HOUR),
+      ev(HOUR, { type: "suspend", id: "s", pgid: 1, reason: "r" }),
+      timeout(HOUR, MIN),
+      timeout(HOUR, MIN, { class: "simulator" }),
+    ]);
+    expect(summaryOf(s)).toEqual({
+      since: new Date(SINCE).toISOString(),
+      started: 2,
+      over60s: 1,
+      medianWaitSec: 5,
+      p90WaitSec: 120,
+      maxWaitSec: 120,
+      waitedHours: s.hours.waited,
+      heldHours: 3,
+      waitedToHeld: s.hours.waitedToHeld,
+      suspensions: 1,
+      timeouts: 2,
+      unattributed: 1,
+    });
+  });
+
+  it("keeps a null for the figures of a window with no jobs", () => {
+    expect(summaryOf(stats([]))).toMatchObject({ started: 0, medianWaitSec: null, p90WaitSec: null, maxWaitSec: null, waitedToHeld: null });
+  });
+});
+
+describe("StatsCache", () => {
+  const opts = {} as LeaseOptions;
+  const status = {} as LeaseStatus;
+  let clock: number;
+  let computes: number;
+  let events: StatEvent[];
+  const cache = (): StatsCache =>
+    new StatsCache((nowMs): QueueSummary => (computes++, summaryOf(computeQueueStats(events, NOBODY, nowMs - 24 * HOUR, nowMs))), () => clock);
+  const beforeEachTest = (): void => {
+    clock = NOW;
+    computes = 0;
+    events = [acquire(23 * HOUR + 50 * MIN, 5)];
+  };
+
+  it("returns the cached summary under 30 s without computing, and computes again at 30 s with the files unchanged and the window moved on", () => {
+    beforeEachTest();
+    const c = cache();
+    expect(c.get(opts, status).started).toBe(1);
+    clock = NOW + 29_999;
+    expect(c.get(opts, status).started).toBe(1);
+    expect(computes).toBe(1);
+    clock = NOW + 30_000;
+    expect(c.get(opts, status).started).toBe(1);
+    expect(computes).toBe(2);
+    clock = NOW + 11 * MIN;
+    expect(c.get(opts, status).started).toBe(0);
+    expect(computes).toBe(3);
+  });
+
+  it("computes at 30 s with the files changed, and not before", () => {
+    beforeEachTest();
+    const c = cache();
+    c.get(opts, status);
+    events.push(acquire(HOUR, 7));
+    clock = NOW + 10_000;
+    expect(c.get(opts, status).started).toBe(1);
+    clock = NOW + 30_000;
+    expect(c.get(opts, status).started).toBe(2);
+    expect([computes]).toEqual([2]);
+  });
+
+  it("holds a failed compute for the same 30 s, so a broken log is not read every frame", () => {
+    beforeEachTest();
+    const failing = new StatsCache(() => {
+      computes++;
+      throw new Error("EIO");
+    }, () => clock);
+    expect(() => failing.get(opts, status)).toThrow("EIO");
+    clock = NOW + 2_000;
+    expect(() => failing.get(opts, status)).toThrow("EIO");
+    expect(computes).toBe(1);
+    clock = NOW + 30_000;
+    expect(() => failing.get(opts, status)).toThrow("EIO");
+    expect(computes).toBe(2);
   });
 });

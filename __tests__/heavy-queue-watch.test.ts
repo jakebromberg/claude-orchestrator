@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseHeavyQueueArgs } from "../src/cli-heavy-queue.js";
 import { renderQueue, runWatch, type WatchDeps } from "../src/heavy-queue-watch.js";
 import type { StatusView } from "../src/lease-run.js";
+import type { QueueSummary } from "../src/lease-stats.js";
 
 const GB = 1024 ** 3;
 const NOW = new Date("2026-11-23T16:52:13Z");
@@ -43,6 +44,52 @@ describe("parseHeavyQueueArgs watch", () => {
     ["an extra argument", ["watch", "extra"]],
   ])("rejects %s", (_name, argv) => {
     expect(parseHeavyQueueArgs(argv)).toBeUndefined();
+  });
+});
+
+const SUMMARY: QueueSummary = {
+  since: "2026-11-22T16:51:50.000Z",
+  started: 412,
+  over60s: 61,
+  medianWaitSec: 0,
+  p90WaitSec: 400,
+  maxWaitSec: 9213,
+  waitedHours: 31.9,
+  heldHours: 48.7,
+  waitedToHeld: 0.66,
+  suspensions: 14,
+  timeouts: 5,
+  unattributed: 32,
+};
+
+describe("renderQueue's 24 hour summary line", () => {
+  const lines = (view: StatusView, more: { notes?: string[] } = {}) => renderQueue(view, { now: NOW, width: 300, timeZone: "America/Los_Angeles", ...more }).split("\n");
+
+  it("draws one line under the header, with the time the summary was computed (issue #359)", () => {
+    const out = lines({ ...busy, stats: SUMMARY });
+    expect(out[1]).toBe("last 24 h  412 started  61 waited >60 s  wait median 0:00 p90 6:40 max 2:33:33  waited 31.9 h / held 48.7 h (0.66)  14 suspensions  5 timeouts  (as of 08:51:50)");
+    expect(out[2]).toBe("");
+    expect(out[3]).toBe("RUNNING (2)");
+  });
+
+  it("draws it after the lease's notes", () => {
+    const out = lines({ ...busy, stats: SUMMARY }, { notes: ["lease: note"] });
+    expect(out.slice(1, 3)).toEqual(["! lease: note", expect.stringMatching(/^last 24 h {2}412 started/)]);
+  });
+
+  it("draws a dash for each figure of a window with none, and singular counts", () => {
+    const s: QueueSummary = { ...SUMMARY, started: 0, over60s: 0, medianWaitSec: null, p90WaitSec: null, maxWaitSec: null, waitedHours: 0, heldHours: 0, waitedToHeld: null, suspensions: 1, timeouts: 1 };
+    expect(lines({ ...busy, stats: s })[1]).toMatch(/^last 24 h {2}0 started {2}0 waited >60 s {2}wait median – p90 – max – {2}waited 0\.0 h \/ held 0\.0 h \(–\) {2}1 suspension {2}1 timeout {2}\(as of 08:51:50\)$/);
+  });
+
+  it("says the stats are unavailable when the view carries statsError, and goes on drawing the tables", () => {
+    const out = lines({ ...busy, statsError: true });
+    expect(out[1]).toBe("last 24 h  stats unavailable");
+    expect(out).toContain("RUNNING (2)");
+  });
+
+  it("draws nothing for a view with neither key", () => {
+    expect(lines(busy)[1]).toBe("");
   });
 });
 

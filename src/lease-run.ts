@@ -12,6 +12,7 @@ import { constants } from "node:os";
 import type { PressureSampler } from "./memory-pressure.js";
 import { describeBoundedFailure } from "./bounded-failure.js";
 import { runsOnSimulator } from "./lease-hook.js";
+import type { QueueSummary } from "./lease-stats.js";
 import { weightFor } from "./lease-weights.js";
 import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT_MS, resumeOldest, SUSPEND_MIN_RUN_MS, suspendNewest, type HolderInfo, type LeaseOptions, type LeasePriority, type LeaseStatus } from "./lease.js";
 import { formatAdmitted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
@@ -67,6 +68,8 @@ export interface LeaseCliDeps {
   acquire: typeof acquireLease;
   leaseStatus(opts: LeaseOptions): LeaseStatus;
   /** The memory the lease does not own, given the live session holders' pids and the heavy holders' owned roots (child pid, or a hook holder's session pid); absent or `undefined`, `status` omits it. */
+  /** The 24 hour summary `status` and `watch` show; absent, they show none. A throw is reported as `statsError`. */
+  queueSummary?(opts: LeaseOptions, status: LeaseStatus): QueueSummary;
   unowned?(opts: LeaseOptions, sessionPids: number[], leasedRoots: number[]): UnownedMemory | undefined;
   /** PIDs of this process's ancestors, nearest first; `[]` when they cannot be read. */
   ancestors(): number[];
@@ -165,6 +168,10 @@ export interface StatusView {
   weights?: NonNullable<LeaseStatus["weights"]>;
   simulator?: { capacity: number; live: HolderView[]; waiting?: NonNullable<LeaseStatus["waiting"]> };
   unowned?: UnownedMemory;
+  /** The last 24 hours' summary; absent with no `queueSummary` dependency. */
+  stats?: QueueSummary;
+  /** Set instead of `stats` when the summary could not be read. */
+  statsError?: true;
 }
 
 const holderView = (h: HolderInfo): HolderView => ({ pid: h.pid, command: h.command, ageSec: h.ageSec, ...(h.override && { override: true as const }), ...(h.suspended && { suspended: true as const }), ...(h.priority && { priority: h.priority }) });

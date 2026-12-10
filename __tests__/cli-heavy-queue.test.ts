@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseHeavyQueueArgs, runHeavyQueue } from "../src/cli-heavy-queue.js";
+import { parseHeavyQueueArgs, processWatchDeps, runHeavyQueue } from "../src/cli-heavy-queue.js";
+import { StatsCache, type QueueSummary } from "../src/lease-stats.js";
 import { acquireLease, type LeaseHandle, type LeaseOptions, type LeaseRefusal } from "../src/lease.js";
 import { cliLeaseDeps, runStatus, type LeaseCliDeps } from "../src/lease-run.js";
 import { plantHolder, plantTicket, scriptedLease, type ScriptedLease } from "./helpers/lease.js";
@@ -392,6 +393,56 @@ describe("runHeavyQueue", () => {
       expect(await runHeavyQueue(["stats", "--since", "0h"], deps())).toBe(2);
       expect(err.join("\n")).toContain("heavy-queue stats [--since <duration>] [--json]");
       expect(await runHeavyQueue(["stats"], deps({ leaseOptions: () => { throw new Error("CO_LEASE_DIR must be absolute"); } }))).toBe(78);
+    });
+  });
+
+  describe("status's 24 hour summary", () => {
+    const SUMMARY: QueueSummary = { since: "2026-12-08T20:00:00.000Z", started: 3, over60s: 1, medianWaitSec: 0, p90WaitSec: 70, maxWaitSec: 70, waitedHours: 0.1, heldHours: 0.5, waitedToHeld: 0.2, suspensions: 0, timeouts: 0, unattributed: 0 };
+
+    it("prints stats when the summary reads (issue #359)", async () => {
+      expect(await runHeavyQueue(["status"], deps({ queueSummary: () => SUMMARY }))).toBe(0);
+      expect(JSON.parse(out.join("")).stats).toEqual(SUMMARY);
+    });
+
+    it("prints statsError and no stats when the summary throws, and still exits 0", async () => {
+      const queueSummary = (): QueueSummary => {
+        throw new Error("EIO");
+      };
+      expect(await runHeavyQueue(["status"], deps({ queueSummary }))).toBe(0);
+      const printed = JSON.parse(out.join(""));
+      expect(printed.statsError).toBe(true);
+      expect(printed).not.toHaveProperty("stats");
+    });
+
+    it("prints neither key with no summary dependency", async () => {
+      expect(await runHeavyQueue(["status"], deps({ queueSummary: undefined }))).toBe(0);
+      const printed = JSON.parse(out.join(""));
+      expect(printed).not.toHaveProperty("stats");
+      expect(printed).not.toHaveProperty("statsError");
+    });
+
+    it("reads the log of the lease directory the status reads, in the default dependencies", async () => {
+      mkdirSync(lease.dir, { mode: 0o700 });
+      const ts = new Date(Date.now() - 600_000).toISOString();
+      writeFileSync(join(lease.dir, "events.jsonl"), `${JSON.stringify({ ts, type: "acquire", id: "a", waitedMs: 2000, level: "normal", step: 4, live: 0, capacity: 1, priority: "normal" })}\n`);
+      expect(await runHeavyQueue(["status"], deps())).toBe(0);
+      expect(JSON.parse(out.join("")).stats).toMatchObject({ started: 1, medianWaitSec: 2, unattributed: 0 });
+    });
+
+    it("computes once for 15 watch frames 2 s apart, again at 30 s, and nothing else computes", () => {
+      let now = 0;
+      let computes = 0;
+      const cache = new StatsCache(() => (computes++, SUMMARY), () => now);
+      const d = deps({ queueSummary: (opts, status) => cache.get(opts, status) });
+      const watch = processWatchDeps(d, lease.opts(), () => []);
+      for (let t = 0; t < 30_000; t += 2_000) {
+        now = t;
+        expect(watch.status().stats).toEqual(SUMMARY);
+      }
+      expect(computes).toBe(1);
+      now = 30_000;
+      watch.status();
+      expect(computes).toBe(2);
     });
   });
 
