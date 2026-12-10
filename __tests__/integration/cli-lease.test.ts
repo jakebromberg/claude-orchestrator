@@ -100,7 +100,8 @@ describe("claude-orchestrator-lease (integration)", () => {
     const status = JSON.parse(r.stdout);
     // `unowned` comes from the real `ps`, so its numbers vary by machine; pin only its shape.
     const { unowned, ...rest } = status;
-    expect(rest).toEqual({ level: expect.any(String), capacity: 1, live: [], simulator: { capacity: 1, live: [] }, ...(status.weights && { weights: expect.any(Object) }) });
+    // A lease directory with no log yet is an idle 24 hour summary, not an unreadable one (issue #359).
+    expect(rest).toEqual({ level: expect.any(String), capacity: 1, live: [], simulator: { capacity: 1, live: [] }, stats: expect.objectContaining({ started: 0, timeouts: 0 }), ...(status.weights && { weights: expect.any(Object) }) });
     if (unowned !== undefined) {
       expect(unowned).toEqual({ simulators: expect.any(Number), claude: expect.any(Number), others: expect.any(Array) });
     }
