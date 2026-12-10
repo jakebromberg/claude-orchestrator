@@ -33,7 +33,8 @@ export { DEFAULT_STEP_TABLE, headroomCapacity, headroomStep, heavyBudget, RAMP_M
 export { defaultHeadroomSampler, levelView } from "./headroom-sampler.js";
 export { acquireLease, acquireSessionLease, tryAcquireLease, leaseStatus, defaultLeaseOptions, releaseHolder } from "./lease.js";
 export { createFileEngineRegistry } from "./engine-registry.js";
-export { jsonlSink, leaseEventSink } from "./lease-events.js";
+export { jsonlSink, leaseEventSink, EVENTS_FILE } from "./lease-events.js";
+export { readEventWindow, computeQueueStats, formatQueueStats } from "./lease-stats.js";
 export { isHeavyCommand } from "./lease-hook.js";
 export { createMain } from "./create-main.js";
 // YAML config

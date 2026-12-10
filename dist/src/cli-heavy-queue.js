@@ -6,6 +6,7 @@
  *   heavy-queue run --label "<session>: <what>" [--priority normal|high] [--no-suspend] --shell '<command line>'
  *   heavy-queue status
  *   heavy-queue watch [--interval <sec>]
+ *   heavy-queue stats [--since <duration>] [--json]
  *
  * Installed as `claude-orchestrator-heavy-queue`, and behind a two-line `sh` shim at heavy-queue's old path (README, "Heavy-command lease").
  * A run waits with no cap (no `--max-wait`, `CO_LEASE_MAX_WAIT` ignored, never exit 75), in its own gated, background, suspendable
@@ -14,13 +15,46 @@
  */
 import { cliLeaseDeps, runLeased, runStatus, statusView } from "./lease-run.js";
 import { MAX_WATCH_INTERVAL_SEC, MIN_WATCH_INTERVAL_SEC, runWatch } from "./heavy-queue-watch.js";
+import { computeQueueStats, currentQueue, formatQueueStats, readEventWindow } from "./lease-stats.js";
 import { isEntryPoint } from "./entry-point.js";
 const EX_USAGE = 2;
 const USAGE = `usage: heavy-queue run --label "<session>: <what>" [--priority normal|high] [--no-suspend] (-- <cmd> [args...] | --shell '<command line>')
        heavy-queue status
-       heavy-queue watch [--interval <sec>]`;
+       heavy-queue watch [--interval <sec>]
+       heavy-queue stats [--since <duration>] [--json]`;
 const EX_CONFIG = 78;
 const DEFAULT_WATCH_INTERVAL_SEC = 2;
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+const DURATION_UNITS = { m: MINUTE_MS, h: 60 * MINUTE_MS, d: DAY_MS };
+const MIN_STATS_SINCE_MS = MINUTE_MS;
+const MAX_STATS_SINCE_MS = 90 * DAY_MS;
+/** `<n>m`, `<n>h` or `<n>d` (whole, unsigned) as milliseconds, from 1 minute to 90 days; `undefined` for anything else. */
+function parseDuration(text) {
+    const m = /^(\d+)([mhd])$/.exec(text);
+    const ms = m ? Number(m[1]) * DURATION_UNITS[m[2]] : NaN;
+    return ms >= MIN_STATS_SINCE_MS && ms <= MAX_STATS_SINCE_MS ? ms : undefined;
+}
+/** `stats [--since <duration>] [--json]`, each flag at most once and in either order. */
+function parseStatsArgs(rest) {
+    const args = { kind: "stats", sinceMs: DAY_MS, json: false };
+    let sinceGiven = false;
+    for (let i = 0; i < rest.length;) {
+        if (rest[i] === "--json" && !args.json) {
+            args.json = true;
+            i += 1;
+        }
+        else if (rest[i] === "--since" && !sinceGiven && i + 1 < rest.length) {
+            const ms = parseDuration(rest[i + 1]);
+            if (ms === undefined)
+                return undefined;
+            [args.sinceMs, sinceGiven, i] = [ms, true, i + 2];
+        }
+        else
+            return undefined;
+    }
+    return args;
+}
 /**
  * Parses heavy-queue's arguments (`run [--label L] [--priority normal|high] [--no-suspend] (--shell C | -- argv...)`, `status`, `watch [--interval S]`); `undefined` is a usage error.
  * The options come in any order before the command, each at most once. `--priority normal` parses to the same result as no `--priority`.
@@ -28,6 +62,8 @@ const DEFAULT_WATCH_INTERVAL_SEC = 2;
 export function parseHeavyQueueArgs(argv) {
     if (argv[0] === "status")
         return { kind: "status" };
+    if (argv[0] === "stats")
+        return parseStatsArgs(argv.slice(1));
     if (argv[0] === "watch") {
         if (argv.length === 1)
             return { kind: "watch", intervalSec: DEFAULT_WATCH_INTERVAL_SEC };
@@ -97,6 +133,23 @@ async function watch(args, d, watchDeps) {
     }
     return runWatch(args, watchDeps(d, opts, () => notes));
 }
+/** Prints the queue's figures over the last `args.sinceMs` (read-only: the event log and the lease's own status); 78 on a misconfigured lease. */
+function runStats(args, d) {
+    let opts;
+    try {
+        opts = d.leaseOptions();
+    }
+    catch (err) {
+        d.err(`lease: ${err.message}`);
+        return EX_CONFIG;
+    }
+    const nowMs = opts.now?.() ?? Date.now();
+    const sinceMs = nowMs - args.sinceMs;
+    const window = readEventWindow(opts.dir, sinceMs);
+    const stats = computeQueueStats(window.events, currentQueue(d.leaseStatus(opts)), sinceMs, nowMs, window);
+    d.out(args.json ? `${JSON.stringify(stats, null, 2)}\n` : `${formatQueueStats(stats)}\n`);
+    return 0;
+}
 export async function runHeavyQueue(argv, d, watchDeps = processWatchDeps) {
     const args = parseHeavyQueueArgs(argv);
     if (!args) {
@@ -105,6 +158,8 @@ export async function runHeavyQueue(argv, d, watchDeps = processWatchDeps) {
     }
     if (args.kind === "watch")
         return watch(args, d, watchDeps);
+    if (args.kind === "stats")
+        return runStats(args, d);
     return args.kind === "status" ? runStatus(d) : runLeased(args, d);
 }
 if (isEntryPoint(import.meta.url, import.meta.main)) {

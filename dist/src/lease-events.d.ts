@@ -1,4 +1,6 @@
 import { type LeaseEvent } from "./lease.js";
+/** The file name of the lease's event log under the lease directory; its one rotated generation is `${EVENTS_FILE}.1`. */
+export declare const EVENTS_FILE = "events.jsonl";
 /** Size past which a sink rotates its file to `<file>.1`; one generation of each is kept. */
 export declare const ROTATE_BYTES: number;
 type SinkDeps = {
