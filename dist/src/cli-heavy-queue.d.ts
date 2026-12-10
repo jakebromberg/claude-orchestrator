@@ -6,6 +6,7 @@
  *   heavy-queue run --label "<session>: <what>" [--priority normal|high] [--no-suspend] --shell '<command line>'
  *   heavy-queue status
  *   heavy-queue watch [--interval <sec>]
+ *   heavy-queue stats [--since <duration>] [--json]
  *
  * Installed as `claude-orchestrator-heavy-queue`, and behind a two-line `sh` shim at heavy-queue's old path (README, "Heavy-command lease").
  * A run waits with no cap (no `--max-wait`, `CO_LEASE_MAX_WAIT` ignored, never exit 75), in its own gated, background, suspendable
@@ -15,11 +16,17 @@
 import { type LeaseArgs, type LeaseCliDeps } from "./lease-run.js";
 import { type WatchArgs, type WatchDeps } from "./heavy-queue-watch.js";
 import type { LeaseOptions } from "./lease.js";
+/** What `heavy-queue stats` was asked for: how far back to look and whether to print JSON. */
+export interface StatsArgs {
+    kind: "stats";
+    sinceMs: number;
+    json: boolean;
+}
 /**
  * Parses heavy-queue's arguments (`run [--label L] [--priority normal|high] [--no-suspend] (--shell C | -- argv...)`, `status`, `watch [--interval S]`); `undefined` is a usage error.
  * The options come in any order before the command, each at most once. `--priority normal` parses to the same result as no `--priority`.
  */
-export declare function parseHeavyQueueArgs(argv: string[]): LeaseArgs | WatchArgs | undefined;
+export declare function parseHeavyQueueArgs(argv: string[]): LeaseArgs | WatchArgs | StatsArgs | undefined;
 /** `watch`'s process side: the lease read through `d` with options built once, the terminal and signals through `process`. */
 export declare function processWatchDeps(d: LeaseCliDeps, opts: LeaseOptions, notes: () => readonly string[]): WatchDeps;
 type WatchDepsFactory = (d: LeaseCliDeps, opts: LeaseOptions, notes: () => readonly string[]) => WatchDeps;
