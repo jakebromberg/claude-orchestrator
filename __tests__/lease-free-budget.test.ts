@@ -9,8 +9,9 @@ import { scriptedHeadroomSampler } from "../src/testing.js";
 import { plantHolder, plantTicket, scriptedLease, type ScriptedLease } from "./helpers/lease.js";
 
 const GB = 2 ** 30;
-/** 16 GB with the default 25% reserve: 12 GB usable, a 4 GB reserve, 3 GB for an unmatched command. */
+/** 16 GB with the default 25% reserve: 12 GB usable and a 4 GB reserve. The rows below charge an unmatched command 3 GB (`UNMATCHED`), not the 4 GiB default, to keep their numbers. */
 const MEMSIZE = 16 * GB;
+const UNMATCHED = 3 * GB;
 const meta: HolderMeta = { command: "npm test", cwd: "/work" };
 const reading = (step: number, freePct?: number): HeadroomReading => ({
   level: step === 0 ? "critical" : "normal",
@@ -41,7 +42,7 @@ describe("heavy admission against free memory", () => {
   let tmp: string;
   let dir: string;
   let lease: ScriptedLease;
-  const at = (r: HeadroomReading, over: Partial<LeaseOptions> = {}): LeaseOptions => lease.opts({ headroom: scriptedHeadroomSampler(r), ...over });
+  const at = (r: HeadroomReading, over: Partial<LeaseOptions> = {}): LeaseOptions => lease.opts({ headroom: scriptedHeadroomSampler(r), unmatchedBytes: UNMATCHED, ...over });
   const take = (o: LeaseOptions, weight?: number): LeaseHandle | null => tryAcquireLease(o, { ...meta, weight });
   const count = (o: LeaseOptions, weight?: number): number => {
     let n = 0;

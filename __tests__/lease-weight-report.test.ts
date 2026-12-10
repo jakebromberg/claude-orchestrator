@@ -19,7 +19,7 @@ const reading = (step: number, memsizeBytes?: number, freePct?: number): Headroo
 describe("weights in the lease's reports", () => {
   let tmp: string;
   let lease: ScriptedLease;
-  const at = (step: number, memsize?: number): LeaseOptions => lease.opts({ headroom: scriptedHeadroomSampler(reading(step, memsize)) });
+  const at = (step: number, memsize?: number): LeaseOptions => lease.opts({ headroom: scriptedHeadroomSampler(reading(step, memsize)), unmatchedBytes: 3 * GB });
   const take = (o: LeaseOptions, weight?: number): LeaseHandle => tryAcquireLease(o, { command: "npm test", cwd: "/w", weight })!;
 
   beforeEach(() => {
@@ -28,7 +28,7 @@ describe("weights in the lease's reports", () => {
   });
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
-  // 16 GB leaves 12 GB usable; at step 3 the budget is 9 GB and an unmatched command weighs 3 GB.
+  // 16 GB leaves 12 GB usable; at step 3 the budget is 9 GB and the unmatched weight is set to 3 GB.
   it("reports used and budget in status, the acquire event and the admitted line, counting the unmatched weight", () => {
     const o = at(3, 16 * GB);
     take(o, 4 * GB);
@@ -90,10 +90,12 @@ describe("replay of the 2026-10-18 window", () => {
     [64, "8 GB used outside", [1, 2, 3, 3], 0, 8],
   ])("keeps the admitted weight within the budget on a %i GB machine with %s", (gb, _outside, liveByStep, oversizeAdmissions, outsideGB) => {
     const usable = gb * GB * 0.75;
+    // The replay keeps the old `usable / 4` unmatched weight, so its climb is the one the rows above describe.
+    const unmatched = usable / 4;
     const freePct = outsideGB === undefined ? undefined : ((gb - outsideGB) / gb) * 100;
     let step = 1;
     const lease = scriptedLease(join(tmp, `lease-${gb}-${outsideGB ?? 0}`), { policy: { heavyCeiling: 4, heavyWarning: 1 }, alive: [process.pid] });
-    const o = lease.opts({ headroom: scriptedHeadroomSampler(() => reading(step, gb * GB, freePct)) });
+    const o = lease.opts({ headroom: scriptedHeadroomSampler(() => reading(step, gb * GB, freePct)), unmatchedBytes: unmatched });
     const pending = requests.map((command) => ({ command, weight: resolveWeight(command, "/w/backend", rules, git) }));
     const admittedWeights: number[] = [];
     const liveSeen: number[] = [];
@@ -104,7 +106,7 @@ describe("replay of the 2026-10-18 window", () => {
       for (const request of [...pending]) {
         const { command, weight } = request;
         if (tryAcquireLease(o, { command, cwd: "/w/backend", ...(weight !== undefined && { weight }) })) {
-          admittedWeights.push(weight ?? usable / 4);
+          admittedWeights.push(weight ?? unmatched);
           pending.splice(pending.indexOf(request), 1);
           if (admittedWeights.reduce((a, b) => a + b, 0) > budget * (1 + 1e-12)) oversize++;
         }

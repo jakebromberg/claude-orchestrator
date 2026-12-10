@@ -1,5 +1,5 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -501,6 +501,24 @@ describe("hook events", () => {
       releaseHolder(scripted.opts(), "hook-toolu_1");
       await run(pre({ command: "npm ci" }), { CO_LEASE_WEIGHTS_FILE: weights });
       expect(record("hook-toolu_1")).not.toHaveProperty("weight");
+    });
+
+    it("keys a repo rule on the directory a leading cd names, not the call's cwd (issue #347)", async () => {
+      const repo = (name: string): string => {
+        const path = join(tmp, name);
+        mkdirSync(path);
+        execFileSync("git", ["-C", path, "init", "-q"]);
+        return realpathSync(path);
+      };
+      const here = repo("here");
+      const there = repo("there");
+      const weights = join(tmp, "weights.json");
+      writeFileSync(weights, JSON.stringify([{ pattern: "^npm test", repo: here, gb: 3 }, { pattern: "^npm test", repo: there, gb: 6 }]));
+      await run(pre({ command: `cd ${there} && npm test` }, { cwd: here }), { CO_LEASE_WEIGHTS_FILE: weights });
+      expect(record("hook-toolu_1").weight).toBe(6 * 2 ** 30);
+      releaseHolder(scripted.opts(), "hook-toolu_1");
+      await run(pre({ command: "npm test" }, { cwd: here }), { CO_LEASE_WEIGHTS_FILE: weights });
+      expect(record("hook-toolu_1").weight).toBe(3 * 2 ** 30);
     });
 
     // [description, tool_input.timeout, BASH_DEFAULT_TIMEOUT_MS, expected call timeout ms]

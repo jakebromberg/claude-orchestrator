@@ -9,8 +9,10 @@ import { scriptedHeadroomSampler } from "../src/testing.js";
 import { plantHolder, plantTicket, scriptedLease, type ScriptedLease } from "./helpers/lease.js";
 
 const GB = 2 ** 30;
-/** 16 GB of memory with the default 25% reserve leaves 12 GB usable; at a ceiling of 4 an unmatched command weighs 3 GB. */
+/** 16 GB of memory with the default 25% reserve leaves 12 GB usable. */
 const MEMSIZE = 16 * GB;
+/** The unmatched weight the rows below that are about something else keep (the old `usable / 4`); the default of 4 GiB has its own rows. */
+const UNMATCHED = 3 * GB;
 const meta: HolderMeta = { command: "npm test", cwd: "/work" };
 const reading = (step: number, memsizeBytes: number | null = MEMSIZE, level: HeadroomReading["level"] = step === 0 ? "critical" : "normal"): HeadroomReading => ({
   level,
@@ -24,7 +26,9 @@ describe("heavy admission by summed memory weight", () => {
   let lease: ScriptedLease;
 
   const at = (step: number, over: Partial<LeaseOptions> = {}, memsize: number | null = MEMSIZE): LeaseOptions =>
-    lease.opts({ headroom: scriptedHeadroomSampler(reading(step, memsize)), ...over });
+    lease.opts({ headroom: scriptedHeadroomSampler(reading(step, memsize)), unmatchedBytes: UNMATCHED, ...over });
+  /** The same, with no `unmatchedBytes`, so the default applies. */
+  const atDefault = (step: number, over: Partial<LeaseOptions> = {}, memsize: number | null = MEMSIZE): LeaseOptions => at(step, { unmatchedBytes: undefined, ...over }, memsize);
   const names = (sub: string): string[] => (existsSync(join(dir, sub)) ? readdirSync(join(dir, sub)).sort() : []);
   /** Live heavy holders written by another process; `undefined` is a holder with no weight, and anything else is recorded as given. */
   const liveHolders = (...weights: unknown[]): void =>
@@ -45,52 +49,90 @@ describe("heavy admission by summed memory weight", () => {
   afterEach(() => rmSync(tmp, { recursive: true, force: true }));
 
   describe("with every holder at the unmatched weight", () => {
-    it.each([0, 1, 2, 3, 4])("admits as many as the count rule at step %i, whatever the machine's memory or reserve", (step) => {
+    // The default is 4 GiB whatever the ceiling, so 12 GB usable at step s has a budget of 3 s GB: one holder at steps 1 and 2 (the lone holder is always admitted above step 0), two at 3, three at 4.
+    it.each<[step: number, bytes: number]>([[0, 0], [1, 1], [2, 1], [3, 2], [4, 3]])("admits %i holders' worth of 4 GiB by the bytes at step %i of 12 GB usable, and the count rule when the machine's memory is unknown (issue #347)", (step, bytes) => {
       const count = (over: Partial<LeaseOptions>, memsize: number | null = MEMSIZE): number => {
-        const o = at(step, over, memsize);
+        const o = atDefault(step, over, memsize);
         let n = 0;
         while (take(o)) n++;
         rmSync(join(dir, "holders"), { recursive: true, force: true });
         return n;
       };
-      const expected = headroomCapacity(step, 4);
-      expect(count({}, null)).toBe(expected);
-      expect(count({})).toBe(expected);
-      expect(count({ reservePct: 60 })).toBe(expected);
-      expect(count({}, 3 * GB)).toBe(expected);
+      expect(count({})).toBe(Math.min(bytes, headroomCapacity(step, 4)));
+      expect(count({}, null)).toBe(headroomCapacity(step, 4));
+      // A smaller reserve fits more, a larger one fewer: 60% leaves 6.4 GB, and a 3 GB machine caps the weight at its 2.25 GB usable.
+      expect(count({ reservePct: 60 })).toBe(step === 0 ? 0 : 1);
+      expect(count({}, 3 * GB)).toBe(step === 0 ? 0 : 1);
     });
 
-    it.each([1, 6])("keeps the count rule at step 4 with a ceiling of %i slots", (ceiling) => {
-      const o = at(4, { policy: { heavyCeiling: ceiling, heavyWarning: 1 } });
-      let n = 0;
-      while (take(o)) n++;
-      expect(n).toBe(ceiling);
-    });
-
-    // The budget is proportional (`usable × step / 4`) and an unmatched weight is `usable / ceiling`, so the bytes alone admit floor(ceiling × step / 4) holders, at least one above step 0.
-    // That equals the count rule `min(ceiling, step)` at the default ceiling of 4 and differs at other `CO_LEASE_SLOTS` values (owner decision on #218); the count capacity applies as well (issue #345), so a step admits the lesser of the two.
     it.each([
-      { ceiling: 8, step: 0, weights: 0, count: 0 },
-      { ceiling: 8, step: 1, weights: 2, count: 1 },
-      { ceiling: 8, step: 2, weights: 4, count: 2 },
-      { ceiling: 8, step: 3, weights: 6, count: 3 },
-      { ceiling: 8, step: 4, weights: 8, count: 8 },
-      { ceiling: 2, step: 1, weights: 1, count: 1 },
-      { ceiling: 2, step: 2, weights: 1, count: 2 },
-      { ceiling: 2, step: 3, weights: 1, count: 2 },
-      { ceiling: 3, step: 2, weights: 1, count: 2 },
-    ])("admits the lesser of the bytes' $weights and the count rule's $count at step $step with a ceiling of $ceiling", ({ ceiling, step, weights, count }) => {
-      const o = at(step, { policy: { heavyCeiling: ceiling, heavyWarning: 1 } });
+      [1, 1],
+      [6, 3],
+    ])("caps the count at a ceiling of %i slots at step 4, and the bytes at 3 (issue #347)", (ceiling, expected) => {
+      const o = atDefault(4, { policy: { heavyCeiling: ceiling, heavyWarning: 1 } });
       let n = 0;
       while (take(o)) n++;
-      expect(n).toBe(Math.min(weights, count));
+      expect(n).toBe(expected);
+    });
+
+    // The ceiling no longer sets the unmatched bytes, so the bytes admit 3 at step 4 (4 GiB of a 12 GB budget) at every ceiling and the count capacity (issue #345) caps the rest.
+    it.each([
+      { ceiling: 8, step: 0, bytes: 0, count: 0 },
+      { ceiling: 8, step: 1, bytes: 1, count: 1 },
+      { ceiling: 8, step: 2, bytes: 1, count: 2 },
+      { ceiling: 8, step: 3, bytes: 2, count: 3 },
+      { ceiling: 8, step: 4, bytes: 3, count: 8 },
+      { ceiling: 2, step: 1, bytes: 1, count: 1 },
+      { ceiling: 2, step: 2, bytes: 1, count: 2 },
+      { ceiling: 2, step: 3, bytes: 2, count: 2 },
+      { ceiling: 2, step: 4, bytes: 3, count: 2 },
+      { ceiling: 3, step: 2, bytes: 1, count: 2 },
+    ])("admits the lesser of the bytes' $bytes and the count rule's $count at step $step with a ceiling of $ceiling (issue #347)", ({ ceiling, step, bytes, count }) => {
+      const o = atDefault(step, { policy: { heavyCeiling: ceiling, heavyWarning: 1 } });
+      let n = 0;
+      while (take(o)) n++;
+      expect(n).toBe(Math.min(bytes, count));
       expect(headroomCapacity(step, ceiling)).toBe(count);
       // With the machine's memory unknown the count rule applies at any ceiling.
       rmSync(join(dir, "holders"), { recursive: true, force: true });
-      const unknown = at(step, { policy: { heavyCeiling: ceiling, heavyWarning: 1 } }, null);
+      const unknown = atDefault(step, { policy: { heavyCeiling: ceiling, heavyWarning: 1 } }, null);
       let m = 0;
       while (take(unknown)) m++;
       expect(m).toBe(count);
+    });
+
+    it("weighs an unweighted holder at the default 4 GiB, whatever the ceiling (issue #347)", () => {
+      liveHolders(undefined, undefined);
+      for (const ceiling of [2, 4, 8]) {
+        expect(leaseStatus(atDefault(4, { policy: { heavyCeiling: ceiling, heavyWarning: 1 } })).weights).toMatchObject({ used: 8 * GB, budget: 12 * GB });
+      }
+    });
+
+    it.each<[name: string, unmatchedBytes: number | undefined, used: number]>([
+      ["the option's bytes", 1.5 * GB, 3 * GB],
+      ["no more than the usable bytes each", 20 * GB, 24 * GB],
+      ["the default for zero", 0, 8 * GB],
+      ["the default for a negative number", -GB, 8 * GB],
+      ["the default for NaN", NaN, 8 * GB],
+      ["the default for infinity", Infinity, 8 * GB],
+    ])("weighs two unweighted holders at %s (issue #347)", (_name, unmatchedBytes, used) => {
+      liveHolders(undefined, undefined);
+      expect(leaseStatus(at(4, { unmatchedBytes })).weights).toMatchObject({ used, budget: 12 * GB });
+    });
+
+    it("caps the unmatched weight at the usable bytes, so a machine smaller than the weight still admits one command (issue #347)", () => {
+      const o = atDefault(4, {}, 4 * GB);
+      expect(leaseStatus(o).weights).toMatchObject({ budget: 3 * GB });
+      expect(take(o)).not.toBeNull();
+      expect(leaseStatus(o).weights).toMatchObject({ used: 3 * GB });
+      expect(take(o)).toBeNull();
+    });
+
+    it("records no weight on a holder created without one", () => {
+      const h = take(atDefault(4));
+      expect(readdirSync(join(dir, "holders"))).toHaveLength(1);
+      expect(JSON.parse(readFileSync(join(dir, "holders", readdirSync(join(dir, "holders"))[0]!), "utf8"))).not.toHaveProperty("weight");
+      h?.release();
     });
 
     it("leaves the session row alone at every step, with the machine's memory known", async () => {
@@ -201,12 +243,12 @@ describe("heavy admission by summed memory weight", () => {
       liveHolders(11 * GB);
       const seen: Record<string, unknown>[] = [];
       for (const weight of [5 * GB, undefined]) {
-        await acquireLease(at(4), { ...meta, weight }, {
+        await acquireLease(atDefault(4), { ...meta, weight }, {
           maxWaitMs: 1,
           onWait: () => seen.push(JSON.parse(readFileSync(join(dir, "waiting", names("waiting")[0]!), "utf8"))),
         });
       }
-      expect(seen.map((t) => t.weight)).toEqual([5 * GB, 3 * GB]);
+      expect(seen.map((t) => t.weight)).toEqual([5 * GB, 4 * GB]);
       expect(seen[0]).toMatchObject({ capacity: 4, ceiling: 4 });
     });
 
@@ -245,6 +287,17 @@ describe("heavy admission by summed memory weight", () => {
   });
 
   describe("defaultLeaseOptions", () => {
+    it.each<[env: Record<string, string>, bytes: number, warned: boolean]>([
+      [{}, 4 * GB, false],
+      [{ CO_LEASE_UNMATCHED_GB: "2.5" }, 2.5 * GB, false],
+      [{ CO_LEASE_UNMATCHED_GB: "0" }, 4 * GB, true],
+    ])("reads the unmatched weight from %j as %s bytes (issue #347)", (env, bytes, warned) => {
+      const warnings: string[] = [];
+      const o = defaultLeaseOptions({ CO_LEASE_DIR: dir, ...env }, { warn: (m) => void warnings.push(m) });
+      expect(o.unmatchedBytes).toBe(bytes);
+      expect(warnings.length).toBe(warned ? 1 : 0);
+    });
+
     it.each<[env: Record<string, string>, pct: number | undefined]>([
       [{}, 25],
       [{ CO_LEASE_RESERVE_PCT: "10" }, 10],
