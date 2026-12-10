@@ -83,7 +83,7 @@ export interface LeadingCd {
 
 // `cd`, one directory word (double-quoted, single-quoted or bare), then `&&` or `;`. A bare word excludes every character a shell would expand or
 // treat specially, and a quoted one a backslash, `$` or a backtick, so anything that needs the shell to resolve is left to the caller's cwd.
-const LEADING_CD = /^[ \t]*cd[ \t]+(?:"([^"\\$`]*)"|'([^']*)'|([^\s'"\\$`*?[\]{};&|<>()!#]+))[ \t]*(?:&&|;)\s*([\s\S]*\S)\s*$/;
+const LEADING_CD = /^[ \t]*cd[ \t]+(?:"([^"\\$`]*)"|'([^']*)'|([^\s'"\\$`*?[\]{};&|<>()!#]+))[ \t]*(?:&&|;)([\s\S]*)$/;
 
 /**
  * The target of a command that starts with `cd <dir> &&` or `cd <dir>;`, `<dir>` absolute, relative (to `cwd`), or a bare `~` / `~/…` (from `home`).
@@ -101,7 +101,10 @@ export function leadingCd(command: string, cwd: string, home?: string): LeadingC
     if (!home || !(word === "~" || word.startsWith("~/"))) return undefined;
     dir = join(home, word.slice(1));
   }
-  return { dir: resolve(cwd, dir), rest: m[4]! };
+  // The tail is captured whole and trimmed here: a pattern that trims it backtracks quadratically over a tail of only whitespace.
+  const rest = m[4]!.trim();
+  if (rest === "") return undefined;
+  return { dir: resolve(cwd, dir), rest };
 }
 
 /**
