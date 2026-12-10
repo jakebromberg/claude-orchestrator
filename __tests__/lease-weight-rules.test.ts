@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadWeightTable, normalizeRemote, resolveWeight, weightFor, type GitLookup, type WeightRule } from "../src/lease-weights.js";
+import { leadingCd, loadWeightTable, normalizeRemote, resolveWeight, weightFor, type GitLookup, type WeightRule } from "../src/lease-weights.js";
 
 const GIB = 2 ** 30;
 const git = (toplevel: string | Error, origin: string | Error): GitLookup => ({
@@ -93,6 +93,21 @@ describe("resolveWeight with a leading cd", () => {
 
   it("falls back to the cwd for a cd with nothing after it", () => {
     expect(resolveWeight("cd /wt &&", "/w", [{ pattern: "cd", repo: "acme/here", gb: 7 }], dirs)).toBe(7 * GIB);
+  });
+
+  // The tail after the separator is scanned once however long it is: 100 000 spaces took about 9 s when the pattern backtracked over them (issue #347).
+  it.each<[name: string, tail: string]>([
+    ["spaces", " ".repeat(100_000)],
+    ["tabs and newlines", "\t\n ".repeat(40_000)],
+  ])("finds nothing after a cd whose tail is only %s, and does not backtrack over it", (_name, tail) => {
+    const started = performance.now();
+    expect(leadingCd(`cd /wt &&${tail}`, "/w")).toBeUndefined();
+    expect(resolveWeight(`cd /wt ;${tail}`, "/w", [{ pattern: "cd", repo: "acme/here", gb: 7 }], dirs)).toBe(7 * GIB);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("reads the command after a long run of whitespace", () => {
+    expect(leadingCd(`cd /wt &&${" ".repeat(100_000)}npm test  `, "/w")).toEqual({ dir: "/wt", rest: "npm test" });
   });
 
   it("falls back to the cwd for ~ when no home is given", () => {
