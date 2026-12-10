@@ -184,8 +184,16 @@ export function reservePctFromEnv(env: NodeJS.ProcessEnv = process.env, warn: (m
   return DEFAULT_RESERVE_PCT;
 }
 
-/** Stub: the fixed unmatched weight in bytes; `CO_LEASE_UNMATCHED_GB` is not read yet. */
-export function unmatchedBytesFromEnv(_env: NodeJS.ProcessEnv = process.env, _warn: (msg: string) => void = warnOnce): number {
+/**
+ * `CO_LEASE_UNMATCHED_GB`, in GiB, as bytes: a plain decimal number above 0 (`4`, `1.5`), trimmed first. Anything else (`0`, a sign, an exponent, hex,
+ * `""`, `Infinity`) keeps the default `DEFAULT_UNMATCHED_GB` and is reported.
+ */
+export function unmatchedBytesFromEnv(env: NodeJS.ProcessEnv = process.env, warn: (msg: string) => void = warnOnce): number {
+  const raw = env.CO_LEASE_UNMATCHED_GB;
+  if (raw === undefined) return DEFAULT_UNMATCHED_GB * 2 ** 30;
+  const gb = /^\d+(\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
+  if (gb > 0 && Number.isFinite(gb)) return gb * 2 ** 30;
+  warn(`ignoring invalid CO_LEASE_UNMATCHED_GB=${JSON.stringify(raw)}; keeping ${DEFAULT_UNMATCHED_GB}`);
   return DEFAULT_UNMATCHED_GB * 2 ** 30;
 }
 
