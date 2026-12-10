@@ -314,7 +314,7 @@ describe("heavy-queue watch", () => {
     expect(lines.slice(at + 1, at + 3).join("\n")).toMatch(/PID\s+AGE\s+COMMAND\n\s+11\s+1:15\s+s1: ios unit tests/);
     const waiting = lines.indexOf("SIMULATOR WAITING (2)");
     expect(waiting).toBeGreaterThan(at);
-    expect(lines.slice(waiting + 1, waiting + 4).join("\n")).toMatch(/#\s+SEQ\s+PRI\s+LABEL\n\s+1\s+4\s+high\s+s2: ios unit tests\n\s+2\s+5\s+normal\s+s3: UI tests/);
+    expect(lines.slice(waiting + 1, waiting + 4).join("\n")).toMatch(/#\s+SEQ\s+PRI\s+WAIT\s+LABEL\n\s+1\s+4\s+high\s+\?\s+s2: ios unit tests\n\s+2\s+5\s+normal\s+\?\s+s3: UI tests/);
     expect(lines.findIndex((l) => l.startsWith("UNOWNED"))).toBeGreaterThan(waiting);
   });
 

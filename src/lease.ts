@@ -306,7 +306,7 @@ export interface LeaseStatus {
 }
 
 /** A waiting ticket as `leaseStatus` reports it. */
-export type WaitingTicket = { seq: number; label: string; gated: boolean; ready?: boolean; priority?: "high" };
+export type WaitingTicket = { seq: number; label: string; gated: boolean; ready?: boolean; priority?: "high"; waitedSec?: number };
 
 /**
  * A holder stays live only while this process's event loop runs its 30 s heartbeat, or while a child PID recorded

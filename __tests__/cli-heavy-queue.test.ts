@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseHeavyQueueArgs, runHeavyQueue } from "../src/cli-heavy-queue.js";
 import { acquireLease, type LeaseHandle, type LeaseOptions, type LeaseRefusal } from "../src/lease.js";
 import { cliLeaseDeps, runStatus, type LeaseCliDeps } from "../src/lease-run.js";
-import { plantHolder, scriptedLease, type ScriptedLease } from "./helpers/lease.js";
+import { plantHolder, plantTicket, scriptedLease, type ScriptedLease } from "./helpers/lease.js";
 
 const FRONT_END = { gated: true, background: true, suspendable: true, uncapped: true };
 
@@ -323,6 +323,12 @@ describe("runHeavyQueue", () => {
       expect(runStatus(d)).toBe(0);
       expect(viaFrontEnd).toBe(out.join(""));
       expect(JSON.parse(viaFrontEnd).live).toEqual([expect.objectContaining({ command: "make", suspended: true })]);
+    });
+
+    it("includes each waiting ticket's wait so far as waitedSec", async () => {
+      plantTicket(lease, "w", 3, { label: "api: gate", gated: true, ready: true, waitedMs: 30_000 }, { ageMs: 4_000 });
+      expect(await runHeavyQueue(["status"], deps())).toBe(0);
+      expect(JSON.parse(out.join("")).waiting).toEqual([{ seq: 3, label: "api: gate", gated: true, ready: true, waitedSec: 34 }]);
     });
   });
 });
