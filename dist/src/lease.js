@@ -246,7 +246,7 @@ function scanTickets(opts, cls, reap = true) {
                 rmSync(join(dir, name), { force: true });
         }
         else
-            found.push({ ...t, eligible: isWithinWindow(entry.mtimeMs, nowMs, TICKET_FRESH_MS) });
+            found.push({ ...t, eligible: isWithinWindow(entry.mtimeMs, nowMs, TICKET_FRESH_MS), mtimeMs: entry.mtimeMs });
     }
     return found;
 }
@@ -948,7 +948,10 @@ function liveOf(opts, cls) {
 /** The eligible tickets of `cls` in admission order (high priority first, then `seq`), read without the mutex and without removing any (status deletes nothing); an I/O error reads as none. */
 function waitingOf(opts, cls) {
     try {
-        const waiting = scanTickets(opts, cls, false).filter((t) => t.eligible).sort(byAdmission).map(({ seq, label, gated, ready, priority }) => ({ seq, label, gated, ...(ready !== undefined && { ready }), ...(priority && { priority }) }));
+        const nowMs = (opts.now ?? Date.now)();
+        // `waitedMs` was measured on the lease clock just before the ticket was dated on it, so the age since that write is the time since the poll. Rounded to the millisecond first, so the clock's sub-millisecond noise never drops a second.
+        const waitedSec = (t) => (t.waitedMs === undefined ? undefined : Math.max(0, Math.floor(Math.round(t.waitedMs + (nowMs - t.mtimeMs)) / 1000)));
+        const waiting = scanTickets(opts, cls, false).filter((t) => t.eligible).sort(byAdmission).map((t) => ({ seq: t.seq, label: t.label, gated: t.gated, ...(t.ready !== undefined && { ready: t.ready }), ...(t.priority && { priority: t.priority }), ...(waitedSec(t) !== undefined && { waitedSec: waitedSec(t) }) }));
         return waiting.length > 0 ? { waiting } : {};
     }
     catch {
