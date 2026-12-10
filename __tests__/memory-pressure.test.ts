@@ -186,6 +186,7 @@ describe("the unmatched weight", () => {
     [{ CO_LEASE_UNMATCHED_GB: ".5" }, 4 * GIB, true],
     [{ CO_LEASE_UNMATCHED_GB: "4 GB" }, 4 * GIB, true],
     [{ CO_LEASE_UNMATCHED_GB: "9".repeat(400) }, 4 * GIB, true],
+    [{ CO_LEASE_UNMATCHED_GB: "1" + "0".repeat(300) }, 4 * GIB, true],
   ])("reads CO_LEASE_UNMATCHED_GB from %j as %i bytes (issue #347)", (env, bytes, warned) => {
     const warn = vi.fn();
     expect(unmatchedBytesFromEnv(env, warn)).toBe(bytes);

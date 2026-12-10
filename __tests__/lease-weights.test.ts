@@ -50,7 +50,7 @@ describe("heavy admission by summed memory weight", () => {
 
   describe("with every holder at the unmatched weight", () => {
     // The default is 4 GiB whatever the ceiling, so 12 GB usable at step s has a budget of 3 s GB: one holder at steps 1 and 2 (the lone holder is always admitted above step 0), two at 3, three at 4.
-    it.each<[step: number, bytes: number]>([[0, 0], [1, 1], [2, 1], [3, 2], [4, 3]])("admits %i holders' worth of 4 GiB by the bytes at step %i of 12 GB usable, and the count rule when the machine's memory is unknown (issue #347)", (step, bytes) => {
+    it.each<[step: number, bytes: number]>([[0, 0], [1, 1], [2, 1], [3, 2], [4, 3]])("at step %i of 12 GB usable the bytes admit %i holders of 4 GiB, and the count rule applies when the machine's memory is unknown (issue #347)", (step, bytes) => {
       const count = (over: Partial<LeaseOptions>, memsize: number | null = MEMSIZE): number => {
         const o = atDefault(step, over, memsize);
         let n = 0;
