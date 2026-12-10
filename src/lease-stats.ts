@@ -348,19 +348,65 @@ export interface QueueSummary {
   unattributed: number;
 }
 
-export function summaryOf(_stats: QueueStats): QueueSummary {
-  throw new Error("not implemented");
+/** The summary's window: the last 24 hours. */
+const SUMMARY_WINDOW_MS = DAY;
+/** How long a computed summary is served before the log is read again. */
+export const STATS_CACHE_MS = 30_000;
+
+/** The 24 hour figures of `stats`, for the view; the window's start is `since`, and the summary was computed 24 hours after it. */
+export function summaryOf(stats: QueueStats): QueueSummary {
+  const { all } = stats.waits;
+  return {
+    since: stats.window.since,
+    started: stats.started,
+    over60s: all.over60s,
+    medianWaitSec: all.medianSec,
+    p90WaitSec: all.p90Sec,
+    maxWaitSec: all.maxSec,
+    waitedHours: stats.hours.waited,
+    heldHours: stats.hours.held,
+    waitedToHeld: stats.hours.waitedToHeld,
+    suspensions: stats.suspensions.events,
+    timeouts: stats.timeouts.total,
+    unattributed: stats.unattributed,
+  };
 }
 
-/** Holds a `QueueSummary` for 30 s. */
-export class StatsCache {
-  constructor(
-    _compute: (nowMs: number, opts: LeaseOptions, status: LeaseStatus) => QueueSummary,
-    _clock: () => number = Date.now,
-  ) {}
+/** The summary of the last 24 hours ending at `nowMs`, from the log under `dir` and the live queue in `status`. Read-only; a missing log is an empty window. */
+export function summarizeQueue(dir: string, status: LeaseStatus, nowMs: number): QueueSummary {
+  const sinceMs = nowMs - SUMMARY_WINDOW_MS;
+  const window = readEventWindow(dir, sinceMs);
+  return summaryOf(computeQueueStats(window.events, currentQueue(status), sinceMs, nowMs, window));
+}
 
-  get(_opts: LeaseOptions, _status: LeaseStatus): QueueSummary {
-    throw new Error("not implemented");
+type Held = { at: number; summary: QueueSummary } | { at: number; error: unknown };
+
+/**
+ * Serves one `QueueSummary` for 30 s: the first call after that recomputes whether or not the log changed, so the 24 hour
+ * window keeps moving over an idle log and the log is never read more often. A failed compute is held for the same 30 s and
+ * rethrown, so a broken log is not re-read at every frame. `status` and `watch` call it through `LeaseCliDeps.queueSummary`.
+ */
+export class StatsCache {
+  private readonly compute: (nowMs: number, opts: LeaseOptions, status: LeaseStatus) => QueueSummary;
+  private readonly clock: () => number;
+  private held: Held | undefined;
+
+  constructor(compute: (nowMs: number, opts: LeaseOptions, status: LeaseStatus) => QueueSummary, clock: () => number = Date.now) {
+    this.compute = compute;
+    this.clock = clock;
+  }
+
+  get(opts: LeaseOptions, status: LeaseStatus): QueueSummary {
+    const now = this.clock();
+    if (!this.held || now - this.held.at >= STATS_CACHE_MS) {
+      try {
+        this.held = { at: now, summary: this.compute(now, opts, status) };
+      } catch (error) {
+        this.held = { at: now, error };
+      }
+    }
+    if ("error" in this.held) throw this.held.error;
+    return this.held.summary;
   }
 }
 
