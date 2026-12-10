@@ -6,6 +6,7 @@
  *   heavy-queue run --label "<session>: <what>" [--priority normal|high] [--no-suspend] --shell '<command line>'
  *   heavy-queue status
  *   heavy-queue watch [--interval <sec>]
+ *   heavy-queue stats [--since <duration>] [--json]
  *
  * Installed as `claude-orchestrator-heavy-queue`, and behind a two-line `sh` shim at heavy-queue's old path (README, "Heavy-command lease").
  * A run waits with no cap (no `--max-wait`, `CO_LEASE_MAX_WAIT` ignored, never exit 75), in its own gated, background, suspendable
@@ -16,21 +17,60 @@
 import { cliLeaseDeps, runLeased, runStatus, statusView, type LeaseArgs, type LeaseCliDeps } from "./lease-run.js";
 import { MAX_WATCH_INTERVAL_SEC, MIN_WATCH_INTERVAL_SEC, runWatch, type WatchArgs, type WatchDeps } from "./heavy-queue-watch.js";
 import type { LeaseOptions } from "./lease.js";
+import { computeQueueStats, currentQueue, formatQueueStats, readEventWindow } from "./lease-stats.js";
 import { isEntryPoint } from "./entry-point.js";
 
 const EX_USAGE = 2;
 const USAGE = `usage: heavy-queue run --label "<session>: <what>" [--priority normal|high] [--no-suspend] (-- <cmd> [args...] | --shell '<command line>')
        heavy-queue status
-       heavy-queue watch [--interval <sec>]`;
+       heavy-queue watch [--interval <sec>]
+       heavy-queue stats [--since <duration>] [--json]`;
 const EX_CONFIG = 78;
 const DEFAULT_WATCH_INTERVAL_SEC = 2;
+const MINUTE_MS = 60_000;
+const DAY_MS = 24 * 60 * MINUTE_MS;
+const DURATION_UNITS: Record<string, number> = { m: MINUTE_MS, h: 60 * MINUTE_MS, d: DAY_MS };
+const MIN_STATS_SINCE_MS = MINUTE_MS;
+const MAX_STATS_SINCE_MS = 90 * DAY_MS;
+
+/** What `heavy-queue stats` was asked for: how far back to look and whether to print JSON. */
+export interface StatsArgs {
+  kind: "stats";
+  sinceMs: number;
+  json: boolean;
+}
+
+/** `<n>m`, `<n>h` or `<n>d` (whole, unsigned) as milliseconds, from 1 minute to 90 days; `undefined` for anything else. */
+function parseDuration(text: string): number | undefined {
+  const m = /^(\d+)([mhd])$/.exec(text);
+  const ms = m ? Number(m[1]) * DURATION_UNITS[m[2]!]! : NaN;
+  return ms >= MIN_STATS_SINCE_MS && ms <= MAX_STATS_SINCE_MS ? ms : undefined;
+}
+
+/** `stats [--since <duration>] [--json]`, each flag at most once and in either order. */
+function parseStatsArgs(rest: string[]): StatsArgs | undefined {
+  const args: StatsArgs = { kind: "stats", sinceMs: DAY_MS, json: false };
+  let sinceGiven = false;
+  for (let i = 0; i < rest.length; ) {
+    if (rest[i] === "--json" && !args.json) {
+      args.json = true;
+      i += 1;
+    } else if (rest[i] === "--since" && !sinceGiven && i + 1 < rest.length) {
+      const ms = parseDuration(rest[i + 1]!);
+      if (ms === undefined) return undefined;
+      [args.sinceMs, sinceGiven, i] = [ms, true, i + 2];
+    } else return undefined;
+  }
+  return args;
+}
 
 /**
  * Parses heavy-queue's arguments (`run [--label L] [--priority normal|high] [--no-suspend] (--shell C | -- argv...)`, `status`, `watch [--interval S]`); `undefined` is a usage error.
  * The options come in any order before the command, each at most once. `--priority normal` parses to the same result as no `--priority`.
  */
-export function parseHeavyQueueArgs(argv: string[]): LeaseArgs | WatchArgs | undefined {
+export function parseHeavyQueueArgs(argv: string[]): LeaseArgs | WatchArgs | StatsArgs | undefined {
   if (argv[0] === "status") return { kind: "status" };
+  if (argv[0] === "stats") return parseStatsArgs(argv.slice(1));
   if (argv[0] === "watch") {
     if (argv.length === 1) return { kind: "watch", intervalSec: DEFAULT_WATCH_INTERVAL_SEC };
     const sec = Number(argv[2]);
@@ -95,6 +135,23 @@ async function watch(args: WatchArgs, d: LeaseCliDeps, watchDeps: WatchDepsFacto
   return runWatch(args, watchDeps(d, opts, () => notes));
 }
 
+/** Prints the queue's figures over the last `args.sinceMs` (read-only: the event log and the lease's own status); 78 on a misconfigured lease. */
+function runStats(args: StatsArgs, d: LeaseCliDeps): number {
+  let opts: LeaseOptions;
+  try {
+    opts = d.leaseOptions();
+  } catch (err) {
+    d.err(`lease: ${(err as Error).message}`);
+    return EX_CONFIG;
+  }
+  const nowMs = opts.now?.() ?? Date.now();
+  const sinceMs = nowMs - args.sinceMs;
+  const window = readEventWindow(opts.dir, sinceMs);
+  const stats = computeQueueStats(window.events, currentQueue(d.leaseStatus(opts)), sinceMs, nowMs, window);
+  d.out(args.json ? `${JSON.stringify(stats, null, 2)}\n` : `${formatQueueStats(stats)}\n`);
+  return 0;
+}
+
 type WatchDepsFactory = (d: LeaseCliDeps, opts: LeaseOptions, notes: () => readonly string[]) => WatchDeps;
 
 export async function runHeavyQueue(argv: string[], d: LeaseCliDeps, watchDeps: WatchDepsFactory = processWatchDeps): Promise<number> {
@@ -104,6 +161,7 @@ export async function runHeavyQueue(argv: string[], d: LeaseCliDeps, watchDeps: 
     return EX_USAGE;
   }
   if (args.kind === "watch") return watch(args, d, watchDeps);
+  if (args.kind === "stats") return runStats(args, d);
   return args.kind === "status" ? runStatus(d) : runLeased(args, d);
 }
 

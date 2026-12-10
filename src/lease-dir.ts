@@ -82,7 +82,7 @@ export function appendOwnLine(path: string, line: string): boolean {
 }
 
 /**
- * The text and mtime of `path` through `openOwnFile`, or `undefined` when it is not a regular file this user owns (a
+ * The text, mtime and inode number of `path` through `openOwnFile`, or `undefined` when it is not a regular file this user owns (a
  * symlink, FIFO, directory, foreign file). Never blocks. A missing file or any other I/O error throws, for a caller that
  * tells them apart (the lease's holder and ticket scans).
  */
@@ -90,7 +90,7 @@ export function readOwnFile(path: string): { text: string; mtimeMs: number; ino:
   const own = openOwnFile(path, constants.O_RDONLY);
   if (!own) return undefined;
   try {
-    return { text: readFileSync(own.fd, "utf-8"), mtimeMs: own.st.mtimeMs, ino: 0 };
+    return { text: readFileSync(own.fd, "utf-8"), mtimeMs: own.st.mtimeMs, ino: own.st.ino };
   } finally {
     closeSync(own.fd);
   }
@@ -99,7 +99,8 @@ export function readOwnFile(path: string): { text: string; mtimeMs: number; ino:
 /** The text and mtime of the record `<dir>/<name>`, or `undefined` when it is missing, unreadable, or not a regular file this user owns (a symlink, FIFO, directory, foreign file). Never blocks; the caller keeps its own body validation. */
 export function readLeaseRecord(dir: string, name: string): { text: string; mtimeMs: number } | undefined {
   try {
-    return readOwnFile(join(dir, name));
+    const own = readOwnFile(join(dir, name));
+    return own && { text: own.text, mtimeMs: own.mtimeMs };
   } catch {
     return undefined;
   }
