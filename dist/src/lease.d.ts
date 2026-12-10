@@ -123,6 +123,8 @@ export interface LeaseOptions {
     sessionSlots?: number;
     /** The percentage of the machine's memory the heavy class leaves unbudgeted (`CO_LEASE_RESERVE_PCT`, default 25). */
     reservePct?: number;
+    /** Bytes a heavy command with no weight of its own is charged, capped at the usable bytes (`CO_LEASE_UNMATCHED_GB`, default 4 GiB). Absent or not a positive number takes the default. */
+    unmatchedBytes?: number;
     isAlive?(pid: number): boolean;
     /**
      * Wall-clock epoch milliseconds (default `Date.now`). It dates heartbeats, which are compared with mtimes the kernel
@@ -168,7 +170,7 @@ export interface HolderMeta {
     suspendable?: boolean;
     /** Heavy class only: `"high"` puts a waiter's ticket (`acquireLease`) ahead of every normal ticket whatever their `seq`, and tickets of one priority keep `seq` order. It changes who goes next, never how much runs at once. `tryAcquireLease` writes no ticket, so the field does not order it, but a holder it admits still records `priority: "high"`. Set only by the heavy-queue front end; absent or `"normal"` is the first-come order. */
     priority?: LeasePriority;
-    /** Heavy class only: the bytes of memory the command is expected to use. Absent, or not a positive number, takes the unmatched weight (`usable / heavyCeiling`). Ignored while the machine's memory is unknown. */
+    /** Heavy class only: the bytes of memory the command is expected to use. Absent, or not a positive number, takes the unmatched weight (`LeaseOptions.unmatchedBytes`). Ignored while the machine's memory is unknown. */
     weight?: number;
     /**
      * `acquireLease` only: the command runs tests or apps on an iOS simulator, so it takes the simulator slot (one at a time, FIFO with the same priority
