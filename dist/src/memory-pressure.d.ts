@@ -73,7 +73,7 @@ export declare function sessionSlotsFromEnv(env?: NodeJS.ProcessEnv, warn?: (msg
 export declare function reservePctFromEnv(env?: NodeJS.ProcessEnv, warn?: (msg: string) => void): number;
 /**
  * `CO_LEASE_UNMATCHED_GB`, in GiB, as bytes: a plain decimal number above 0 (`4`, `1.5`), trimmed first. Anything else (`0`, a sign, an exponent, hex,
- * `""`, `Infinity`) keeps the default `DEFAULT_UNMATCHED_GB` and is reported.
+ * `""`, `Infinity`, a number whose bytes overflow) keeps the default `DEFAULT_UNMATCHED_GB` and is reported.
  */
 export declare function unmatchedBytesFromEnv(env?: NodeJS.ProcessEnv, warn?: (msg: string) => void): number;
 /** The bytes of `memsizeBytes` the heavy class may budget: what is left after the `reservePct` reserve. */

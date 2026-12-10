@@ -153,15 +153,16 @@ export function reservePctFromEnv(env = process.env, warn = warnOnce) {
 }
 /**
  * `CO_LEASE_UNMATCHED_GB`, in GiB, as bytes: a plain decimal number above 0 (`4`, `1.5`), trimmed first. Anything else (`0`, a sign, an exponent, hex,
- * `""`, `Infinity`) keeps the default `DEFAULT_UNMATCHED_GB` and is reported.
+ * `""`, `Infinity`, a number whose bytes overflow) keeps the default `DEFAULT_UNMATCHED_GB` and is reported.
  */
 export function unmatchedBytesFromEnv(env = process.env, warn = warnOnce) {
     const raw = env.CO_LEASE_UNMATCHED_GB;
     if (raw === undefined)
         return DEFAULT_UNMATCHED_GB * 2 ** 30;
     const gb = /^\d+(\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
-    if (gb > 0 && Number.isFinite(gb))
-        return gb * 2 ** 30;
+    const bytes = gb * 2 ** 30;
+    if (gb > 0 && Number.isFinite(bytes))
+        return bytes;
     warn(`ignoring invalid CO_LEASE_UNMATCHED_GB=${JSON.stringify(raw)}; keeping ${DEFAULT_UNMATCHED_GB}`);
     return DEFAULT_UNMATCHED_GB * 2 ** 30;
 }
