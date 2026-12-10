@@ -30,7 +30,7 @@ export { generateReport, formatReport } from "./report.js";
 export type { ReportData } from "./report.js";
 export { createRealProcessRunner } from "./real-process-runner.js";
 export { authBanner, claudeExecOptions, claudeSessionEnv, usesApiKeyBilling, API_CREDENTIAL_ENV_VARS, USE_API_KEY_ENV_VAR, } from "./claude-env.js";
-export { applyPressureOverride, cachedPressureSampler, defaultPressureSampler, heavyCapacity, leaseDirectory, pressurePolicyFromEnv, readMemoryPressure, readMemorySignals, sessionCapacity, reservePctFromEnv, sessionSlotsFromEnv, stopAtCritical, usableBytes, freeBytes, } from "./memory-pressure.js";
+export { applyPressureOverride, cachedPressureSampler, defaultPressureSampler, heavyCapacity, leaseDirectory, pressurePolicyFromEnv, readMemoryPressure, readMemorySignals, sessionCapacity, reservePctFromEnv, unmatchedBytesFromEnv, sessionSlotsFromEnv, stopAtCritical, usableBytes, freeBytes, } from "./memory-pressure.js";
 export type { MemorySignals, PressureLevel, PressurePolicy, PressureSampler } from "./memory-pressure.js";
 export { DEFAULT_STEP_TABLE, headroomCapacity, headroomStep, heavyBudget, RAMP_MS, sessionHeadroomCapacity } from "./headroom.js";
 export { defaultHeadroomSampler, levelView } from "./headroom-sampler.js";

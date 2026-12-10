@@ -17,6 +17,8 @@ export declare const FALLBACK_MAX_AGE_MS = 60000;
 export declare const DEFAULT_SESSION_SLOTS = 6;
 /** The share of `hw.memsize`, in percent, the heavy class leaves to the rest of the machine. */
 export declare const DEFAULT_RESERVE_PCT = 25;
+/** GiB a heavy command with no weight of its own is charged, before the cap at the usable bytes (`CO_LEASE_UNMATCHED_GB` replaces it). */
+export declare const DEFAULT_UNMATCHED_GB = 4;
 export declare const warnOnce: (msg: string) => void;
 /**
  * Reads the macOS pressure level. `null` means the darwin read failed, timed
@@ -69,6 +71,11 @@ export declare function pressurePolicyFromEnv(env?: NodeJS.ProcessEnv, warn?: (m
 export declare function sessionSlotsFromEnv(env?: NodeJS.ProcessEnv, warn?: (msg: string) => void): number;
 /** `CO_LEASE_RESERVE_PCT`, an integer from 0 to 99; an invalid value keeps the default and is reported. */
 export declare function reservePctFromEnv(env?: NodeJS.ProcessEnv, warn?: (msg: string) => void): number;
+/**
+ * `CO_LEASE_UNMATCHED_GB`, in GiB, as bytes: a plain decimal number above 0 (`4`, `1.5`), trimmed first. Anything else (`0`, a sign, an exponent, hex,
+ * `""`, `Infinity`) keeps the default `DEFAULT_UNMATCHED_GB` and is reported.
+ */
+export declare function unmatchedBytesFromEnv(env?: NodeJS.ProcessEnv, warn?: (msg: string) => void): number;
 /** The bytes of `memsizeBytes` the heavy class may budget: what is left after the `reservePct` reserve. */
 export declare const usableBytes: (memsizeBytes: number, reservePct: number) => number;
 /** Free bytes as `memsizeBytes × freePct / 100`; `undefined` when either is absent, never 0. */

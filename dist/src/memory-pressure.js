@@ -20,6 +20,8 @@ const DEFAULT_POLICY = { heavyCeiling: 4, heavyWarning: 1 };
 export const DEFAULT_SESSION_SLOTS = 6;
 /** The share of `hw.memsize`, in percent, the heavy class leaves to the rest of the machine. */
 export const DEFAULT_RESERVE_PCT = 25;
+/** GiB a heavy command with no weight of its own is charged, before the cap at the usable bytes (`CO_LEASE_UNMATCHED_GB` replaces it). */
+export const DEFAULT_UNMATCHED_GB = 4;
 const OVERRIDE_VALUE = "critical-as-warning";
 const stderrWarn = (msg) => {
     process.stderr.write(`[memory-pressure] ${msg}\n`);
@@ -148,6 +150,20 @@ export function reservePctFromEnv(env = process.env, warn = warnOnce) {
         return Number(raw.trim());
     warn(`ignoring invalid CO_LEASE_RESERVE_PCT=${JSON.stringify(raw)}; keeping ${DEFAULT_RESERVE_PCT}`);
     return DEFAULT_RESERVE_PCT;
+}
+/**
+ * `CO_LEASE_UNMATCHED_GB`, in GiB, as bytes: a plain decimal number above 0 (`4`, `1.5`), trimmed first. Anything else (`0`, a sign, an exponent, hex,
+ * `""`, `Infinity`) keeps the default `DEFAULT_UNMATCHED_GB` and is reported.
+ */
+export function unmatchedBytesFromEnv(env = process.env, warn = warnOnce) {
+    const raw = env.CO_LEASE_UNMATCHED_GB;
+    if (raw === undefined)
+        return DEFAULT_UNMATCHED_GB * 2 ** 30;
+    const gb = /^\d+(\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
+    if (gb > 0 && Number.isFinite(gb))
+        return gb * 2 ** 30;
+    warn(`ignoring invalid CO_LEASE_UNMATCHED_GB=${JSON.stringify(raw)}; keeping ${DEFAULT_UNMATCHED_GB}`);
+    return DEFAULT_UNMATCHED_GB * 2 ** 30;
 }
 /** The bytes of `memsizeBytes` the heavy class may budget: what is left after the `reservePct` reserve. */
 export const usableBytes = (memsizeBytes, reservePct) => Math.floor((memsizeBytes * (100 - reservePct)) / 100);

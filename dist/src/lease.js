@@ -23,7 +23,7 @@ import { defaultHeadroomSampler, levelView } from "./headroom-sampler.js";
 import { ensureOwnSubdir, isOwnDir, readLeaseRecord, readOwnFile } from "./lease-dir.js";
 import { BlockedTracker, describeBlock } from "./lease-blocked.js";
 import { leaseEventSink } from "./lease-events.js";
-import { DEFAULT_RESERVE_PCT, DEFAULT_SESSION_SLOTS, freeBytes, leaseDirectory, pressurePolicyFromEnv, reservePctFromEnv, sessionSlotsFromEnv, usableBytes, } from "./memory-pressure.js";
+import { DEFAULT_RESERVE_PCT, DEFAULT_SESSION_SLOTS, DEFAULT_UNMATCHED_GB, freeBytes, leaseDirectory, pressurePolicyFromEnv, reservePctFromEnv, sessionSlotsFromEnv, unmatchedBytesFromEnv, usableBytes, } from "./memory-pressure.js";
 import { describeBoundedFailure } from "./bounded-failure.js";
 import { isPid, pidAlive, PS_TIMEOUT_MS, psField, signalGroup } from "./ps.js";
 import { isLeaseRecord, leaseSuspension, readSuspensions, removeLeaseSuspension, removeSuspension, suspensionOf, writeSuspension } from "./suspensions.js";
@@ -688,7 +688,7 @@ function borrowedHandle(id, level, capacity, live) {
 }
 /**
  * The one weight rule: bytes when the class has a `budget` and the reading carries the machine's memory (a holder without a weight takes
- * the unmatched `usable / ceiling`), else every weight is 1 and the budget is the capacity, which is the count rule. With a free reading too,
+ * the unmatched weight, a fixed `unmatchedBytes` capped at `usable`), else every weight is 1 and the budget is the capacity, which is the count rule. With a free reading too,
  * the budget is free memory less the reserve plus the weight of the `live` holders older than `RAMP_MS` (younger ones have not grown into their
  * memory, so they are charged in full); without one it is the step's share of `usable`. `report` is the used/budget pair for the given
  * holders (with the `FreeBudget` inputs when asked, which `status` does), or `undefined` in count mode.
@@ -696,7 +696,7 @@ function borrowedHandle(id, level, capacity, live) {
 function weigh(opts, cls, { step, capacity = 0, signals }, live) {
     const memsize = positive(signals?.memsizeBytes);
     const usable = cls.budget && memsize !== undefined ? usableBytes(memsize, opts.reservePct ?? DEFAULT_RESERVE_PCT) : undefined;
-    const unmatched = usable === undefined ? 1 : usable / cls.ceiling(opts);
+    const unmatched = usable === undefined ? 1 : Math.min(positive(opts.unmatchedBytes) ?? DEFAULT_UNMATCHED_GB * 2 ** 30, usable);
     const of = (x) => (usable === undefined ? 1 : (x.weight ?? unmatched));
     const freeNow = signals ? freeBytes(signals) : undefined;
     const nowMs = (opts.now ?? Date.now)();
@@ -707,7 +707,7 @@ function weigh(opts, cls, { step, capacity = 0, signals }, live) {
 }
 /**
  * One admission attempt for a holder class: sample the step, then weigh and write holders under the mutex. Weights are bytes when the class
- * has a `budget` and the reading carries the machine's memory (the unmatched weight, `usable / ceiling`, stands in for a missing one),
+ * has a `budget` and the reading carries the machine's memory (the unmatched weight, a fixed `unmatchedBytes` capped at `usable`, stands in for a missing one),
  * else every weight is 1 and the budget is the capacity, which is the count rule. Admission is FIFO: a waiter (`ticketId` set) is
  * admitted when the live weights, those of the tickets that count as ahead of its own, and its own fit the budget, or when nothing
  * is live or ahead and the step is above 0 (a command heavier than the budget runs alone, and a head-of-line waiter blocks
@@ -790,7 +790,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                 const slotsAhead = others.filter(hasSlot);
                 const slotsFree = cls !== HEAVY || live.length + slotsAhead.length < capacity;
                 const taken = [...live, ...ahead].reduce((sum, x) => sum + weightOf(x), 0);
-                // A relative slack of 1e-12 absorbs the rounding of `usable / ceiling` sums and is far below a byte.
+                // A relative slack of 1e-12 absorbs the rounding of the step's share of `usable` and is far below a byte.
                 const fits = taken + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length + ahead.length === 0 && snap.step > 0);
                 // The gates are machine-wide, so a gated waiter waits for every older gated ticket that could be admitted, however many slots are free:
                 // FIFO holds among gated tickets, and the next gated start's settle time goes to the highest priority, then the oldest.
@@ -1235,6 +1235,7 @@ export function defaultLeaseOptions(env = process.env, overrides = {}) {
         policy: pressurePolicyFromEnv(env, tagged),
         sessionSlots: sessionSlotsFromEnv(env, tagged),
         reservePct: reservePctFromEnv(env, tagged),
+        unmatchedBytes: unmatchedBytesFromEnv(env, tagged),
         inheritedHolderId: env.CO_LEASE_HOLDER || undefined,
         cpuTimes: osCpuTicks,
         processCommand: (pgid) => psField(pgid, "command", { timeoutMs: PROCESS_COMMAND_TIMEOUT_MS }),
