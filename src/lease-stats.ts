@@ -2,7 +2,7 @@
  * Statistics over the lease's event log (`heavy-queue stats`): where the log is read, the figures computed from it and
  * how they are printed. Read-only: no lock, no write, no ticket.
  */
-import { lstatSync } from "node:fs";
+import { lstatSync, type Stats } from "node:fs";
 import { join } from "node:path";
 import { BLOCKED_REASONS, type BlockedReason } from "./lease-blocked.js";
 import { isOwnDir, readOwnFile } from "./lease-dir.js";
@@ -110,24 +110,38 @@ const TS_LENGTH = 24;
 
 const EMPTY_WINDOW: EventWindow = { events: [], logFrom: null, skippedLines: 0 };
 
+const isMissing = (err: unknown): boolean => (err as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
+
 /**
  * The events of `dir`'s log at or after `sinceMs`, oldest first. Read-only and lock-free: the directory must pass
  * `isOwnDir`, each file is read through `readOwnFile` (so a symlink, FIFO or foreign file reads as absent and nothing
  * blocks), a missing file reads as empty, and a line is parsed only when its `ts` prefix is in the window. A rotation
  * between the two reads leaves both names on one file; the later read, the rotated name, is kept so each event counts once.
+ * With `deps.strict`, only a missing directory or file reads as empty, and one that exists but is refused or fails to read throws.
  */
 export function readEventWindow(dir: string, sinceMs: number, deps: EventReadDeps = {}): EventWindow {
   const read = deps.readOwnFile ?? readOwnFile;
+  const unreadable = (err: unknown): undefined => {
+    if (deps.strict && !isMissing(err)) throw err;
+    return undefined;
+  };
+  let st: Stats;
   try {
-    if (!isOwnDir(lstatSync(dir))) return EMPTY_WINDOW;
-  } catch {
+    st = lstatSync(dir);
+  } catch (err) {
+    unreadable(err);
+    return EMPTY_WINDOW;
+  }
+  if (!isOwnDir(st)) {
+    unreadable(new Error(`${dir} is not a directory this user owns`));
     return EMPTY_WINDOW;
   }
   const file = (name: string) => {
+    const path = join(dir, name);
     try {
-      return read(join(dir, name));
-    } catch {
-      return undefined;
+      return read(path) ?? unreadable(new Error(`${path} is not a regular file this user owns`));
+    } catch (err) {
+      return unreadable(err);
     }
   };
   const current = file(EVENTS_FILE);
@@ -378,10 +392,14 @@ export function summaryOf(stats: QueueStats): QueueSummary {
   };
 }
 
-/** The summary of the last 24 hours ending at `nowMs`, from the log under `dir` and the live queue in `status`. Read-only; a missing log is an empty window. */
-export function summarizeQueue(dir: string, status: LeaseStatus, nowMs: number, _deps: Pick<EventReadDeps, "readOwnFile"> = {}): QueueSummary {
+/**
+ * The summary of the last 24 hours ending at `nowMs`, from the log under `dir` and the live queue in `status`. Read-only; a
+ * missing log is an empty window, and a log that exists but cannot be read throws (the strict read), so `status` reports
+ * `statsError` instead of an idle queue.
+ */
+export function summarizeQueue(dir: string, status: LeaseStatus, nowMs: number, deps: Pick<EventReadDeps, "readOwnFile"> = {}): QueueSummary {
   const sinceMs = nowMs - SUMMARY_WINDOW_MS;
-  const window = readEventWindow(dir, sinceMs);
+  const window = readEventWindow(dir, sinceMs, { ...deps, strict: true });
   return summaryOf(computeQueueStats(window.events, currentQueue(status), sinceMs, nowMs, window));
 }
 
