@@ -178,9 +178,9 @@ function unlessGone(read) {
 const positive = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined);
 function parseHolder(text) {
     try {
-        const { priority, ...rec } = JSON.parse(text) ?? {};
-        // A `priority` that is not the string "high" reads as absent, as on a ticket.
-        return isPid(rec?.pid) && (rec.childPid === undefined || isPid(rec.childPid)) && typeof rec.startedAt === "number" && (rec.expiresAt === undefined || Number.isFinite(rec.expiresAt)) ? { ...rec, weight: positive(rec.weight), resumedAt: positive(rec.resumedAt), claimedAt: positive(rec.claimedAt), ...(priority === "high" && { priority }), parent: typeof rec.parent === "string" ? rec.parent : undefined } : null;
+        const { priority, label, ...rec } = JSON.parse(text) ?? {};
+        // A `priority` that is not the string "high" reads as absent, as on a ticket; a `label` that is neither a string nor null reads as absent, which is how an older build's record reads.
+        return isPid(rec?.pid) && (rec.childPid === undefined || isPid(rec.childPid)) && typeof rec.startedAt === "number" && (rec.expiresAt === undefined || Number.isFinite(rec.expiresAt)) ? { ...rec, weight: positive(rec.weight), resumedAt: positive(rec.resumedAt), claimedAt: positive(rec.claimedAt), ...(priority === "high" && { priority }), ...((typeof label === "string" || label === null) && { label }), parent: typeof rec.parent === "string" ? rec.parent : undefined } : null;
     }
     catch {
         return null;
@@ -589,10 +589,23 @@ const removeTicket = (opts, cls, id) => rmSync(join(opts.dir, cls.waiting, `${id
 // after the first `=` or `://` is recorded, whatever the quoting, so `NAME=value` credentials and `user:token@` URLs are
 // cut off. Secrets with neither marker before them (`-p pass`, `Authorization:` headers) are not; such callers pass a label.
 const CUT = /=|:\/\//;
+/** The one cut for a recorded label: the holder's `command` and the job label of the events and the record both go through it, so they cannot drift. */
+const cutLabel = (text) => text.slice(0, COMMAND_MAX);
+/**
+ * The fields that say whose job an event is about, for the heavy and simulator classes (never the sessions class, whose holders are not queue jobs):
+ * `priority` always, and `label` exactly when the caller gave one. Command text never reaches an event: only a label the caller chose.
+ */
+function jobFields(cls, { label, priority }) {
+    if (cls.name === "sessions")
+        return {};
+    return { priority: priority ?? "normal", ...(label != null && { label: cutLabel(label) }) };
+}
+/** `jobFields` from a holder record. A record without a `label` key was written by an older build (or is a sessions holder), so it gets no fields rather than reading as an unlabelled new job. */
+const recordJobFields = (cls, rec) => (rec.label === undefined ? {} : jobFields(cls, rec));
 /** The caller's label verbatim, else the command up to its first `=` or `://` plus `…`; then truncated. */
 function recordedCommand({ command, label }) {
     if (label !== undefined)
-        return label.slice(0, COMMAND_MAX);
+        return cutLabel(label);
     const cut = CUT.exec(command);
     return (cut ? `${command.slice(0, cut.index + cut[0].length)}…` : command).slice(0, COMMAND_MAX);
 }
@@ -610,6 +623,8 @@ function createHolder(opts, cls, meta, command, admission, holderId, parent) {
         rec.suspendable = true;
     if (meta.priority === "high")
         rec.priority = "high";
+    if (cls.name !== "sessions")
+        rec.label = meta.jobLabel === undefined ? null : cutLabel(meta.jobLabel);
     if (parent !== undefined)
         rec.parent = parent;
     if (positive(meta.weight) !== undefined)
@@ -679,7 +694,7 @@ function createHolder(opts, cls, meta, command, admission, holderId, parent) {
             catch {
                 // Already reaped.
             }
-            emit(opts, cls, { type: "release", id, heldMs: now() - rec.startedAt, ...(outcome?.exitCode !== undefined && { exitCode: outcome.exitCode }) });
+            emit(opts, cls, { type: "release", id, heldMs: now() - rec.startedAt, ...(outcome?.exitCode !== undefined && { exitCode: outcome.exitCode }), ...recordJobFields(cls, rec) });
         },
     };
 }
@@ -861,7 +876,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
     if (blockedEvent)
         emit(opts, cls, { type: "blocked", waitedMs, level, step: snap.step, ...blockedEvent });
     if (r.kind === "admitted" && !r.borrowed)
-        emit(opts, cls, { type: "acquire", id: r.handle.id, ...r.handle.admission, step: snap.step, ...blocked?.summary(waitedMs) });
+        emit(opts, cls, { type: "acquire", id: r.handle.id, ...r.handle.admission, step: snap.step, ...jobFields(cls, { label: meta.jobLabel, priority: meta.priority }), ...blocked?.summary(waitedMs) });
     if (orphan)
         continueDeadOwner(opts, orphan);
     return r;
@@ -916,7 +931,7 @@ export function tryAcquireLease(opts, meta) {
         return r.handle;
     const code = r.kind === "error" ? diskFullCode(r.error) : undefined;
     if (code !== undefined) {
-        emit(opts, HEAVY, { type: "timeout", refused: "disk-full", waitedMs: 0 });
+        emit(opts, HEAVY, { type: "timeout", refused: "disk-full", waitedMs: 0, ...jobFields(HEAVY, { label: meta.jobLabel, priority: meta.priority }) });
         return null;
     }
     return r.kind === "error" && r.level !== "critical" ? failOpen(opts, HEAVY, r.level, r.capacity, 0, "io-error", r.error) : null;
@@ -1015,6 +1030,7 @@ async function acquireWithSimulator(opts, meta, wait) {
         command: meta.command,
         cwd: meta.cwd,
         ...(meta.label !== undefined && { label: meta.label }),
+        ...(meta.jobLabel !== undefined && { jobLabel: meta.jobLabel }),
         ...(meta.priority !== undefined && { priority: meta.priority }),
         ...(detached && { detached: { id: detached.id, sessionPid: detached.sessionPid, get expiresAt() { return deadline(); } } }),
     };
@@ -1051,7 +1067,7 @@ async function acquireWithSimulator(opts, meta, wait) {
                 const waitedMs = now() - startMs;
                 if (wait.maxWaitMs !== undefined && waitedMs >= wait.maxWaitMs) {
                     const { level } = snapshot(opts, SIMULATOR);
-                    emit(opts, SIMULATOR, { type: "timeout", refused: "max-wait", waitedMs, level });
+                    emit(opts, SIMULATOR, { type: "timeout", refused: "max-wait", waitedMs, level, ...jobFields(SIMULATOR, { label: meta.jobLabel, priority: meta.priority }) });
                     return { refused: "max-wait", waitedMs, level, live: liveOf(opts, SIMULATOR).length, slot: "simulator" };
                 }
                 const pollMs = opts.pollMs ?? POLL_MS;
@@ -1117,11 +1133,12 @@ async function pollForLease(opts, cls, meta, wait, ticketId, from) {
     const start = from.startMs ?? now();
     let busySince;
     const blocked = new BlockedTracker();
+    const job = jobFields(cls, { label: meta.jobLabel, priority: meta.priority });
     for (;;) {
         const waitedMs = now() - start;
         if (wait.signal?.aborted) {
             const { level } = snapshot(opts, cls);
-            emit(opts, cls, { type: "timeout", refused: "stopped", waitedMs, level });
+            emit(opts, cls, { type: "timeout", refused: "stopped", waitedMs, level, ...job });
             return { refused: "stopped", waitedMs, level, live: 0 };
         }
         const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked, from);
@@ -1132,7 +1149,7 @@ async function pollForLease(opts, cls, meta, wait, ticketId, from) {
         busySince = r.kind === "busy" ? (busySince ?? now()) : undefined;
         const code = r.kind === "error" ? diskFullCode(r.error) : undefined;
         if (code !== undefined) {
-            emit(opts, cls, { type: "timeout", refused: "disk-full", waitedMs, ...blocked.summary(waitedMs) });
+            emit(opts, cls, { type: "timeout", refused: "disk-full", waitedMs, ...job, ...blocked.summary(waitedMs) });
             return { refused: "disk-full", waitedMs, level: r.level, live: 0, code };
         }
         if (r.level !== "critical") {
@@ -1143,7 +1160,7 @@ async function pollForLease(opts, cls, meta, wait, ticketId, from) {
         }
         const status = r.kind === "error" ? { level: r.level, capacity: r.capacity, step: r.step, signals: r.signals, live: [] } : statusOf(opts, cls, r);
         const refuse = (refused, level, live) => {
-            emit(opts, cls, { type: "timeout", refused, waitedMs, ...(refused === "stopped" && { level }), ...blocked.summary(waitedMs) });
+            emit(opts, cls, { type: "timeout", refused, waitedMs, ...(refused === "stopped" && { level }), ...job, ...blocked.summary(waitedMs) });
             return { refused, waitedMs, level, live };
         };
         if (wait.stopWhen?.(status)) {
@@ -1182,7 +1199,7 @@ export function releaseHolder(opts, id) {
         const rec = text === undefined ? null : parseHolder(text);
         if (rec?.expiresAt === undefined || unlessGone(() => (unlinkSync(file), true)) === undefined)
             return false;
-        emit(opts, cls, { type: "release", id, heldMs: (opts.now ?? Date.now)() - rec.startedAt });
+        emit(opts, cls, { type: "release", id, heldMs: (opts.now ?? Date.now)() - rec.startedAt, ...recordJobFields(cls, rec) });
         return true;
     };
     return [HEAVY, SIMULATOR].map(remove).some(Boolean);

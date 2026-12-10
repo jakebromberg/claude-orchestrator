@@ -54,7 +54,7 @@ export function parseHeavyQueueArgs(argv) {
         return undefined;
     const high = priority === "high";
     const command = rest[0] === "--shell" && rest.length === 2 ? { shell: rest[1] } : rest[0] === "--" && rest.length >= 2 ? { argv: rest.slice(1) } : undefined;
-    return command && { kind: "run", label: label ?? "unlabelled", ...command, ...(noSuspend && { noSuspend }), ...(high && { priority: "high" }), gated: true, background: true, suspendable: true, uncapped: true };
+    return command && { kind: "run", label: label ?? "unlabelled", ...(label !== undefined && { jobLabel: label }), ...command, ...(noSuspend && { noSuspend }), ...(high && { priority: "high" }), gated: true, background: true, suspendable: true, uncapped: true };
 }
 /** `watch`'s process side: the lease read through `d` with options built once, the terminal and signals through `process`. */
 export function processWatchDeps(d, opts, notes) {
