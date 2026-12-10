@@ -1,8 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { readEventWindow } from "../src/lease-stats.js";
+import type { LeaseOptions, LeaseStatus } from "../src/lease.js";
+import { statusView } from "../src/lease-run.js";
+import { readEventWindow, summarizeQueue } from "../src/lease-stats.js";
 
 const T0 = Date.UTC(2026, 11, 9, 12, 0, 0);
 const iso = (ms: number): string => new Date(ms).toISOString();
@@ -82,5 +84,70 @@ describe("readEventWindow", () => {
     write("events.jsonl", [line(T0, "x")]);
     symlinkSync(lease(), join(dir, "linked"));
     expect(readEventWindow(join(dir, "linked"), T0)).toEqual({ events: [], logFrom: null, skippedLines: 0 });
+  });
+});
+
+describe("summarizeQueue's log read (issue #359)", () => {
+  const NOW = T0 + 3_600_000;
+  const STATUS = { level: "normal", capacity: 1, step: 4, signals: null, live: [] } as unknown as LeaseStatus;
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "lease-stats-summary-"));
+    mkdirSync(join(dir, "lease"), { mode: 0o700 });
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+  const lease = (): string => join(dir, "lease");
+  const write = (name: string, lines: string[]): void => writeFileSync(join(lease(), name), lines.map((l) => `${l}\n`).join(""));
+  const asRoot = process.getuid?.() === 0;
+
+  it("reads a missing directory, missing files and an empty file as an idle window, not as unreadable", () => {
+    expect(summarizeQueue(join(dir, "nowhere"), STATUS, NOW).started).toBe(0);
+    expect(summarizeQueue(lease(), STATUS, NOW).started).toBe(0);
+    write("events.jsonl", []);
+    expect(summarizeQueue(lease(), STATUS, NOW).started).toBe(0);
+    write("events.jsonl", [line(T0, "a")]);
+    expect(summarizeQueue(lease(), STATUS, NOW).started).toBe(1);
+  });
+
+  it.skipIf(asRoot)("throws for a log file it cannot open, which status shows as statsError and not as 0 started", () => {
+    write("events.jsonl", [line(T0, "a")]);
+    chmodSync(join(lease(), "events.jsonl"), 0o000);
+    expect(() => summarizeQueue(lease(), STATUS, NOW)).toThrow();
+    const view = statusView({ leaseStatus: () => STATUS, queueSummary: (_opts, status) => summarizeQueue(lease(), status, NOW) }, {} as LeaseOptions);
+    expect(view.statsError).toBe(true);
+    expect(view).not.toHaveProperty("stats");
+  });
+
+  it("throws for a log file the reader refuses: a symlink at either name, or a file it will not read (foreign)", () => {
+    writeFileSync(join(dir, "target.jsonl"), `${line(T0, "linked")}\n`);
+    symlinkSync(join(dir, "target.jsonl"), join(lease(), "events.jsonl.1"));
+    expect(() => summarizeQueue(lease(), STATUS, NOW)).toThrow();
+    rmSync(join(lease(), "events.jsonl.1"));
+    symlinkSync(join(dir, "target.jsonl"), join(lease(), "events.jsonl"));
+    expect(() => summarizeQueue(lease(), STATUS, NOW)).toThrow();
+    const refused = (path: string) => (path.endsWith(".1") ? undefined : { text: `${line(T0, "mine")}\n`, mtimeMs: 0, ino: 1 });
+    expect(() => summarizeQueue(lease(), STATUS, NOW, { readOwnFile: refused })).toThrow();
+  });
+
+  it("throws when a read fails with an I/O error other than a missing file", () => {
+    const eio = (): never => {
+      throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+    };
+    expect(() => summarizeQueue(lease(), STATUS, NOW, { readOwnFile: eio })).toThrow("EIO");
+    const missing = (): never => {
+      throw Object.assign(new Error("ENOENT: no such file"), { code: "ENOENT" });
+    };
+    expect(summarizeQueue(lease(), STATUS, NOW, { readOwnFile: missing }).started).toBe(0);
+  });
+
+  it("throws for a lease directory that is a symlink", () => {
+    write("events.jsonl", [line(T0, "a")]);
+    symlinkSync(lease(), join(dir, "linked"));
+    expect(() => summarizeQueue(join(dir, "linked"), STATUS, NOW)).toThrow();
+  });
+
+  it("leaves the stats reader's contract alone: without strict, an unreadable file still reads as empty", () => {
+    write("events.jsonl", [line(T0, "a")]);
+    expect(readEventWindow(lease(), T0, { readOwnFile: () => undefined }).events).toEqual([]);
   });
 });

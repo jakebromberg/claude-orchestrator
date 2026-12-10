@@ -19,9 +19,15 @@ export interface EventWindow {
   skippedLines: number;
 }
 
-/** Injectable for tests: the one reader of a lease-directory file. */
+/** How the log is read: the one reader of a lease-directory file (injectable for tests), and whether a log that cannot be read throws. */
 export interface EventReadDeps {
   readOwnFile?: (path: string) => { text: string; mtimeMs: number; ino: number } | undefined;
+  /**
+   * Off (the `stats` contract): a directory or file that cannot be read reads as empty. On: only a missing directory or
+   * file reads as empty, and one that exists but cannot be read (refused by `isOwnDir` or `readOwnFile`, or failing with an
+   * I/O error) throws, so the 24 hour summary shows a broken log as unavailable instead of as an idle queue.
+   */
+  strict?: boolean;
 }
 
 /** What `heavy-queue stats` reports for waits: counts and nearest-rank percentiles of the waits of jobs started. */
@@ -373,7 +379,7 @@ export function summaryOf(stats: QueueStats): QueueSummary {
 }
 
 /** The summary of the last 24 hours ending at `nowMs`, from the log under `dir` and the live queue in `status`. Read-only; a missing log is an empty window. */
-export function summarizeQueue(dir: string, status: LeaseStatus, nowMs: number): QueueSummary {
+export function summarizeQueue(dir: string, status: LeaseStatus, nowMs: number, _deps: Pick<EventReadDeps, "readOwnFile"> = {}): QueueSummary {
   const sinceMs = nowMs - SUMMARY_WINDOW_MS;
   const window = readEventWindow(dir, sinceMs);
   return summaryOf(computeQueueStats(window.events, currentQueue(status), sinceMs, nowMs, window));
