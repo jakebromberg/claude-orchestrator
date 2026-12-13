@@ -3,7 +3,10 @@
  * `PostToolUse` / `PostToolUseFailure` hook on `Bash` that decides whether a
  * command is heavy. `PreToolUse` takes a lease slot for a heavy command (waiting up to 450 s) as a detached holder
  * of the Claude Code process (`CO_LEASE_SESSION_PID`) and lets the command run unchanged; the Post events release it
- * by id. The hook never rewrites the command and never fails a call: any error prints nothing and exits 0.
+ * by id. When no slot frees within the 450 s and heavy-queue is an executable file at its path, the hook rewrites the
+ * command once, to `heavy-queue run --label … --shell '<command>'` as a background call, since the queue waits with no
+ * cap and returns the command's own exit code; every other refusal, and a missing heavy-queue, is a deny. Apart from
+ * that reroute the hook never rewrites a command and never fails a call: any error prints nothing and exits 0.
  *
  * The matcher has two rules and errs toward heavy: a miss runs a heavy command unleased, a false match costs only a
  * wait. (1) Text that contains `cli-lease.js` or `claude-orchestrator-lease` anywhere is not heavy, so the hook never
@@ -22,6 +25,7 @@
  * `xcodebuild` with a `test` or `test-without-building` action and a destination that names an iOS simulator (or a bare `id=`, taken as
  * one) or `-sdk iphonesimulator`, a repo's iOS test wrapper script (`scripts/ios-unit-tests.sh`), or `simctl boot`; a `platform=macOS` destination is not one.
  */
+import { accessSync, constants, statSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -821,6 +825,40 @@ const TOOL_USE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const DENY_BACKGROUND = "lease: run heavy commands in the foreground so the lease can track them";
 const positive = (n) => typeof n === "number" && Number.isFinite(n) && n > 0;
 const decision = (fields) => `${JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", ...fields } })}\n`;
+const REROUTE_REASON = "lease: no slot freed in 450s, so the command was moved to the heavy-queue; it runs in the background and its exit code is unchanged";
+const LABEL_MAX = 60;
+/** Whether `file` is an executable regular file, the only thing a reroute can hand a command to. */
+function isRunnable(file) {
+    try {
+        if (!statSync(file).isFile())
+            return false;
+        accessSync(file, constants.X_OK);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * The queue label's text for a command: its first line cut to 60 characters, with every character outside a plain
+ * safe set dropped so the label can sit inside double quotes unescaped.
+ */
+const labelSummary = (command) => command.split("\n")[0].replace(/[^A-Za-z0-9 _./:=@+,-]/g, "").replace(/\s+/g, " ").trim().slice(0, LABEL_MAX).trim() || "heavy command";
+/**
+ * The decision that moves a command to `heavy-queue run`: allow, with the whole original input carried over (the
+ * hook's `updatedInput` replaces the input object) and the command wrapped and set to run in the background, since
+ * the queue's wait has no cap and can pass the foreground limit.
+ */
+function rerouteDecision(heavyQueue, input, command) {
+    const wrapped = `${heavyQueue} run --label "lease-hook: ${labelSummary(command)}" --shell ${shellQuote(command)}`;
+    return decision({
+        permissionDecision: "allow",
+        permissionDecisionReason: REROUTE_REASON,
+        // `permissionDecisionReason` of an allow reaches only the debug log; the model needs to know why its command changed.
+        additionalContext: REROUTE_REASON,
+        updatedInput: { ...input, command: wrapped, run_in_background: true },
+    });
+}
 /**
  * The call's Bash timeout, capped at 10 min so `expiresAt` stays inside the lease's 660 s TTL cap: its own
  * `timeout`, else the session's `BASH_DEFAULT_TIMEOUT_MS`, else 2 min.
@@ -863,8 +901,14 @@ async function handleEvent(stdin, io) {
     const weight = weightFor(command, cwd, env, () => { });
     const simulator = isSimulatorHookCommand(command, () => isHeavyQueueShim(io.heavyQueuePath ?? defaultHeavyQueuePath()));
     const got = await acquireLease(opts, { command, cwd, detached, ...(weight !== undefined && { weight }), ...(simulator && { simulator: true }) }, { maxWaitMs: WAIT_MS });
-    if (!("leased" in got))
-        io.out(decision({ permissionDecision: "deny", permissionDecisionReason: formatRefusal(got, leaseStatus(opts)) }));
+    if (!("leased" in got)) {
+        // Only a plain wait that ran out is rerouted; a full disk and any other refusal keep the deny, and so does a missing heavy-queue.
+        const heavyQueue = io.heavyQueuePath ?? defaultHeavyQueuePath();
+        if (got.refused === "max-wait" && isRunnable(heavyQueue))
+            io.out(rerouteDecision(heavyQueue, input.tool_input, command));
+        else
+            io.out(decision({ permissionDecision: "deny", permissionDecisionReason: formatRefusal(got, leaseStatus(opts)) }));
+    }
     else if (got.leased)
         io.out(decision({ additionalContext: formatAdmitted(got.admission) }));
 }

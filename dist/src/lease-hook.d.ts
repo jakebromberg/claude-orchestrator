@@ -3,7 +3,10 @@
  * `PostToolUse` / `PostToolUseFailure` hook on `Bash` that decides whether a
  * command is heavy. `PreToolUse` takes a lease slot for a heavy command (waiting up to 450 s) as a detached holder
  * of the Claude Code process (`CO_LEASE_SESSION_PID`) and lets the command run unchanged; the Post events release it
- * by id. The hook never rewrites the command and never fails a call: any error prints nothing and exits 0.
+ * by id. When no slot frees within the 450 s and heavy-queue is an executable file at its path, the hook rewrites the
+ * command once, to `heavy-queue run --label … --shell '<command>'` as a background call, since the queue waits with no
+ * cap and returns the command's own exit code; every other refusal, and a missing heavy-queue, is a deny. Apart from
+ * that reroute the hook never rewrites a command and never fails a call: any error prints nothing and exits 0.
  *
  * The matcher has two rules and errs toward heavy: a miss runs a heavy command unleased, a false match costs only a
  * wait. (1) Text that contains `cli-lease.js` or `claude-orchestrator-lease` anywhere is not heavy, so the hook never
