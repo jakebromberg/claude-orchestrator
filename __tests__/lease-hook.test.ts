@@ -479,7 +479,7 @@ describe("hook events", () => {
   /** A stand-in for heavy-queue: an executable file at the path the hook is told. */
   const stubHeavyQueue = (): string => {
     const file = join(tmp, "heavy-queue");
-    writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(file, '#!/bin/sh\nexec node "$HOME/x/dist/src/cli-heavy-queue.js" "$@"\n', { mode: 0o755 });
     return file;
   };
   const record = (id: string): Record<string, unknown> => JSON.parse(readFileSync(holderFile(id), "utf8")) as Record<string, unknown>;
@@ -619,6 +619,16 @@ describe("hook events", () => {
         expect(JSON.parse(out).hookSpecificOutput).toMatchObject({ permissionDecision: "allow", updatedInput: { run_in_background: true } });
       });
 
+      it("single-quotes a heavy-queue path that holds characters outside the plain set", async () => {
+        fillSlot();
+        const dirWithSpace = join(tmp, "a b");
+        mkdirSync(dirWithSpace);
+        const file = join(dirWithSpace, "heavy-queue");
+        writeFileSync(file, '#!/bin/sh\nexec node "$HOME/x/dist/src/cli-heavy-queue.js" "$@"\n', { mode: 0o755 });
+        const { out } = await run(pre(), {}, {}, file);
+        expect(JSON.parse(out).hookSpecificOutput.updatedInput.command).toBe(`'${file}' run --label "lease-hook: npm test" --shell 'npm test'`);
+      });
+
       it("still records the timeout event and takes no slot", async () => {
         fillSlot();
         await run(pre(), {}, {}, stubHeavyQueue());
@@ -631,7 +641,8 @@ describe("hook events", () => {
     it.each<[string, (file: string) => void]>([
       ["a missing file", () => {}],
       ["a directory", (file) => mkdirSync(file)],
-      ["a file that is not executable", (file) => writeFileSync(file, "#!/bin/sh\n", { mode: 0o644 })],
+      ["a file that is not executable", (file) => writeFileSync(file, '#!/bin/sh\nexec node "$HOME/x/dist/src/cli-heavy-queue.js" "$@"\n', { mode: 0o644 })],
+      ["an executable file that is not the shim", (file) => writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 })],
     ])("denies with the no-slot line when heavy-queue is %s", async (_name, make) => {
       fillSlot();
       const file = join(tmp, "heavy-queue");

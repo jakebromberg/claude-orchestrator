@@ -896,16 +896,22 @@ const decision = (fields: Record<string, unknown>): string => `${JSON.stringify(
 const REROUTE_REASON = "lease: no slot freed in 450s, so the command was moved to the heavy-queue; it runs in the background and its exit code is unchanged";
 const LABEL_MAX = 60;
 
-/** Whether `file` is an executable regular file, the only thing a reroute can hand a command to. */
-function isRunnable(file: string): boolean {
+/**
+ * Whether a reroute can hand a command to `file`: an executable regular file that is the front-end shim, the same test
+ * that exempts `heavy-queue run` from the hook, so the rewritten command is never gated again and the queue takes its own slot.
+ */
+function canRunQueue(file: string): boolean {
   try {
     if (!statSync(file).isFile()) return false;
     accessSync(file, constants.X_OK);
-    return true;
+    return isHeavyQueueShim(file);
   } catch {
     return false;
   }
 }
+
+/** The path as a shell word: bare when it holds only plain characters, so `heavy-queue run` still reads as the exempt form, else single-quoted. */
+const pathWord = (file: string): string => (/^[A-Za-z0-9_./-]+$/.test(file) ? file : shellQuote(file));
 
 /**
  * The queue label's text for a command: its first line cut to 60 characters, with every character outside a plain
@@ -920,7 +926,7 @@ const labelSummary = (command: string): string =>
  * the queue's wait has no cap and can pass the foreground limit.
  */
 function rerouteDecision(heavyQueue: string, input: NonNullable<HookInput["tool_input"]>, command: string): string {
-  const wrapped = `${heavyQueue} run --label "lease-hook: ${labelSummary(command)}" --shell ${shellQuote(command)}`;
+  const wrapped = `${pathWord(heavyQueue)} run --label "lease-hook: ${labelSummary(command)}" --shell ${shellQuote(command)}`;
   return decision({
     permissionDecision: "allow",
     permissionDecisionReason: REROUTE_REASON,
@@ -971,7 +977,7 @@ async function handleEvent(stdin: string, io: HookIo): Promise<void> {
   if (!("leased" in got)) {
     // Only a plain wait that ran out is rerouted; a full disk and any other refusal keep the deny, and so does a missing heavy-queue.
     const heavyQueue = io.heavyQueuePath ?? defaultHeavyQueuePath();
-    if (got.refused === "max-wait" && isRunnable(heavyQueue)) io.out(rerouteDecision(heavyQueue, input.tool_input!, command));
+    if (got.refused === "max-wait" && canRunQueue(heavyQueue)) io.out(rerouteDecision(heavyQueue, input.tool_input!, command));
     else io.out(decision({ permissionDecision: "deny", permissionDecisionReason: formatRefusal(got, leaseStatus(opts)) }));
   }
   else if (got.leased) io.out(decision({ additionalContext: formatAdmitted(got.admission) }));
