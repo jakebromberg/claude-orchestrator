@@ -8,6 +8,7 @@ import { hookEntryScript, isHeavyCommand, isHeavyHookCall, preFilterWords, runHo
 import { failFsCall, isolatedLeaseEnv, scriptedLease, unwritableLeaseDir, type FakeLeaseClock, type ScriptedLease } from "./helpers/lease.js";
 
 const CLI = "/opt/co/dist/src/cli-lease.js";
+const REROUTE_REASON = "lease: no slot freed in 450s, so the command was moved to the heavy-queue; it runs in the background and its exit code is unchanged";
 const QUOTED_CLI = '"${CO_HOME:-$HOME/Developer/claude-orchestrator}/dist/src/cli-lease.js"';
 
 const HEAVY = [
@@ -443,7 +444,12 @@ describe("hook events", () => {
   const pre = (input: Record<string, unknown> = {}, over: Record<string, unknown> = {}): string => call("PreToolUse", over, input);
 
   /** Runs the hook with the real option builder from `env`; only the clock, the sleeper, the liveness probe and the sampler are scripted. */
-  const run = async (stdin: string, envOver: NodeJS.ProcessEnv = {}, lease: Partial<LeaseOptions> = {}): Promise<{ code: number; out: string }> => {
+  const run = async (
+    stdin: string,
+    envOver: NodeJS.ProcessEnv = {},
+    lease: Partial<LeaseOptions> = {},
+    heavyQueuePath: string = join(tmp, "no-heavy-queue"),
+  ): Promise<{ code: number; out: string }> => {
     const env = isolatedLeaseEnv(dir, { CO_LEASE_HOOK: "on", CO_LEASE_SESSION_PID: String(SESSION), BASH_DEFAULT_TIMEOUT_MS: undefined, ...envOver });
     let out = "";
     // The directory, policy and warner come from `env` (the real builder); the scripted rest is injected.
@@ -453,12 +459,29 @@ describe("hook events", () => {
       readStdin: async () => stdin,
       out: (t) => void (out += t),
       lease: injected,
+      heavyQueuePath,
     });
     return { code, out };
   };
   const admitted = (line: string): string => JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: line } }) + "\n";
   const denied = (reason: string): string =>
     JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } }) + "\n";
+  const rerouted = (command: string, input: Record<string, unknown>): string =>
+    JSON.stringify({
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "allow",
+        permissionDecisionReason: REROUTE_REASON,
+        additionalContext: REROUTE_REASON,
+        updatedInput: { ...input, command, run_in_background: true },
+      },
+    }) + "\n";
+  /** A stand-in for heavy-queue: an executable file at the path the hook is told. */
+  const stubHeavyQueue = (): string => {
+    const file = join(tmp, "heavy-queue");
+    writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
+    return file;
+  };
   const record = (id: string): Record<string, unknown> => JSON.parse(readFileSync(holderFile(id), "utf8")) as Record<string, unknown>;
 
   beforeEach(() => {
@@ -568,6 +591,74 @@ describe("hook events", () => {
       expect(out).toBe(denied("lease: no slot after 450s (pressure=normal, capacity 1, 1 live: 7002 npm test); rerun the command — this is not a test failure"));
       expect(holders()).toEqual(["hook-other.json"]);
       expect(events).toContainEqual(expect.objectContaining({ type: "timeout", refused: "max-wait", waitedMs: 450_000, class: "heavy", blockedMs: expect.any(Object) }));
+    });
+
+    describe("no slot after 450 s, heavy-queue present (the reroute)", () => {
+      // [name, original input, expected label summary, expected quoted command text]
+      it.each<[string, Record<string, unknown>, string, string]>([
+        ["a plain command", { command: "npm test" }, "npm test", "'npm test'"],
+        ["a command with single quotes", { command: "npm test -- -t 'a b' && echo it's" }, "npm test -- -t a b echo its", `'npm test -- -t '\\''a b'\\'' && echo it'\\''s'`],
+        ["a command with double quotes, a dollar sign and a backtick", { command: 'FOO="$(pwd)" npm test `x`' }, "FOO=pwd npm test x", `'FOO="$(pwd)" npm test \`x\`'`],
+        ["a multi-line command", { command: "npm ci\nnpm test" }, "npm ci", "'npm ci\nnpm test'"],
+        ["a long command, cut to 60 characters", { command: `npm test ${"x".repeat(100)}` }, `npm test ${"x".repeat(51)}`, `'npm test ${"x".repeat(100)}'`],
+        ["every other field kept, a given timeout and description included", { command: "npm test", timeout: 300_000, description: "Run tests", dangerouslyDisableSandbox: false }, "npm test", "'npm test'"],
+      ])("allows with updatedInput for %s", async (_name, input, summary, quoted) => {
+        fillSlot();
+        const queue = stubHeavyQueue();
+        const { code, out } = await run(pre(input), {}, {}, queue);
+        const command = `${queue} run --label "lease-hook: ${summary}" --shell ${quoted}`;
+        expect(code).toBe(0);
+        expect(out).toBe(rerouted(command, input));
+        expect(holders()).toEqual(["hook-other.json"]);
+      });
+
+      it("reroutes after a critical-pressure wait too, and a lease directory that cannot be written", async () => {
+        level = "critical";
+        const queue = stubHeavyQueue();
+        const { out } = await run(pre(), { CO_LEASE_DIR: unwritableLeaseDir(tmp) }, {}, queue);
+        expect(JSON.parse(out).hookSpecificOutput).toMatchObject({ permissionDecision: "allow", updatedInput: { run_in_background: true } });
+      });
+
+      it("still records the timeout event and takes no slot", async () => {
+        fillSlot();
+        await run(pre(), {}, {}, stubHeavyQueue());
+        expect(events).toContainEqual(expect.objectContaining({ type: "timeout", refused: "max-wait", waitedMs: 450_000 }));
+        expect(holders()).toEqual(["hook-other.json"]);
+      });
+    });
+
+    // [name, what is at the heavy-queue path]
+    it.each<[string, (file: string) => void]>([
+      ["a missing file", () => {}],
+      ["a directory", (file) => mkdirSync(file)],
+      ["a file that is not executable", (file) => writeFileSync(file, "#!/bin/sh\n", { mode: 0o644 })],
+    ])("denies with the no-slot line when heavy-queue is %s", async (_name, make) => {
+      fillSlot();
+      const file = join(tmp, "heavy-queue");
+      make(file);
+      const { out } = await run(pre(), {}, {}, file);
+      expect(out).toBe(denied("lease: no slot after 450s (pressure=normal, capacity 1, 1 live: 7002 npm test); rerun the command — this is not a test failure"));
+    });
+
+    it("denies a full disk even with heavy-queue present", async () => {
+      const restore = failFsCall("openSync", (p) => p.endsWith(".mutex"), "ENOSPC");
+      try {
+        const { out } = await run(pre(), {}, {}, stubHeavyQueue());
+        expect(out).toBe(denied("lease: the disk is full (ENOSPC); free space before running heavy commands — do not rerun"));
+      } finally {
+        restore();
+      }
+    });
+
+    it("denies run_in_background even with heavy-queue present, without waiting", async () => {
+      const { out } = await run(pre({ run_in_background: true }), {}, {}, stubHeavyQueue());
+      expect(out).toBe(denied(DENY_BACKGROUND));
+      expect(fake.sleeps).toEqual([]);
+    });
+
+    it("does not reroute a command that is admitted", async () => {
+      const { out } = await run(pre(), {}, {}, stubHeavyQueue());
+      expect(out).toBe(admitted("lease: admitted after 0s (pressure=normal, 1/1 live)"));
     });
 
     it("denies at critical, whatever the lease directory", async () => {
