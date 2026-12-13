@@ -827,18 +827,23 @@ const positive = (n) => typeof n === "number" && Number.isFinite(n) && n > 0;
 const decision = (fields) => `${JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", ...fields } })}\n`;
 const REROUTE_REASON = "lease: no slot freed in 450s, so the command was moved to the heavy-queue; it runs in the background and its exit code is unchanged";
 const LABEL_MAX = 60;
-/** Whether `file` is an executable regular file, the only thing a reroute can hand a command to. */
-function isRunnable(file) {
+/**
+ * Whether a reroute can hand a command to `file`: an executable regular file that is the front-end shim, the same test
+ * that exempts `heavy-queue run` from the hook, so the rewritten command is never gated again and the queue takes its own slot.
+ */
+function canRunQueue(file) {
     try {
         if (!statSync(file).isFile())
             return false;
         accessSync(file, constants.X_OK);
-        return true;
+        return isHeavyQueueShim(file);
     }
     catch {
         return false;
     }
 }
+/** The path as a shell word: bare when it holds only plain characters, so `heavy-queue run` still reads as the exempt form, else single-quoted. */
+const pathWord = (file) => (/^[A-Za-z0-9_./-]+$/.test(file) ? file : shellQuote(file));
 /**
  * The queue label's text for a command: its first line cut to 60 characters, with every character outside a plain
  * safe set dropped so the label can sit inside double quotes unescaped.
@@ -850,7 +855,7 @@ const labelSummary = (command) => command.split("\n")[0].replace(/[^A-Za-z0-9 _.
  * the queue's wait has no cap and can pass the foreground limit.
  */
 function rerouteDecision(heavyQueue, input, command) {
-    const wrapped = `${heavyQueue} run --label "lease-hook: ${labelSummary(command)}" --shell ${shellQuote(command)}`;
+    const wrapped = `${pathWord(heavyQueue)} run --label "lease-hook: ${labelSummary(command)}" --shell ${shellQuote(command)}`;
     return decision({
         permissionDecision: "allow",
         permissionDecisionReason: REROUTE_REASON,
@@ -904,7 +909,7 @@ async function handleEvent(stdin, io) {
     if (!("leased" in got)) {
         // Only a plain wait that ran out is rerouted; a full disk and any other refusal keep the deny, and so does a missing heavy-queue.
         const heavyQueue = io.heavyQueuePath ?? defaultHeavyQueuePath();
-        if (got.refused === "max-wait" && isRunnable(heavyQueue))
+        if (got.refused === "max-wait" && canRunQueue(heavyQueue))
             io.out(rerouteDecision(heavyQueue, input.tool_input, command));
         else
             io.out(decision({ permissionDecision: "deny", permissionDecisionReason: formatRefusal(got, leaseStatus(opts)) }));
