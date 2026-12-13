@@ -22,11 +22,11 @@ describe("the hook", () => {
   const names = (sub: string): string[] => (existsSync(join(dir, sub)) ? readdirSync(join(dir, sub)).sort() : []);
   const call = (event: string, command: string, over: Record<string, unknown> = {}, input: Record<string, unknown> = {}): string =>
     JSON.stringify({ hook_event_name: event, tool_name: "Bash", tool_use_id: "toolu_1", cwd: "/work", tool_input: { command, ...input }, ...over });
-  const run = async (stdin: string, heavyQueuePath?: string): Promise<string> => {
+  const run = async (stdin: string, heavyQueuePath: string = join(tmp, "no-heavy-queue")): Promise<string> => {
     const env = isolatedLeaseEnv(dir, { CO_LEASE_HOOK: "on", CO_LEASE_SESSION_PID: String(SESSION), CO_LEASE_SLOTS: "4", BASH_DEFAULT_TIMEOUT_MS: undefined });
     let out = "";
     const { dir: _dir, policy: _policy, warn: _warn, ...injected } = scripted.opts();
-    await runHook([], { env, readStdin: async () => stdin, out: (t) => void (out += t), lease: injected, ...(heavyQueuePath && { heavyQueuePath }) });
+    await runHook([], { env, readStdin: async () => stdin, out: (t) => void (out += t), lease: injected, heavyQueuePath });
     return out;
   };
 
@@ -77,6 +77,20 @@ describe("the hook", () => {
     expect(names("holders")).toEqual([]);
     expect(names("simulator")).toEqual(["hook-other.json"]);
     expect(scripted.events).toContainEqual(expect.objectContaining({ type: "timeout", refused: "max-wait", waitedMs: 450_000, class: "simulator" }));
+  });
+
+  it("reroutes a second simulator call through heavy-queue after 450 s when the shim is present", async () => {
+    scripted.alive.add(7002);
+    plantHolder(scripted, "hook-other", { pid: 7002, command: "s1: ios unit tests", expiresAt: scripted.clock.ms + 600_000 }, { sub: "simulator" });
+    const queue = join(tmp, "heavy-queue");
+    writeFileSync(queue, '#!/bin/sh\nexec node "$HOME/x/dist/src/cli-heavy-queue.js" "$@"\n', { mode: 0o755 });
+    const out = await run(call("PreToolUse", XCODE), queue);
+    const decision = JSON.parse(out).hookSpecificOutput;
+    expect(decision).toMatchObject({ permissionDecision: "allow", updatedInput: { run_in_background: true } });
+    expect(decision.updatedInput.command).toBe(
+      `${queue} run --label "lease-hook: xcodebuild test -scheme X -destination platform=iOS Simulato" --shell 'xcodebuild test -scheme X -destination '\\''${SIM}'\\'''`,
+    );
+    expect(names("simulator")).toEqual(["hook-other.json"]);
   });
 
   it("lets a heavy-only call through while a simulator call holds the simulator slot", async () => {
