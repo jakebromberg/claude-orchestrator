@@ -842,8 +842,8 @@ function canRunQueue(file) {
         return false;
     }
 }
-/** The path as a shell word: bare when it holds only plain characters, so `heavy-queue run` still reads as the exempt form, else single-quoted. */
-const pathWord = (file) => (/^[A-Za-z0-9_./-]+$/.test(file) ? file : shellQuote(file));
+/** The path as a shell word, backslash-escaping each character outside the plain set, so `heavy-queue run` still reads as the exempt form (a quoted path would put a quote between the two words). */
+const pathWord = (file) => file.replace(/[^A-Za-z0-9_./-]/g, "\\$&");
 /**
  * The queue label's text for a command: its first line cut to 60 characters, with every character outside a plain
  * safe set dropped so the label can sit inside double quotes unescaped.
