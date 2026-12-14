@@ -619,14 +619,16 @@ describe("hook events", () => {
         expect(JSON.parse(out).hookSpecificOutput).toMatchObject({ permissionDecision: "allow", updatedInput: { run_in_background: true } });
       });
 
-      it("single-quotes a heavy-queue path that holds characters outside the plain set", async () => {
+      it("backslash-escapes a heavy-queue path that holds characters outside the plain set, and the result is still exempt from the hook", async () => {
         fillSlot();
         const dirWithSpace = join(tmp, "a b");
         mkdirSync(dirWithSpace);
         const file = join(dirWithSpace, "heavy-queue");
         writeFileSync(file, '#!/bin/sh\nexec node "$HOME/x/dist/src/cli-heavy-queue.js" "$@"\n', { mode: 0o755 });
         const { out } = await run(pre(), {}, {}, file);
-        expect(JSON.parse(out).hookSpecificOutput.updatedInput.command).toBe(`'${file}' run --label "lease-hook: npm test" --shell 'npm test'`);
+        const command = JSON.parse(out).hookSpecificOutput.updatedInput.command;
+        expect(command).toBe(`${file.replace(" ", "\\ ")} run --label "lease-hook: npm test" --shell 'npm test'`);
+        expect(isHeavyCommand(command, [], () => true)).toBe(false);
       });
 
       it("still records the timeout event and takes no slot", async () => {
