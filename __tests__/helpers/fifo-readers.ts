@@ -60,7 +60,8 @@ export const FIFO_READERS: Record<string, { file: string; expected: unknown; run
     file: "p.json",
     expected: false,
     run: (dir) => {
-      const call = JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "bazel test //..." } });
+      // A command no built-in heavy pattern matches, so only the patterns file could make it heavy.
+      const call = JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "buck2 test //..." } });
       return isHeavyHookCall(call, { CO_LEASE_HOOK: "on", CO_LEASE_PATTERNS_FILE: join(dir, "p.json") });
     },
   },
