@@ -21,7 +21,7 @@ import { isWithinWindow, tryLockOnce } from "./file-lock.js";
 import { headroomCapacity, heavyBudget, MAX_STEP, RAMP_MS, sessionHeadroomCapacity, simulatorCapacity } from "./headroom.js";
 import { defaultHeadroomSampler, levelView } from "./headroom-sampler.js";
 import { ensureOwnSubdir, isOwnDir, readLeaseRecord, readOwnFile } from "./lease-dir.js";
-import { BlockedTracker, describeBlock } from "./lease-blocked.js";
+import { BlockedTracker, describeBlock, describeJoin } from "./lease-blocked.js";
 import { leaseEventSink } from "./lease-events.js";
 import { DEFAULT_RESERVE_PCT, DEFAULT_SESSION_SLOTS, DEFAULT_UNMATCHED_GB, freeBytes, leaseDirectory, pressurePolicyFromEnv, reservePctFromEnv, sessionSlotsFromEnv, unmatchedBytesFromEnv, usableBytes, } from "./memory-pressure.js";
 import { describeBoundedFailure } from "./bounded-failure.js";
@@ -807,6 +807,20 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                 const slotsAhead = others.filter(hasSlot);
                 const slotsFree = cls !== HEAVY || live.length + slotsAhead.length < capacity;
                 const taken = [...live, ...ahead].reduce((sum, x) => sum + weightOf(x), 0);
+                if (blocked?.takeJoinPoll()) {
+                    // Logging only, so a throw here (the outer catch would read it as an I/O error and fail open) must never change the decision. Read-only, from the lists this poll already holds.
+                    try {
+                        blocked.setJoined(describeJoin({
+                            waiting: line.filter((t) => t.eligible && t.id !== ticketId).length,
+                            ahead: ahead.length,
+                            live: live.length,
+                            ...(usable !== undefined && { aheadWeight: ahead.reduce((sum, x) => sum + weightOf(x), 0), liveWeight: live.reduce((sum, x) => sum + weightOf(x), 0) }),
+                        }));
+                    }
+                    catch {
+                        // The depth is not recorded; the decision stands.
+                    }
+                }
                 // A relative slack of 1e-12 absorbs the rounding of the step's share of `usable` and is far below a byte.
                 const fits = taken + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length + ahead.length === 0 && snap.step > 0);
                 // The gates are machine-wide, so a gated waiter waits for every older gated ticket that could be admitted, however many slots are free:
@@ -878,7 +892,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
     if (blockedEvent)
         emit(opts, cls, { type: "blocked", waitedMs, level, step: snap.step, ...blockedEvent });
     if (r.kind === "admitted" && !r.borrowed)
-        emit(opts, cls, { type: "acquire", id: r.handle.id, ...r.handle.admission, step: snap.step, ...jobFields(cls, { label: meta.jobLabel, priority: meta.priority }), ...blocked?.summary(waitedMs) });
+        emit(opts, cls, { type: "acquire", id: r.handle.id, ...r.handle.admission, step: snap.step, ...jobFields(cls, { label: meta.jobLabel, priority: meta.priority }), ...blocked?.summary(waitedMs), ...blocked?.joinedField() });
     if (orphan)
         continueDeadOwner(opts, orphan);
     return r;
@@ -1045,7 +1059,8 @@ async function acquireWithSimulator(opts, meta, wait) {
     wait.signal?.addEventListener("abort", onAbort, { once: true });
     try {
         for (;;) {
-            const simulator = await acquire(opts, SIMULATOR, simMeta, { ...wait, onWait: onSimulatorWait }, detached?.id, { startMs, holderId, ...(heavyFrom !== undefined && { parent: heavyFrom, holdsHeavy: true }) });
+            const simulatorLine = new BlockedTracker();
+            const simulator = await acquire(opts, SIMULATOR, simMeta, { ...wait, onWait: onSimulatorWait }, detached?.id, { startMs, holderId, tracker: simulatorLine, ...(heavyFrom !== undefined && { parent: heavyFrom, holdsHeavy: true }) });
             if (!("leased" in simulator))
                 return { ...simulator, slot: "simulator" };
             // The simulator class failed open: the command still takes its heavy slot.
@@ -1072,7 +1087,7 @@ async function acquireWithSimulator(opts, meta, wait) {
                 const waitedMs = now() - startMs;
                 if (wait.maxWaitMs !== undefined && waitedMs >= wait.maxWaitMs) {
                     const { level } = snapshot(opts, SIMULATOR);
-                    emit(opts, SIMULATOR, { type: "timeout", refused: "max-wait", waitedMs, level, ...jobFields(SIMULATOR, { label: meta.jobLabel, priority: meta.priority }) });
+                    emit(opts, SIMULATOR, { type: "timeout", refused: "max-wait", waitedMs, level, ...jobFields(SIMULATOR, { label: meta.jobLabel, priority: meta.priority }), ...simulatorLine.joinedField() });
                     return { refused: "max-wait", waitedMs, level, live: liveOf(opts, SIMULATOR).length, slot: "simulator" };
                 }
                 const pollMs = opts.pollMs ?? POLL_MS;
@@ -1137,13 +1152,13 @@ async function pollForLease(opts, cls, meta, wait, ticketId, from) {
     const { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), pollMs = POLL_MS } = opts;
     const start = from.startMs ?? now();
     let busySince;
-    const blocked = new BlockedTracker();
+    const blocked = from.tracker ?? new BlockedTracker();
     const job = jobFields(cls, { label: meta.jobLabel, priority: meta.priority });
     for (;;) {
         const waitedMs = now() - start;
         if (wait.signal?.aborted) {
             const { level } = snapshot(opts, cls);
-            emit(opts, cls, { type: "timeout", refused: "stopped", waitedMs, level, ...job });
+            emit(opts, cls, { type: "timeout", refused: "stopped", waitedMs, level, ...job, ...blocked.joinedField() });
             return { refused: "stopped", waitedMs, level, live: 0 };
         }
         const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked, from);
@@ -1154,7 +1169,7 @@ async function pollForLease(opts, cls, meta, wait, ticketId, from) {
         busySince = r.kind === "busy" ? (busySince ?? now()) : undefined;
         const code = r.kind === "error" ? diskFullCode(r.error) : undefined;
         if (code !== undefined) {
-            emit(opts, cls, { type: "timeout", refused: "disk-full", waitedMs, ...job, ...blocked.summary(waitedMs) });
+            emit(opts, cls, { type: "timeout", refused: "disk-full", waitedMs, ...job, ...blocked.summary(waitedMs), ...blocked.joinedField() });
             return { refused: "disk-full", waitedMs, level: r.level, live: 0, code };
         }
         if (r.level !== "critical") {
@@ -1165,7 +1180,7 @@ async function pollForLease(opts, cls, meta, wait, ticketId, from) {
         }
         const status = r.kind === "error" ? { level: r.level, capacity: r.capacity, step: r.step, signals: r.signals, live: [] } : statusOf(opts, cls, r);
         const refuse = (refused, level, live) => {
-            emit(opts, cls, { type: "timeout", refused, waitedMs, ...(refused === "stopped" && { level }), ...job, ...blocked.summary(waitedMs) });
+            emit(opts, cls, { type: "timeout", refused, waitedMs, ...(refused === "stopped" && { level }), ...job, ...blocked.summary(waitedMs), ...blocked.joinedField() });
             return { refused, waitedMs, level, live };
         };
         if (wait.stopWhen?.(status)) {
