@@ -196,7 +196,7 @@ export interface LeaseOptions {
   pollMs?: number;
   /** Overrides of the control loops' timings (`ControlTimings`); absent fields take `SUSPEND_MIN_STOP_MS`, `RESUMED_MIN_RUN_MS`, `GATE_CPU_WINDOW_MS` and `GATE_SETTLE_MS`. */
   control?: Partial<ControlTimings>;
-  /** Whether the CPU rules are in force (`CO_LEASE_CPU_RULES`, default on). */
+  /** Whether the CPU rules are in force (`cpuRulesFromEnv`, `CO_LEASE_CPU_RULES`); absent means on. */
   cpuRules?: boolean;
   /** Reads the CPU tick counters for the gated tickets' CPU gate; absent, or a throw or empty read, means the CPU is unknown and passes. */
   cpuTimes?(): CpuTicks;
@@ -663,7 +663,8 @@ function gateFailures(opts: LeaseOptions, live: HolderInfo[], nowMs: number): Ga
   const { busy, average } = cpuReadings(opts, nowMs, cpuWindowMs);
   const spaced = markElapsed(opts.dir, "lastAdmit", nowMs, settleMs);
   const reading = average ?? busy;
-  return { cpu: !(reading !== null && reading < GATE_CPU_BUSY), spacing: !spaced, suspended: live.some((h) => h.suspended) };
+  const rules = opts.cpuRules !== false;
+  return { cpu: rules && !(reading !== null && reading < GATE_CPU_BUSY), spacing: !spaced, suspended: rules && live.some((h) => h.suspended) };
 }
 
 const byAge = (a: HolderInfo, b: HolderInfo): number => a.startedAt - b.startedAt || (a.id < b.id ? -1 : 1);
@@ -712,7 +713,7 @@ export function suspendNewest(opts: LeaseOptions, handle: LeaseHandle, pgid: num
     const free = signals?.freePct;
     why = [
       step === 0 && "step 0",
-      busy !== null && busy >= SUSPEND_CPU_BUSY && `CPU ${Math.round(busy * 100)}% busy`,
+      opts.cpuRules !== false && busy !== null && busy >= SUSPEND_CPU_BUSY && `CPU ${Math.round(busy * 100)}% busy`,
       free !== undefined && free <= SUSPEND_FREE_PCT && `${free}% memory free`,
     ].filter(Boolean).join(", ");
     if (why && markElapsed(opts.dir, "lastSuspend", nowMs, SUSPEND_SPACING_MS)) {
@@ -785,7 +786,8 @@ export function resumeOldest(opts: LeaseOptions, handle: LeaseHandle, pgid: numb
     const stoppedAt = Date.parse(held.at);
     // The minimum stop is there to stop CPU flapping; a stop for memory or step 0 frees no CPU and only gives the pager time to push the job out, so it is not held for.
     const forCpu = /\bCPU\b/.test(held.reason) || !/memory free|step 0/.test(held.reason);
-    const stoppedLongEnough = !forCpu || stoppedAt > nowMs || nowMs - stoppedAt >= controlOf(opts).minStopMs;
+    const rules = opts.cpuRules !== false;
+    const stoppedLongEnough = !rules || !forCpu || stoppedAt > nowMs || nowMs - stoppedAt >= controlOf(opts).minStopMs;
     const { live } = scanHolders(opts, HEAVY);
     // A suspended holder whose front end cannot tick does not hold the line: one whose front end is gone is `attempt()`'s to continue, and one that has stopped beating (a stopped shell) stays stopped, as its owner left it.
     // The caller's own holder can tick by definition, whatever its last beat says.
@@ -793,7 +795,7 @@ export function resumeOldest(opts: LeaseOptions, handle: LeaseHandle, pgid: numb
     const running = live.filter((h) => !h.suspended);
     // With nothing else running, stopping this holder relieves no leased load (the CPU reading is work outside the lease), and a stopped holder is live: gated tickets are not ready and the count refuses every acquire. So it resumes whatever the CPU and the minimum stop; the memory test below still holds.
     const alone = running.length === 0;
-    if (oldest?.id === handle.id && (alone || (stoppedLongEnough && busy !== null && busy < RESUME_CPU_BUSY))) {
+    if (oldest?.id === handle.id && (alone || (stoppedLongEnough && (!rules || (busy !== null && busy < RESUME_CPU_BUSY))))) {
       // Weighed over the holders summed below only: another suspended holder's weight would otherwise be added back to the free budget without being charged against it.
       const { usable, budget, of, free } = weigh(opts, HEAVY, snap, [...running, oldest]);
       const freePct = snap.signals?.freePct;
@@ -1519,10 +1521,16 @@ export function leaseStatus(opts: LeaseOptions): LeaseStatus {
  * The writer is wrapped once so it cannot change what the lease does: a writer that throws is silenced (the line is dropped and nothing reports it), so pass a bound function,
  * and the returned `warn` is that wrapper, not the caller's function.
  */
-/** `CO_LEASE_CPU_RULES`: stub. */
+/**
+ * `CO_LEASE_CPU_RULES`: `off` (trimmed, any case) turns the CPU rules off, `on` or absent keeps them; anything else keeps them and is reported.
+ * Off, a gated ticket waits on neither the CPU busy share nor a suspended holder, no holder is stopped for CPU, and a holder stopped for CPU resumes without the minimum stop or the CPU test; memory and step 0 keep their rules, and the CPU is still sampled.
+ */
 export function cpuRulesFromEnv(env: NodeJS.ProcessEnv = process.env, warn: (msg: string) => void = () => {}): boolean {
-  void env;
-  void warn;
+  const raw = env.CO_LEASE_CPU_RULES;
+  if (raw === undefined) return true;
+  const v = raw.trim().toLowerCase();
+  if (v === "off") return false;
+  if (v !== "on") warn(`ignoring invalid CO_LEASE_CPU_RULES=${JSON.stringify(raw)}; keeping on`);
   return true;
 }
 
@@ -1560,6 +1568,7 @@ export function defaultLeaseOptions(
     sessionSlots: sessionSlotsFromEnv(env, tagged),
     reservePct: reservePctFromEnv(env, tagged),
     unmatchedBytes: unmatchedBytesFromEnv(env, tagged),
+    cpuRules: cpuRulesFromEnv(env, warn),
     inheritedHolderId: env.CO_LEASE_HOLDER || undefined,
     cpuTimes: osCpuTicks,
     processCommand: (pgid) => psField(pgid, "command", { timeoutMs: PROCESS_COMMAND_TIMEOUT_MS }),
