@@ -196,6 +196,8 @@ export interface LeaseOptions {
   pollMs?: number;
   /** Overrides of the control loops' timings (`ControlTimings`); absent fields take `SUSPEND_MIN_STOP_MS`, `RESUMED_MIN_RUN_MS`, `GATE_CPU_WINDOW_MS` and `GATE_SETTLE_MS`. */
   control?: Partial<ControlTimings>;
+  /** Whether the CPU rules are in force (`CO_LEASE_CPU_RULES`, default on). */
+  cpuRules?: boolean;
   /** Reads the CPU tick counters for the gated tickets' CPU gate; absent, or a throw or empty read, means the CPU is unknown and passes. */
   cpuTimes?(): CpuTicks;
   /** The `CO_LEASE_HOLDER` id this process inherited; a live one admits a nested acquire at once. */
@@ -1517,6 +1519,13 @@ export function leaseStatus(opts: LeaseOptions): LeaseStatus {
  * The writer is wrapped once so it cannot change what the lease does: a writer that throws is silenced (the line is dropped and nothing reports it), so pass a bound function,
  * and the returned `warn` is that wrapper, not the caller's function.
  */
+/** `CO_LEASE_CPU_RULES`: stub. */
+export function cpuRulesFromEnv(env: NodeJS.ProcessEnv = process.env, warn: (msg: string) => void = () => {}): boolean {
+  void env;
+  void warn;
+  return true;
+}
+
 export function defaultLeaseOptions(
   env: NodeJS.ProcessEnv = process.env,
   overrides: { level?: PressureSampler; warn?: (msg: string) => void } = {},
