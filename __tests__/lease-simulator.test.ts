@@ -475,6 +475,18 @@ describe("simulator holder class", () => {
       expect(readdirSync(join(one.dir, "simulator-waiting"))).toEqual(["nested.json"]);
     });
 
+    it("gives the refusal after a yield the depth its last simulator poll saw when it joined that line (issue #377)", { timeout: 10_000 }, async () => {
+      const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
+      heavyFull(one, ["parent"]);
+      plantTicket(one, "nested", 5, { holdsHeavy: true, ready: false }, { sub: "simulator-waiting" });
+      keepFresh(one, "nested", 5, { holdsHeavy: true, ready: false });
+      const r = await acquireLease(guarded(one), sim, { maxWaitMs: 20_000 });
+      expect(r).toMatchObject({ refused: "max-wait", slot: "simulator" });
+      const timeouts = one.events.filter((e) => e.type === "timeout");
+      expect(timeouts).toHaveLength(1);
+      expect(timeouts[0]).toMatchObject({ class: "simulator", joined: { waiting: 1, ahead: 0, live: 0 } });
+    });
+
     it("is still taken when the parent's heavy holder vanished while the nested command waited for the simulator slot", { timeout: 10_000 }, async () => {
       const one = scriptedLease(join(tmp, "one"), { policy: { heavyCeiling: 1, heavyWarning: 1 } });
       heavyFull(one, ["parent", "other"]);
