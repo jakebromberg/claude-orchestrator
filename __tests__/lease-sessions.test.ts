@@ -249,7 +249,10 @@ describe("session holder class", () => {
         );
         const got = await row.acquire(o, weighted ? { ...meta, weight: 8 * GIB } : meta, { maxWaitMs: 1_000 });
         expect(got).toMatchObject({ refused: "disk-full", code: "ENOSPC" });
-        expect(lease.events).toContainEqual({ type: "timeout", refused: "disk-full", waitedMs: expect.any(Number), class: row.cls, ...(row.cls === "heavy" && { priority: "normal" }) });
+        // Only the mutex write fails before the poll measures the line it joined; a holder or ticket write fails after it (issue #377).
+        const live = row.write === "ticket" ? 1 : 0;
+        const joined = { waiting: 0, ahead: 0, live, ...(weighted && { aheadWeight: 0, liveWeight: live * 8 * GIB }) };
+        expect(lease.events).toContainEqual({ type: "timeout", refused: "disk-full", waitedMs: expect.any(Number), class: row.cls, ...(row.cls === "heavy" && { priority: "normal" }), ...(row.write !== "mutex" && { joined }) });
         expect(lease.events.some((e) => e.type === "fail-open")).toBe(false);
         if (row.write === "ticket") {
           expect(attempted).not.toHaveLength(0);

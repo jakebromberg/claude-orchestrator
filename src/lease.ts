@@ -21,7 +21,7 @@ import { isWithinWindow, tryLockOnce } from "./file-lock.js";
 import { headroomCapacity, heavyBudget, MAX_STEP, RAMP_MS, sessionHeadroomCapacity, simulatorCapacity, type FreeBudget } from "./headroom.js";
 import { defaultHeadroomSampler, levelView, type HeadroomReading, type HeadroomSampler } from "./headroom-sampler.js";
 import { ensureOwnSubdir, isOwnDir, readLeaseRecord, readOwnFile } from "./lease-dir.js";
-import { BlockedTracker, describeBlock, type BlockedDetail, type BlockedReason, type BlockedSummary, type GateFailures } from "./lease-blocked.js";
+import { BlockedTracker, describeBlock, describeJoin, type BlockedDetail, type BlockedReason, type BlockedSummary, type GateFailures, type QueueDepth } from "./lease-blocked.js";
 import { leaseEventSink } from "./lease-events.js";
 import {
   DEFAULT_RESERVE_PCT,
@@ -137,13 +137,15 @@ export type LeaseEvent = (
       /** Only on a ticket that was refused at least once, as on `timeout`: see `BlockedSummary`. `backfillMs` is the time of polls where the waiter fit against the live holders alone and no gate, `behindGated` or step 0 held it. Each interval between two refused polls goes to the earlier poll's reasons. */
       blockedMs?: Partial<Record<BlockedReason, number>>;
       backfillMs?: number;
+      /** The line the waiter joined, measured at its first poll past the mutex (see `QueueDepth`): on the heavy, simulator and sessions classes, and absent on a `tryAcquireLease` admission and on an event an older build wrote, which is unknown and never 0. */
+      joined?: QueueDepth;
     }
   /** A refused poll of a ticketed waiter whose reason set differs from its previous poll's (at most 20 per ticket); `waitedMs` is the wait so far. */
   | ({ type: "blocked"; id: string; waitedMs: number; level: PressureLevel; step: number } & BlockedDetail)
   | { type: "release"; id: string; heldMs: number; exitCode?: number; priority?: LeasePriority; label?: string }
   | { type: "reap"; id: string; reason: ReapReason }
   /** `level` is the confirmed level of a `stopped` refusal. */
-  | ({ type: "timeout"; refused: "max-wait" | "stopped" | "disk-full"; waitedMs: number; level?: PressureLevel; priority?: LeasePriority; label?: string } & Partial<BlockedSummary>)
+  | ({ type: "timeout"; refused: "max-wait" | "stopped" | "disk-full"; waitedMs: number; level?: PressureLevel; priority?: LeasePriority; label?: string; joined?: QueueDepth } & Partial<BlockedSummary>)
   /** `code` and `message` describe the I/O error; a busy mutex has neither. */
   | { type: "fail-open"; reason: "mutex-busy" | "io-error"; waitedMs: number; code?: string; message?: string }
   /** A SIGSTOP or SIGCONT the lease sent to a holder's group; `reason` is the trigger, or `dead-owner` for the continue of a group whose front end is gone. */
@@ -1103,6 +1105,21 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
         const slotsAhead = others.filter(hasSlot);
         const slotsFree = cls !== HEAVY || live.length + slotsAhead.length < capacity;
         const taken = [...live, ...ahead].reduce((sum, x) => sum + weightOf(x), 0);
+        if (blocked?.takeJoinPoll()) {
+          // Logging only, so a throw here (the outer catch would read it as an I/O error and fail open) must never change the decision. Read-only, from the lists this poll already holds.
+          try {
+            blocked.setJoined(
+              describeJoin({
+                waiting: line.filter((t) => t.eligible && t.id !== ticketId).length,
+                ahead: ahead.length,
+                live: live.length,
+                ...(usable !== undefined && { aheadWeight: ahead.reduce((sum, x) => sum + weightOf(x), 0), liveWeight: live.reduce((sum, x) => sum + weightOf(x), 0) }),
+              }),
+            );
+          } catch {
+            // The depth is not recorded; the decision stands.
+          }
+        }
         // A relative slack of 1e-12 absorbs the rounding of the step's share of `usable` and is far below a byte.
         const fits = taken + myWeight <= budget * (1 + 1e-12) || (usable !== undefined && live.length + ahead.length === 0 && snap.step > 0);
         // The gates are machine-wide, so a gated waiter waits for every older gated ticket that could be admitted, however many slots are free:
@@ -1163,7 +1180,7 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
     emit(opts, cls, { type: "reap", id, reason });
   }
   if (blockedEvent) emit(opts, cls, { type: "blocked", waitedMs, level, step: snap.step, ...blockedEvent });
-  if (r.kind === "admitted" && !r.borrowed) emit(opts, cls, { type: "acquire", id: r.handle.id!, ...r.handle.admission, step: snap.step, ...jobFields(cls, { label: meta.jobLabel, priority: meta.priority }), ...blocked?.summary(waitedMs) });
+  if (r.kind === "admitted" && !r.borrowed) emit(opts, cls, { type: "acquire", id: r.handle.id!, ...r.handle.admission, step: snap.step, ...jobFields(cls, { label: meta.jobLabel, priority: meta.priority }), ...blocked?.summary(waitedMs), ...blocked?.joinedField() });
   if (orphan) continueDeadOwner(opts, orphan);
   return r;
 }
@@ -1337,7 +1354,8 @@ async function acquireWithSimulator(opts: LeaseOptions, meta: HolderMeta, wait: 
   wait.signal?.addEventListener("abort", onAbort, { once: true });
   try {
     for (;;) {
-      const simulator = await acquire(opts, SIMULATOR, simMeta, { ...wait, onWait: onSimulatorWait }, detached?.id, { startMs, holderId, ...(heavyFrom !== undefined && { parent: heavyFrom, holdsHeavy: true as const }) });
+      const simulatorLine = new BlockedTracker();
+      const simulator = await acquire(opts, SIMULATOR, simMeta, { ...wait, onWait: onSimulatorWait }, detached?.id, { startMs, holderId, tracker: simulatorLine, ...(heavyFrom !== undefined && { parent: heavyFrom, holdsHeavy: true as const }) });
       if (!("leased" in simulator)) return { ...simulator, slot: "simulator" };
       // The simulator class failed open: the command still takes its heavy slot.
       const heavyNow = heavyHolderOf(opts, inherited);
@@ -1359,7 +1377,7 @@ async function acquireWithSimulator(opts: LeaseOptions, meta: HolderMeta, wait: 
         const waitedMs = now() - startMs;
         if (wait.maxWaitMs !== undefined && waitedMs >= wait.maxWaitMs) {
           const { level } = snapshot(opts, SIMULATOR);
-          emit(opts, SIMULATOR, { type: "timeout", refused: "max-wait", waitedMs, level, ...jobFields(SIMULATOR, { label: meta.jobLabel, priority: meta.priority }) });
+          emit(opts, SIMULATOR, { type: "timeout", refused: "max-wait", waitedMs, level, ...jobFields(SIMULATOR, { label: meta.jobLabel, priority: meta.priority }), ...simulatorLine.joinedField() });
           return { refused: "max-wait", waitedMs, level, live: liveOf(opts, SIMULATOR).length, slot: "simulator" };
         }
         const pollMs = opts.pollMs ?? POLL_MS;
@@ -1410,6 +1428,8 @@ interface Continuation {
   parent?: string;
   holdsHeavy?: true;
   yieldWhen?: () => boolean;
+  /** The waiter's record of its polls, when the caller reads it after the wait (the simulator command's refusal after a yield carries its `joined`). */
+  tracker?: BlockedTracker;
 }
 
 async function acquire(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, wait: LeaseWait, id?: string, from: Continuation = {}): Promise<HolderHandle | LeaseRefusal> {
@@ -1438,13 +1458,13 @@ async function pollForLease(opts: LeaseOptions, cls: LeaseClass, meta: HolderMet
   const { now = Date.now, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)), pollMs = POLL_MS } = opts;
   const start = from.startMs ?? now();
   let busySince: number | undefined;
-  const blocked = new BlockedTracker();
+  const blocked = from.tracker ?? new BlockedTracker();
   const job = jobFields(cls, { label: meta.jobLabel, priority: meta.priority });
   for (;;) {
     const waitedMs = now() - start;
     if (wait.signal?.aborted) {
       const { level } = snapshot(opts, cls);
-      emit(opts, cls, { type: "timeout", refused: "stopped", waitedMs, level, ...job });
+      emit(opts, cls, { type: "timeout", refused: "stopped", waitedMs, level, ...job, ...blocked.joinedField() });
       return { refused: "stopped", waitedMs, level, live: 0 };
     }
     const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked, from);
@@ -1453,7 +1473,7 @@ async function pollForLease(opts: LeaseOptions, cls: LeaseClass, meta: HolderMet
     busySince = r.kind === "busy" ? (busySince ?? now()) : undefined;
     const code = r.kind === "error" ? diskFullCode(r.error) : undefined;
     if (code !== undefined) {
-      emit(opts, cls, { type: "timeout", refused: "disk-full", waitedMs, ...job, ...blocked.summary(waitedMs) });
+      emit(opts, cls, { type: "timeout", refused: "disk-full", waitedMs, ...job, ...blocked.summary(waitedMs), ...blocked.joinedField() });
       return { refused: "disk-full", waitedMs, level: r.level, live: 0, code };
     }
     if (r.level !== "critical") {
@@ -1462,7 +1482,7 @@ async function pollForLease(opts: LeaseOptions, cls: LeaseClass, meta: HolderMet
     }
     const status = r.kind === "error" ? { level: r.level, capacity: r.capacity, step: r.step, signals: r.signals, live: [] } : statusOf(opts, cls, r);
     const refuse = (refused: LeaseRefusal["refused"], level: PressureLevel, live: number): LeaseRefusal => {
-      emit(opts, cls, { type: "timeout", refused, waitedMs, ...(refused === "stopped" && { level }), ...job, ...blocked.summary(waitedMs) });
+      emit(opts, cls, { type: "timeout", refused, waitedMs, ...(refused === "stopped" && { level }), ...job, ...blocked.summary(waitedMs), ...blocked.joinedField() });
       return { refused, waitedMs, level, live };
     };
     if (wait.stopWhen?.(status)) {

@@ -865,7 +865,7 @@ describe("lease", () => {
       expect(fake.sleeps.reduce((a, b) => a + b, 0)).toBe(5_000);
       expect(onWait).toHaveBeenCalledWith(expect.objectContaining({ capacity: 1 }));
       // The one live holder fills the one slot for the whole wait, and a backfill would not have fit either.
-      expect(events).toContainEqual({ type: "timeout", refused: "max-wait", waitedMs: 5_000, class: "heavy", priority: "normal", blockedMs: { memory: 5_000 }, backfillMs: 0 });
+      expect(events).toContainEqual({ type: "timeout", refused: "max-wait", waitedMs: 5_000, class: "heavy", priority: "normal", blockedMs: { memory: 5_000 }, backfillMs: 0, joined: { waiting: 0, ahead: 0, live: 1 } });
     });
 
     it("stops on the first poll where stopWhen holds and a fresh read confirms it", async () => {
@@ -1449,8 +1449,8 @@ describe("lease", () => {
       await acquireLease(opts(), meta, { stopWhen: (s) => s.level === "critical" });
       await acquireLease(opts(), meta, { maxWaitMs: 0 });
       expect(events.filter((e) => e.type === "timeout")).toStrictEqual([
-        { type: "timeout", refused: "stopped", waitedMs: 0, level: "critical", class: "heavy", priority: "normal", blockedMs: { memory: 0, step0: 0 }, backfillMs: 0 },
-        { type: "timeout", refused: "max-wait", waitedMs: 0, class: "heavy", priority: "normal", blockedMs: { memory: 0, step0: 0 }, backfillMs: 0 },
+        { type: "timeout", refused: "stopped", waitedMs: 0, level: "critical", class: "heavy", priority: "normal", blockedMs: { memory: 0, step0: 0 }, backfillMs: 0, joined: { waiting: 0, ahead: 0, live: 0 } },
+        { type: "timeout", refused: "max-wait", waitedMs: 0, class: "heavy", priority: "normal", blockedMs: { memory: 0, step0: 0 }, backfillMs: 0, joined: { waiting: 0, ahead: 0, live: 0 } },
       ]);
     });
 
@@ -1505,7 +1505,7 @@ describe("lease", () => {
       const got = await acquireLease(opts(full), meta);
       expect(got).toMatchObject({ refused: "disk-full" });
       expect(events.filter((e) => e.type === "timeout")).toEqual([
-        { type: "timeout", refused: "disk-full", waitedMs: fake.sleeps[0], class: "heavy", priority: "normal", blockedMs: { memory: fake.sleeps[0] }, backfillMs: 0 },
+        { type: "timeout", refused: "disk-full", waitedMs: fake.sleeps[0], class: "heavy", priority: "normal", blockedMs: { memory: fake.sleeps[0] }, backfillMs: 0, joined: { waiting: 0, ahead: 0, live: 1 } },
       ]);
     });
   });
