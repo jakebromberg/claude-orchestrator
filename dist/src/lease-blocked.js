@@ -31,6 +31,15 @@ export function describeBlock(i) {
         ...(i.weighed && { taken: i.taken, budget: i.budget }),
     };
 }
+/** The `joined` field of an `acquire` or `timeout` event: the counts of `i`, with the byte figures only when the poll weighed. */
+export function describeJoin(i) {
+    return {
+        waiting: i.waiting,
+        ahead: i.ahead,
+        live: i.live,
+        ...(i.aheadWeight !== undefined && i.liveWeight !== undefined && { aheadWeight: i.aheadWeight, liveWeight: i.liveWeight }),
+    };
+}
 /** At most this many `blocked` events per ticket; the `acquire` summary still counts every interval. */
 export const MAX_BLOCKED_EVENTS = 20;
 /** The reasons a backfill that skipped the tickets ahead would still wait on: a gate (a backfilled start passes the same gates), the older gated tickets, and critical pressure. */
@@ -48,6 +57,22 @@ export class BlockedTracker {
     ms = {};
     backfillMs = 0;
     written = 0;
+    joinPolled = false;
+    depth;
+    /** Whether this is the waiter's first poll past the mutex: true once, so a measurement that throws is not retried at a later poll, which would report a later line as the join. */
+    takeJoinPoll() {
+        const first = !this.joinPolled;
+        this.joinPolled = true;
+        return first;
+    }
+    /** Keeps the depth the first poll measured. */
+    setJoined(depth) {
+        this.depth = depth;
+    }
+    /** The `joined` field to spread into an `acquire` or `timeout` event, or `undefined` when no poll of this waiter measured one. */
+    joinedField() {
+        return this.depth && { joined: this.depth };
+    }
     credit(waitedMs) {
         if (!this.last)
             return;

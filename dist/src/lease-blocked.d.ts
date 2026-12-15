@@ -62,6 +62,28 @@ export interface BlockedDetail {
  * the no-wedge clause (`ready`) has none. `ahead` describes the line and is never the only reason of a refused poll.
  */
 export declare function describeBlock(i: BlockInputs): BlockedDetail;
+/**
+ * The line a waiter stood in when it joined, as its first poll past the mutex saw it: the fresh tickets of its class other than its own (`waiting`),
+ * those of them that count as ahead of it (`ahead`, what `blocked.aheadCount` counts) and the live holders (`live`). In weight mode `aheadWeight` and
+ * `liveWeight` are the bytes of the last two, summed as `taken` is. Logging only, and absent on an event whose waiter never got past the mutex or that an older build wrote: unknown, never 0.
+ */
+export interface QueueDepth {
+    waiting: number;
+    ahead: number;
+    live: number;
+    aheadWeight?: number;
+    liveWeight?: number;
+}
+/** What `attempt()` knew at a waiter's first poll past the mutex; the weights are set in weight mode only. */
+export interface JoinInputs {
+    waiting: number;
+    ahead: number;
+    live: number;
+    aheadWeight?: number;
+    liveWeight?: number;
+}
+/** The `joined` field of an `acquire` or `timeout` event: the counts of `i`, with the byte figures only when the poll weighed. */
+export declare function describeJoin(i: JoinInputs): QueueDepth;
 /** At most this many `blocked` events per ticket; the `acquire` summary still counts every interval. */
 export declare const MAX_BLOCKED_EVENTS = 20;
 /** Whether a backfill would have admitted a waiter at a poll: it fit against the live holders alone and none of `HOLDS_BACKFILL` held the poll. */
@@ -86,6 +108,16 @@ export declare class BlockedTracker {
     private readonly ms;
     private backfillMs;
     private written;
+    private joinPolled;
+    private depth;
+    /** Whether this is the waiter's first poll past the mutex: true once, so a measurement that throws is not retried at a later poll, which would report a later line as the join. */
+    takeJoinPoll(): boolean;
+    /** Keeps the depth the first poll measured. */
+    setJoined(depth: QueueDepth): void;
+    /** The `joined` field to spread into an `acquire` or `timeout` event, or `undefined` when no poll of this waiter measured one. */
+    joinedField(): {
+        joined: QueueDepth;
+    } | undefined;
     private credit;
     record(waitedMs: number, detail: Pick<BlockedDetail, "reasons" | "wouldFitLiveOnly">): boolean;
     /** The summary up to the admission at `waitedMs`, or `undefined` for a ticket that was never refused. */
