@@ -142,6 +142,8 @@ export interface LeaseOptions {
     pollMs?: number;
     /** Overrides of the control loops' timings (`ControlTimings`); absent fields take `SUSPEND_MIN_STOP_MS`, `RESUMED_MIN_RUN_MS`, `GATE_CPU_WINDOW_MS` and `GATE_SETTLE_MS`. */
     control?: Partial<ControlTimings>;
+    /** Whether the CPU rules are in force (`cpuRulesFromEnv`, `CO_LEASE_CPU_RULES`); absent means on. */
+    cpuRules?: boolean;
     /** Reads the CPU tick counters for the gated tickets' CPU gate; absent, or a throw or empty read, means the CPU is unknown and passes. */
     cpuTimes?(): CpuTicks;
     /** The `CO_LEASE_HOLDER` id this process inherited; a live one admits a nested acquire at once. */
@@ -405,6 +407,11 @@ export declare function leaseStatus(opts: LeaseOptions): LeaseStatus;
  * The writer is wrapped once so it cannot change what the lease does: a writer that throws is silenced (the line is dropped and nothing reports it), so pass a bound function,
  * and the returned `warn` is that wrapper, not the caller's function.
  */
+/**
+ * `CO_LEASE_CPU_RULES`: `off` (trimmed, any case) turns the CPU rules off, `on` or absent keeps them; anything else keeps them and is reported.
+ * Off, a gated ticket waits on neither the CPU busy share nor a suspended holder, no holder is stopped for CPU, and a holder stopped for CPU resumes without the minimum stop or the CPU test; memory and step 0 keep their rules, and the CPU is still sampled.
+ */
+export declare function cpuRulesFromEnv(env?: NodeJS.ProcessEnv, warn?: (msg: string) => void): boolean;
 export declare function defaultLeaseOptions(env?: NodeJS.ProcessEnv, overrides?: {
     level?: PressureSampler;
     warn?: (msg: string) => void;
