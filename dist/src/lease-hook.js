@@ -8,7 +8,7 @@
  * cap and returns the command's own exit code; every other refusal, and a missing heavy-queue, is a deny. Apart from
  * that reroute the hook never rewrites a command and never fails a call: any error prints nothing and exits 0.
  *
- * The matcher has two rules and errs toward heavy: a miss runs a heavy command unleased, a false match costs only a
+ * The matcher has three rules and errs toward heavy: a miss runs a heavy command unleased, a false match costs only a
  * wait. (1) Text that contains `cli-lease.js` or `claude-orchestrator-lease` anywhere is not heavy, so the hook never
  * takes a slot for a command whose text names the CLI; the trade is that a command which only mentions the CLI runs
  * unleased. A CLI reached indirectly (an `npm test` script that wraps its runner) is not seen.
@@ -20,6 +20,9 @@
  * light informational/dry-run invocations. `git push` is never heavy (owner rule, 2026-12-09): no hook, flag or repo
  * condition makes it so, and the matcher reads nothing from disk for it. A chain that holds a push and a separately heavy
  * segment is heavy because of that segment. `git bisect run` is heavy, and `git rebase -x/--exec` is as heavy as its command.
+ *
+ * (3) A heavy segment that the machine's light rules (`light.json`, `lease-weights.ts`) cover whole takes no slot. In doubt (an uncovered segment, a
+ * simulator run, a directory change the hook cannot follow, a bad file) the command stays heavy.
  *
  * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorHookCommand`, same two rules):
  * `xcodebuild` with a `test` or `test-without-building` action and a destination that names an iOS simulator (or a bare `id=`, taken as
@@ -33,7 +36,7 @@ import { writeFileAtomic } from "./atomic-write.js";
 import { readRegularFile } from "./lease-dir.js";
 import { acquireLease, defaultLeaseOptions, DETACHED_TTL_MAX_MS, isPid, leaseStatus, releaseHolder } from "./lease.js";
 import { formatAdmitted, formatRefusal } from "./lease-messages.js";
-import { weightFor } from "./lease-weights.js";
+import { leadingCd, loadLightRules, repoMatcher, weightFor } from "./lease-weights.js";
 import { shellQuote } from "./shell-quote.js";
 /**
  * Package-manager options before the subcommand: valued options take a separate argument, and any other option stands
@@ -580,9 +583,10 @@ function isLightDefaultInvocation(cmdBase, args) {
  * Whether `command` is heavy: it does not mention this CLI (`cli-lease.js`, `claude-orchestrator-lease` or the
  * heavy-queue front end's names), nor `heavy-queue run` while `heavyQueueShim()` says the shim is installed, and a
  * parsed command segment matches a default rule, a git rule (`git bisect run`, or `git rebase -x/--exec` running a heavy
- * command), or an `extraPatterns` regex. `git push` is never heavy (owner rule, 2026-12-09).
+ * command), or an `extraPatterns` regex. `git push` is never heavy (owner rule, 2026-12-09). `isLight` is asked about the
+ * text of each segment a default rule or an extra pattern matched, from its command word, and true makes that segment not heavy.
  */
-export function isHeavyCommand(command, extraPatterns = [], heavyQueueShim = () => false) {
+export function isHeavyCommand(command, extraPatterns = [], heavyQueueShim = () => false, isLight = () => false) {
     if (namesLeaseCli(command, heavyQueueShim))
         return false;
     const defaultRe = new RegExp(`(?:${DEFAULT_PATTERNS.map(([, p]) => `(?:${p})`).join("|")})(?![\\w./-])`, "y");
@@ -599,12 +603,12 @@ export function isHeavyCommand(command, extraPatterns = [], heavyQueueShim = () 
         }
         defaultRe.lastIndex = from;
         if (defaultRe.test(text)) {
-            return !isLightDefaultInvocation(cmdBase, args);
+            return !isLightDefaultInvocation(cmdBase, args) && !isLight(text.slice(from));
         }
         if (extraRe) {
             extraRe.lastIndex = from;
             if (extraRe.test(text))
-                return true;
+                return !isLight(text.slice(from));
         }
         return false;
     }, depth);
@@ -794,6 +798,33 @@ function extraPatterns(env) {
         return [];
     }
 }
+const DIRECTORY_COMMANDS = new Set(["cd", "pushd", "popd"]);
+/** The directory every segment of `command` runs in: the target of its one leading `cd`, else `cwd`; `undefined` when any other segment changes directory. */
+function commandDirectory(command, cwd, home) {
+    let changes = 0;
+    anySegment(command, (tokens, _text, from) => {
+        if (from === 0 && DIRECTORY_COMMANDS.has(tokens[0].value))
+            changes++;
+        return false;
+    });
+    const cd = leadingCd(command, cwd, home);
+    return changes === (cd ? 1 : 0) ? (cd?.dir ?? cwd) : undefined;
+}
+/**
+ * Whether a light rule covers a heavy segment of `command`: its pattern matches the whole segment and its `repo`, if any, is the repo the command
+ * runs in. A command that runs on a simulator has no light segment. The file and git are read only when a segment is first asked about.
+ */
+function lightSegments(command, cwd, env) {
+    const load = () => {
+        if (runsOnSimulator(command))
+            return [];
+        const dir = commandDirectory(command, cwd, env.HOME);
+        const inRepo = dir === undefined ? (repo) => repo === undefined : repoMatcher(dir);
+        return loadLightRules(env, () => { }).map((rule) => ({ whole: new RegExp(`^(?:${rule.pattern})$`), applies: () => inRepo(rule.repo) }));
+    };
+    let rules;
+    return (segment) => (rules ??= load()).some((rule) => rule.whole.test(segment) && rule.applies());
+}
 /**
  * Whether a hook's stdin is a heavy `PreToolUse` `Bash` call with the gate (`CO_LEASE_HOOK=on`) open.
  * Reads only `hook_event_name`, `tool_name` and `tool_input.command`; malformed input is not heavy and never throws.
@@ -808,12 +839,14 @@ export function isHeavyHookCall(stdin, env, heavyQueuePath = defaultHeavyQueuePa
         return false;
     }
 }
+/** The directory the call runs in. */
+const inputCwd = (input) => (typeof input.cwd === "string" ? input.cwd : process.cwd());
 const isHeavyInput = (input, env, heavyQueuePath) => {
     const command = input.tool_input?.command;
     return (input.hook_event_name === "PreToolUse" &&
         input.tool_name === "Bash" &&
         typeof command === "string" &&
-        isHeavyCommand(command, extraPatterns(env), () => isHeavyQueueShim(heavyQueuePath)));
+        isHeavyCommand(command, extraPatterns(env), () => isHeavyQueueShim(heavyQueuePath), lightSegments(command, inputCwd(input), env)));
 };
 const WAIT_MS = 450_000;
 const GRACE_MS = 60_000;
@@ -888,7 +921,7 @@ async function handleEvent(stdin, io) {
         releaseHolder(opts, id);
         return;
     }
-    const cwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
+    const cwd = inputCwd(input);
     if (!isHeavyInput(input, env, io.heavyQueuePath ?? defaultHeavyQueuePath()))
         return;
     const sessionPid = Number(env.CO_LEASE_SESSION_PID);
