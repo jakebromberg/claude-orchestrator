@@ -75,6 +75,17 @@ export function loadWeightTable(env: NodeJS.ProcessEnv, warn: (line: string) => 
   }
 }
 
+/** A command shape that runs without a lease. */
+export interface LightRule {
+  pattern: string;
+  repo?: string;
+}
+
+/** The rules of the light file. */
+export function loadLightRules(_env: NodeJS.ProcessEnv, _warn: (line: string) => void): LightRule[] {
+  return [];
+}
+
 /** A leading `cd` clause: the directory it names (absolute) and the command text after its separator. */
 export interface LeadingCd {
   dir: string;
