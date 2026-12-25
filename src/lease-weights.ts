@@ -6,6 +6,9 @@
  * of a leading `cd <dir> &&` (`leadingCd`); the pattern of such a command is tested against the whole text and against the text
  * after the `cd`. The first match wins and `gb` is GiB (`gb * 2**30`, the unit of `hw.memsize`). No match, a bad table or a failed
  * git lookup yields `undefined`, so the lease applies its unmatched weight.
+ *
+ * The light rules (`<lease dir>/light.json`, or `CO_LEASE_LIGHT_FILE`: `[{ pattern, repo? }]`) share the loader and the `repo` test. Only the
+ * hook reads them, and a bad table or a failed git lookup exempts nothing.
  */
 
 import { execFileSync } from "node:child_process";
@@ -39,51 +42,68 @@ export function normalizeRemote(url: string): string | undefined {
   return /[:/]([^/:\s]+\/[^/:\s]+?)(?:\.git)?\/?$/.exec(url.trim())?.[1];
 }
 
-const validRule = (r: unknown): r is WeightRule => {
-  const x = r as Partial<WeightRule> | null;
-  if (typeof x !== "object" || x === null || typeof x.pattern !== "string" || !(typeof x.gb === "number" && x.gb > 0 && Number.isFinite(x.gb))) return false;
-  if (x.repo !== undefined && typeof x.repo !== "string") return false;
+const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null;
+
+const validLightRule = (r: unknown): r is LightRule => {
+  if (!isObject(r) || typeof r.pattern !== "string" || (r.repo !== undefined && typeof r.repo !== "string")) return false;
   try {
-    new RegExp(x.pattern);
+    new RegExp(r.pattern);
     return true;
   } catch {
     return false;
   }
 };
 
+const validRule = (r: unknown): r is WeightRule => validLightRule(r) && "gb" in r && typeof r.gb === "number" && r.gb > 0 && Number.isFinite(r.gb);
+
+/** One rule file: where it lives, what its warnings call it, and which entries it keeps. */
+interface RuleFile<T> {
+  /** The file an environment variable names, if any. */
+  override: string | undefined;
+  /** Its name in the lease directory. */
+  name: string;
+  kind: string;
+  valid(r: unknown): r is T;
+}
+
 /**
- * The rules of the weights file: a missing file is silent, an unreadable or malformed one or a bad entry gives one warning, and only valid entries are kept.
- * `<lease dir>/weights.json` is read through `readOwnFile`, so one that is a symlink, FIFO, directory or another user's file is unreadable (one warning);
- * an explicit `CO_LEASE_WEIGHTS_FILE` may be a symlink and is read through `readRegularFile`.
+ * The rules of one file: a missing file is silent, an unreadable or malformed one or a bad entry gives one warning, and only valid entries are kept.
+ * The lease directory's file is read through `readOwnFile`, so one that is a symlink, FIFO, directory or another user's file is unreadable (one warning);
+ * an explicit override may be a symlink and is read through `readRegularFile`.
  */
-export function loadWeightTable(env: NodeJS.ProcessEnv, warn: (line: string) => void): WeightRule[] {
-  let file = env.CO_LEASE_WEIGHTS_FILE;
+function loadRules<T>({ override, name, kind, valid }: RuleFile<T>, env: NodeJS.ProcessEnv, warn: (line: string) => void): T[] {
+  let file = override;
   try {
     const dir = file ? undefined : leaseDirectory(env);
-    file ||= join(dir!, "weights.json");
+    file ||= join(dir!, name);
     // A missing file throws ENOENT, which is silent below.
     const text = dir === undefined ? readRegularFile(file) : readOwnFile(file)?.text;
     if (text === undefined) throw new Error("not a regular file this user owns");
     const parsed: unknown = JSON.parse(text);
     if (!Array.isArray(parsed)) throw new Error("not an array");
-    const rules = parsed.filter(validRule);
+    const rules = parsed.filter(valid);
     if (rules.length < parsed.length) warn(`lease: ignoring ${parsed.length - rules.length} invalid entries in ${file}`);
     return rules;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") warn(`lease: ignoring weights file ${file ?? ""}: ${(e as Error).message}`);
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") warn(`lease: ignoring ${kind} file ${file ?? ""}: ${(e as Error).message}`);
     return [];
   }
 }
 
-/** A command shape that runs without a lease. */
+/** The rules of `<lease dir>/weights.json`, or of the file `CO_LEASE_WEIGHTS_FILE` names. */
+export function loadWeightTable(env: NodeJS.ProcessEnv, warn: (line: string) => void): WeightRule[] {
+  return loadRules({ override: env.CO_LEASE_WEIGHTS_FILE, name: "weights.json", kind: "weights", valid: validRule }, env, warn);
+}
+
+/** A command that runs without a lease: `pattern` must match a whole heavy segment, and `repo` means what it means in a `WeightRule`. */
 export interface LightRule {
   pattern: string;
   repo?: string;
 }
 
-/** The rules of the light file. */
-export function loadLightRules(_env: NodeJS.ProcessEnv, _warn: (line: string) => void): LightRule[] {
-  return [];
+/** The rules of `<lease dir>/light.json`, or of the file `CO_LEASE_LIGHT_FILE` names. */
+export function loadLightRules(env: NodeJS.ProcessEnv, warn: (line: string) => void): LightRule[] {
+  return loadRules({ override: env.CO_LEASE_LIGHT_FILE, name: "light.json", kind: "light", valid: validLightRule }, env, warn);
 }
 
 /** A leading `cd` clause: the directory it names (absolute) and the command text after its separator. */
@@ -123,35 +143,24 @@ export function leadingCd(command: string, cwd: string, home?: string): LeadingC
  * `undefined` when none does. A rule's pattern is tested against the whole command and, after a leading `cd`, against the text after it too.
  */
 export function resolveWeight(command: string, cwd: string, table: WeightRule[], lookup: GitLookup = realGit, home?: string): number | undefined {
-  const known = (get: () => string): string | undefined => {
-    try {
-      return get() || undefined;
-    } catch {
-      return undefined;
-    }
-  };
   const cd = leadingCd(command, cwd, home);
-  const dir = cd?.dir ?? cwd;
+  const inRepo = repoMatcher(cd?.dir ?? cwd, lookup);
   const texts = cd ? [command, cd.rest] : [command];
-  let toplevel: string | undefined | null = null;
-  let remote: string | undefined | null = null;
   for (const rule of table) {
     const pattern = new RegExp(rule.pattern);
-    if (!texts.some((t) => pattern.test(t))) continue;
-    if (rule.repo !== undefined) {
-      let ok: boolean;
-      if (isAbsolute(rule.repo)) {
-        toplevel = toplevel === null ? known(() => lookup.toplevel(dir)) : toplevel;
-        ok = toplevel === rule.repo;
-      } else {
-        remote = remote === null ? known(() => normalizeRemote(lookup.origin(dir)) ?? "") : remote;
-        ok = remote?.toLowerCase() === rule.repo.toLowerCase();
-      }
-      if (!ok) continue;
-    }
-    return rule.gb * 2 ** 30;
+    if (texts.some((t) => pattern.test(t)) && inRepo(rule.repo)) return rule.gb * 2 ** 30;
   }
   return undefined;
+}
+
+/** Whether a rule's `repo` names the repo of `dir`; a rule with none always matches, and a failed lookup matches no `repo`. Each fact is looked up at most once, when a rule first needs it. */
+export function repoMatcher(dir: string, lookup: GitLookup = realGit): (repo: string | undefined) => boolean {
+  const git = memoizedGit(lookup);
+  return (repo) => {
+    if (repo === undefined) return true;
+    if (isAbsolute(repo)) return git.toplevel(dir) === repo;
+    return normalizeRemote(git.origin(dir))?.toLowerCase() === repo.toLowerCase();
+  };
 }
 
 /** `lookup` answering each fact once per directory; a throw is cached as unknown (""). */
