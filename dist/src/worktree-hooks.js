@@ -13,10 +13,15 @@
 // off that repo's *own* base branch (derived from `origin/HEAD` and kept as the
 // `origin/<default>` remote-tracking ref, so wxyc-ios-64's `master` is honored
 // rather than assumed to be `main`, and the fork starts from the freshest fetched
-// state rather than a possibly-stale local branch), and creates a worktree in the
-// sibling `<repo>-worktrees/` directory.
+// state rather than a possibly-stale local branch), and creates a worktree at
+// `<repo>-worktrees/<slug>/<repo>`.
+//
+// The leaf folder has the checkout's own name because some build systems derive a
+// package or module name from it (SwiftPM's `-package-name` is one), so these
+// worktrees share compile-cache keys with each other and with the main checkout,
+// which worktrees named after an issue slug would not.
 import { execFileSync } from "node:child_process";
-import { existsSync as fsExistsSync, mkdirSync as fsMkdirSync } from "node:fs";
+import { existsSync as fsExistsSync, mkdirSync as fsMkdirSync, readdirSync, rmdirSync, unlinkSync, } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { GIT_TIMEOUT_MS } from "./sync-budget.js";
@@ -37,6 +42,21 @@ function defaultRunGit(args, cwd) {
         stdio: ["pipe", "pipe", "pipe"],
         timeout: GIT_TIMEOUT_MS,
     });
+}
+/**
+ * Remove the folder that held a nested worktree, if nothing but Finder's `.DS_Store` is left in it. Never recursive.
+ * Best effort: a folder that is missing or still holds something is left as it is.
+ */
+function removeIfEmpty(dir) {
+    try {
+        const entries = readdirSync(dir);
+        if (entries.length === 1 && entries[0] === ".DS_Store")
+            unlinkSync(path.join(dir, entries[0]));
+        rmdirSync(dir);
+    }
+    catch {
+        // Not empty, or already gone.
+    }
 }
 /**
  * Build the worktree lifecycle hooks (`getWorktreePath`, `getBranchName`,
@@ -78,8 +98,18 @@ export function deriveWorktreeHooks(options = {}) {
     function repoDirOf(issue) {
         return path.join(reposDir, repoOf(issue));
     }
+    /**
+     * Where the issue's fresh worktree goes: `<root>/<slug>/<checkout folder>`, or `<root>/<slug>` when the root is the
+     * checkout's parent, or when a worktree made with that flat layout is still there.
+     */
     function freshPathOf(issue) {
-        return path.join(worktreeRoot(repoDirOf(issue)), issue.slug);
+        const repoDir = repoDirOf(issue);
+        const root = worktreeRoot(repoDir);
+        const flat = path.join(root, issue.slug);
+        // A `.git` entry tells a flat worktree apart from the folder that holds a nested one.
+        if (path.resolve(root) === path.resolve(path.dirname(repoDir)) || existsSync(path.join(flat, ".git")))
+            return flat;
+        return path.join(flat, path.basename(repoDir));
     }
     const slots = options.slots === false ? undefined : new WorktreeSlots(options.slots, runGit);
     /** The slot or worktree that has the issue's branch checked out, else where a fresh worktree goes. */
@@ -104,8 +134,7 @@ export function deriveWorktreeHooks(options = {}) {
                     `(for issue #${issue.number} ${issue.slug}). Clone it under ${reposDir}.`);
             }
             const base = baseBranchOf(repoDir);
-            const wtRoot = worktreeRoot(repoDir);
-            const wtPath = path.join(wtRoot, issue.slug);
+            const wtPath = freshPathOf(issue);
             const branch = getBranchName(issue);
             // A repo with the script takes a warm slot; a branch already checked out somewhere, or a fresh worktree already
             // in place, is reused as it always was, and only a refused acquire falls through to the fresh worktree below.
@@ -116,7 +145,8 @@ export function deriveWorktreeHooks(options = {}) {
                 if (slot !== undefined)
                     return;
             }
-            mkdirSync(wtRoot);
+            // `git worktree add` creates only the leaf.
+            mkdirSync(path.dirname(wtPath));
             // A prior run may have left the worktree in place — reuse it. (Callers
             // that need per-run setup, e.g. installing dependencies, should wrap this
             // hook; see the README for the composition pattern.)
@@ -165,12 +195,16 @@ export function deriveWorktreeHooks(options = {}) {
                     slots.leaveAlone(repoDir, wtPath, branch);
                 return;
             }
+            // Read before the removal: a flat worktree's path is only the fresh path while it exists.
+            const nested = path.resolve(path.dirname(wtPath)) !== path.resolve(worktreeRoot(repoDir));
             try {
                 runGit(["worktree", "remove", wtPath, "--force"], repoDir);
             }
             catch {
                 // Best effort — a leftover worktree dir shouldn't fail the run.
             }
+            if (nested)
+                removeIfEmpty(path.dirname(wtPath));
         },
     };
 }

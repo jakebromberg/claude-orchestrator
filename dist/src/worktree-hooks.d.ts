@@ -19,7 +19,10 @@ export interface DeriveWorktreeHooksOptions {
     repoOf?: (issue: Issue) => string;
     /**
      * Absolute worktree root for a given repo checkout directory.
-     * Default: the sibling `<repoDir>-worktrees`.
+     * Default: the sibling `<repoDir>-worktrees`. A fresh worktree goes to
+     * `<root>/<slug>/<checkout folder>`, except when the root is the checkout's own
+     * parent directory: it then goes to `<root>/<slug>`, beside the checkout, so the
+     * repo's `../sibling` relative paths still resolve.
      */
     worktreeRoot?: (repoDir: string) => string;
     /**
