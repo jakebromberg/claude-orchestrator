@@ -89,6 +89,8 @@ export interface DeriveWorktreeHooksOptions {
    */
   slots?: false | WorktreeSlotOptions;
   existsSync?: (p: string) => boolean;
+  /** Read a text file. Defaults to `fs.readFileSync`. */
+  readFile?: (p: string) => string;
   /** Create a directory (recursively). Defaults to `fs.mkdirSync(p, {recursive}`. */
   mkdirSync?: (p: string) => void;
 }

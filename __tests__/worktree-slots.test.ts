@@ -527,6 +527,35 @@ esac
     }
   });
 
+  it.each(["--merge", "--apply"])("reuses and removes a worktree whose rebase (%s) stopped on a conflict", async (backend) => {
+    const f = fixture(false);
+    try {
+      for (const [k, v] of [["user.name", "t"], ["user.email", "t@example.com"]]) git(f.repoDir, "config", k, v);
+      const warnings: string[] = [];
+      const hooks = deriveWorktreeHooks({ reposDir: f.reposDir, slots: { warn: (m) => void warnings.push(m) } });
+      const issue = makeIssue("fixture-slug");
+      await hooks.setUpWorktree(issue);
+      const wt = hooks.getWorktreePath(issue);
+      const commit = (cwd: string, text: string) => {
+        writeFileSync(path.join(cwd, "README"), text);
+        git(cwd, "commit", "-q", "-am", text.trim());
+      };
+      commit(wt, "theirs\n");
+      commit(f.repoDir, "ours\n");
+      expect(() => git(wt, "rebase", backend, "main")).toThrow();
+      expect(git(wt, "rev-parse", "--abbrev-ref", "HEAD").trim()).toBe("HEAD");
+
+      await hooks.setUpWorktree(issue);
+      expect(existsSync(wt)).toBe(true);
+
+      await hooks.removeWorktree(issue);
+      expect(existsSync(wt)).toBe(false);
+      expect(warnings).toEqual([]);
+    } finally {
+      rmSync(f.root, { recursive: true, force: true });
+    }
+  });
+
   it("creates the usual worktree for a repo with no script, and removes it the usual way", async () => {
     const f = fixture(false);
     try {
