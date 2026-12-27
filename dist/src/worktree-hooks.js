@@ -21,7 +21,7 @@
 // worktrees share compile-cache keys with each other and with the main checkout,
 // which worktrees named after an issue slug would not.
 import { execFileSync } from "node:child_process";
-import { existsSync as fsExistsSync, mkdirSync as fsMkdirSync, readdirSync, rmdirSync, unlinkSync, } from "node:fs";
+import { existsSync as fsExistsSync, mkdirSync as fsMkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync, } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { GIT_TIMEOUT_MS } from "./sync-budget.js";
@@ -67,7 +67,8 @@ function removeIfEmpty(dir) {
  * instead, so they agree with these hooks only for a flat layout.
  *
  * A worktree already at the issue's fresh path is reused or removed only while it
- * has the issue's branch checked out: someone may have made one there by hand.
+ * is on the issue's branch (checked out, or being rebased there): someone may
+ * have made one there by hand.
  */
 export function deriveWorktreeHooks(options = {}) {
     const reposDir = options.reposDir ?? path.join(homedir(), "Developer", "WXYC");
@@ -76,6 +77,7 @@ export function deriveWorktreeHooks(options = {}) {
     const getBranchName = options.getBranchName ?? ((issue) => `orchestrator/${issue.slug}`);
     const runGit = options.runGit ?? defaultRunGit;
     const existsSync = options.existsSync ?? fsExistsSync;
+    const readFile = options.readFile ?? ((p) => readFileSync(p, "utf-8"));
     const mkdirSync = options.mkdirSync ?? ((p) => fsMkdirSync(p, { recursive: true }));
     // origin/HEAD is identical across all issues in a repo; resolve it once.
     const baseRefCache = new Map();
@@ -117,14 +119,34 @@ export function deriveWorktreeHooks(options = {}) {
         return path.join(flat, path.basename(repoDir));
     }
     const slots = options.slots === false ? undefined : new WorktreeSlots(options.slots, runGit);
-    /** What the worktree at `wtPath` has checked out (`HEAD` when detached); `undefined` when git cannot say. */
+    /**
+     * The branch the worktree at `wtPath` belongs to: the one checked out, or, on a detached HEAD, the one a stopped
+     * rebase there is rebasing (the merge step and conflict retry can leave one). `HEAD` when detached with no such
+     * rebase; `undefined` when git cannot say.
+     */
     function branchAt(wtPath) {
         try {
-            return runGit(["rev-parse", "--abbrev-ref", "HEAD"], wtPath).trim() || undefined;
+            const head = runGit(["rev-parse", "--abbrev-ref", "HEAD"], wtPath).trim();
+            if (head !== "HEAD")
+                return head || undefined;
+            return rebasingBranchAt(wtPath) ?? head;
         }
         catch {
             return undefined;
         }
+    }
+    /** The branch a rebase in progress in the worktree at `wtPath` is rebasing, from git's state for that worktree. */
+    function rebasingBranchAt(wtPath) {
+        const files = runGit(["rev-parse", "--git-path", "rebase-merge/head-name", "--git-path", "rebase-apply/head-name"], wtPath);
+        for (const file of files.trim().split("\n")) {
+            const statePath = path.resolve(wtPath, file);
+            if (!existsSync(statePath))
+                continue;
+            const ref = readFile(statePath).trim();
+            if (ref.startsWith("refs/heads/"))
+                return ref.slice("refs/heads/".length);
+        }
+        return undefined;
     }
     function describeBranch(found) {
         if (found === undefined)
@@ -135,7 +157,7 @@ export function deriveWorktreeHooks(options = {}) {
         const found = branchAt(wtPath);
         if (found === branch)
             return;
-        throw new Error(`deriveWorktreeHooks: ${wtPath} already exists with ${describeBranch(found)} checked out, not ${branch}; ` +
+        throw new Error(`deriveWorktreeHooks: ${wtPath} already exists on ${describeBranch(found)}, not ${branch}; ` +
             `move it aside, or check ${branch} out there.`);
     }
     /** The slot or worktree that has the issue's branch checked out, else where a fresh worktree goes. */
@@ -228,7 +250,7 @@ export function deriveWorktreeHooks(options = {}) {
             // `--force` discards uncommitted changes, so the path alone is not enough to call the worktree the engine's.
             const found = branchAt(wtPath);
             if (found !== branch) {
-                slots?.leaveAlone(repoDir, wtPath, `has ${describeBranch(found)} checked out, not ${branch}`);
+                slots?.leaveAlone(repoDir, wtPath, `is on ${describeBranch(found)}, not ${branch}`);
                 return;
             }
             // Read before the removal: a flat worktree's path is only the fresh path while it exists.
