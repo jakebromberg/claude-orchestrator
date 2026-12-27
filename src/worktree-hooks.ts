@@ -26,6 +26,7 @@ import {
   existsSync as fsExistsSync,
   mkdirSync as fsMkdirSync,
   readdirSync,
+  readFileSync,
   rmdirSync,
   unlinkSync,
 } from "node:fs";
@@ -139,7 +140,8 @@ function removeIfEmpty(dir: string): void {
  * instead, so they agree with these hooks only for a flat layout.
  *
  * A worktree already at the issue's fresh path is reused or removed only while it
- * has the issue's branch checked out: someone may have made one there by hand.
+ * is on the issue's branch (checked out, or being rebased there): someone may
+ * have made one there by hand.
  */
 export function deriveWorktreeHooks(
   options: DeriveWorktreeHooksOptions = {},
@@ -150,6 +152,7 @@ export function deriveWorktreeHooks(
   const getBranchName = options.getBranchName ?? ((issue: Issue) => `orchestrator/${issue.slug}`);
   const runGit = options.runGit ?? defaultRunGit;
   const existsSync = options.existsSync ?? fsExistsSync;
+  const readFile = options.readFile ?? ((p: string) => readFileSync(p, "utf-8"));
   const mkdirSync = options.mkdirSync ?? ((p: string) => fsMkdirSync(p, { recursive: true }));
 
   // origin/HEAD is identical across all issues in a repo; resolve it once.
@@ -196,13 +199,34 @@ export function deriveWorktreeHooks(
 
   const slots = options.slots === false ? undefined : new WorktreeSlots(options.slots, runGit);
 
-  /** What the worktree at `wtPath` has checked out (`HEAD` when detached); `undefined` when git cannot say. */
+  /**
+   * The branch the worktree at `wtPath` belongs to: the one checked out, or, on a detached HEAD, the one a stopped
+   * rebase there is rebasing (the merge step and conflict retry can leave one). `HEAD` when detached with no such
+   * rebase; `undefined` when git cannot say.
+   */
   function branchAt(wtPath: string): string | undefined {
     try {
-      return runGit(["rev-parse", "--abbrev-ref", "HEAD"], wtPath).trim() || undefined;
+      const head = runGit(["rev-parse", "--abbrev-ref", "HEAD"], wtPath).trim();
+      if (head !== "HEAD") return head || undefined;
+      return rebasingBranchAt(wtPath) ?? head;
     } catch {
       return undefined;
     }
+  }
+
+  /** The branch a rebase in progress in the worktree at `wtPath` is rebasing, from git's state for that worktree. */
+  function rebasingBranchAt(wtPath: string): string | undefined {
+    const files = runGit(
+      ["rev-parse", "--git-path", "rebase-merge/head-name", "--git-path", "rebase-apply/head-name"],
+      wtPath,
+    );
+    for (const file of files.trim().split("\n")) {
+      const statePath = path.resolve(wtPath, file);
+      if (!existsSync(statePath)) continue;
+      const ref = readFile(statePath).trim();
+      if (ref.startsWith("refs/heads/")) return ref.slice("refs/heads/".length);
+    }
+    return undefined;
   }
 
   function describeBranch(found: string | undefined): string {
@@ -214,7 +238,7 @@ export function deriveWorktreeHooks(
     const found = branchAt(wtPath);
     if (found === branch) return;
     throw new Error(
-      `deriveWorktreeHooks: ${wtPath} already exists with ${describeBranch(found)} checked out, not ${branch}; ` +
+      `deriveWorktreeHooks: ${wtPath} already exists on ${describeBranch(found)}, not ${branch}; ` +
         `move it aside, or check ${branch} out there.`,
     );
   }
@@ -319,7 +343,7 @@ export function deriveWorktreeHooks(
       // `--force` discards uncommitted changes, so the path alone is not enough to call the worktree the engine's.
       const found = branchAt(wtPath);
       if (found !== branch) {
-        slots?.leaveAlone(repoDir, wtPath, `has ${describeBranch(found)} checked out, not ${branch}`);
+        slots?.leaveAlone(repoDir, wtPath, `is on ${describeBranch(found)}, not ${branch}`);
         return;
       }
       // Read before the removal: a flat worktree's path is only the fresh path while it exists.
