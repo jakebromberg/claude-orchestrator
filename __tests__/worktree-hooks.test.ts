@@ -530,6 +530,59 @@ describe("deriveWorktreeHooks — only a worktree on the issue's branch is reuse
     expect(git.calls.filter((c) => c.args[1] === "add")).toEqual([]);
   });
 
+  // A rebase that stopped leaves HEAD detached; git's own state for that worktree says which branch it is rebasing.
+  function rebasing(wtPath: string, present: string[], stateDir: string, headName: string) {
+    const git = makeGit({ head: "HEAD" });
+    const file = path.join(wtPath, ".git", stateDir, "head-name");
+    const io = makeIo([repoDir, ...present, file]);
+    const gitPathCwds: string[] = [];
+    const hooks = deriveWorktreeHooks({
+      reposDir: REPOS,
+      slots: false,
+      runGit: (args, cwd) => {
+        if (!args.includes("--git-path")) return git.runGit(args, cwd);
+        gitPathCwds.push(cwd);
+        return ".git/rebase-merge/head-name\n.git/rebase-apply/head-name\n";
+      },
+      existsSync: io.existsSync,
+      mkdirSync: io.mkdirSync,
+      readFile: (p) => {
+        if (p !== file) throw new Error(`unexpected read: ${p}`);
+        return `${headName}\n`;
+      },
+    });
+    return { git, hooks, gitPathCwds };
+  }
+
+  const stopped = paths.flatMap((p) => ["rebase-merge", "rebase-apply"].map((stateDir) => ({ ...p, stateDir })));
+
+  it.each(stopped)("reuses and removes the $layout path mid-$stateDir of the issue's branch", async ({ wtPath, present, stateDir }) => {
+    const { git, hooks, gitPathCwds } = rebasing(wtPath, present, stateDir, "refs/heads/orchestrator/s");
+    const issue = makeIssue("WXYC/lml", "s");
+
+    await hooks.setUpWorktree(issue);
+    expect(git.calls.filter((c) => c.args[1] === "add")).toEqual([]);
+
+    await hooks.removeWorktree(issue);
+    expect(git.calls.at(-1)).toEqual({ args: ["worktree", "remove", wtPath, "--force"], cwd: repoDir });
+    expect(gitPathCwds).toEqual([wtPath, wtPath]);
+  });
+
+  it.each(
+    stopped.flatMap((row) => [
+      { ...row, headName: "refs/heads/feature/by-hand", named: "feature/by-hand" },
+      { ...row, headName: "detached HEAD", named: "detached HEAD" },
+    ]),
+  )("leaves and refuses the $layout path mid-$stateDir of $headName", async ({ wtPath, present, stateDir, headName, named }) => {
+    const { git, hooks } = rebasing(wtPath, present, stateDir, headName);
+    const issue = makeIssue("WXYC/lml", "s");
+
+    await expect(hooks.setUpWorktree(issue)).rejects.toThrow(named);
+    await hooks.removeWorktree(issue);
+
+    expect(git.calls.filter((c) => c.args[1] === "remove")).toEqual([]);
+  });
+
   it("refuses a path on another branch that appears while the worktree is being added", async () => {
     const io = makeIo([repoDir]);
     const git = makeGit({ head: "feature/by-hand" });
