@@ -61,8 +61,13 @@ function removeIfEmpty(dir) {
 /**
  * Build the worktree lifecycle hooks (`getWorktreePath`, `getBranchName`,
  * `setUpWorktree`, `removeWorktree`) for a cross-repo config. All four agree on
- * the same path and branch derivation, so the created worktree is exactly where
- * the engine, collision check, and merge-conflict retry look for it.
+ * the same path and branch derivation, so the engine finds the created worktree
+ * through `getWorktreePath`. The YAML layer's collision check and merge-conflict
+ * retry build `<worktreeDir>/<slug>` from their own configured `worktreeDir`
+ * instead, so they agree with these hooks only for a flat layout.
+ *
+ * A worktree already at the issue's fresh path is reused or removed only while it
+ * has the issue's branch checked out: someone may have made one there by hand.
  */
 export function deriveWorktreeHooks(options = {}) {
     const reposDir = options.reposDir ?? path.join(homedir(), "Developer", "WXYC");
@@ -112,6 +117,27 @@ export function deriveWorktreeHooks(options = {}) {
         return path.join(flat, path.basename(repoDir));
     }
     const slots = options.slots === false ? undefined : new WorktreeSlots(options.slots, runGit);
+    /** What the worktree at `wtPath` has checked out (`HEAD` when detached); `undefined` when git cannot say. */
+    function branchAt(wtPath) {
+        try {
+            return runGit(["rev-parse", "--abbrev-ref", "HEAD"], wtPath).trim() || undefined;
+        }
+        catch {
+            return undefined;
+        }
+    }
+    function describeBranch(found) {
+        if (found === undefined)
+            return "no readable branch";
+        return found === "HEAD" ? "a detached HEAD" : found;
+    }
+    function assertOnBranch(wtPath, branch) {
+        const found = branchAt(wtPath);
+        if (found === branch)
+            return;
+        throw new Error(`deriveWorktreeHooks: ${wtPath} already exists with ${describeBranch(found)} checked out, not ${branch}; ` +
+            `move it aside, or check ${branch} out there.`);
+    }
     /** The slot or worktree that has the issue's branch checked out, else where a fresh worktree goes. */
     function worktreePathOf(issue) {
         const repoDir = repoDirOf(issue);
@@ -137,10 +163,10 @@ export function deriveWorktreeHooks(options = {}) {
             const wtPath = freshPathOf(issue);
             const branch = getBranchName(issue);
             // A repo with the script takes a warm slot; a branch already checked out somewhere, or a fresh worktree already
-            // in place, is reused as it always was, and only a refused acquire falls through to the fresh worktree below.
+            // in place, is reused, and only a refused acquire falls through to the fresh worktree below.
+            if (slots?.hasScript(repoDir) && slots.find(repoDir, branch) !== undefined)
+                return;
             if (slots?.hasScript(repoDir) && !existsSync(wtPath)) {
-                if (slots.find(repoDir, branch) !== undefined)
-                    return;
                 const slot = await slots.acquire(repoDir, { branch, label: issue.slug, base, fallbackPath: wtPath });
                 if (slot !== undefined)
                     return;
@@ -150,8 +176,10 @@ export function deriveWorktreeHooks(options = {}) {
             // A prior run may have left the worktree in place — reuse it. (Callers
             // that need per-run setup, e.g. installing dependencies, should wrap this
             // hook; see the README for the composition pattern.)
-            if (existsSync(wtPath))
+            if (existsSync(wtPath)) {
+                assertOnBranch(wtPath, branch);
                 return;
+            }
             // Clear stale registrations whose working dir was removed out-of-band;
             // otherwise `worktree add` fails with "already registered". Best effort.
             try {
@@ -176,6 +204,7 @@ export function deriveWorktreeHooks(options = {}) {
                         throw new Error(`deriveWorktreeHooks: failed to create worktree at ${wtPath} ` +
                             `(branch ${branch} off ${base} in ${repoDir}): ${err.message}`);
                     }
+                    assertOnBranch(wtPath, branch);
                 }
             }
         },
@@ -191,8 +220,15 @@ export function deriveWorktreeHooks(options = {}) {
             if (slots && wtPath !== freshPathOf(issue)) {
                 if (isSlotPath(wtPath))
                     await slots.release(repoDir, wtPath, branch);
-                else
-                    slots.leaveAlone(repoDir, wtPath, branch);
+                else {
+                    slots.leaveAlone(repoDir, wtPath, `has ${branch} checked out but is neither a slot nor the engine's own worktree path`);
+                }
+                return;
+            }
+            // `--force` discards uncommitted changes, so the path alone is not enough to call the worktree the engine's.
+            const found = branchAt(wtPath);
+            if (found !== branch) {
+                slots?.leaveAlone(repoDir, wtPath, `has ${describeBranch(found)} checked out, not ${branch}`);
                 return;
             }
             // Read before the removal: a flat worktree's path is only the fresh path while it exists.

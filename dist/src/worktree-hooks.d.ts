@@ -53,7 +53,12 @@ export interface DeriveWorktreeHooksOptions {
 /**
  * Build the worktree lifecycle hooks (`getWorktreePath`, `getBranchName`,
  * `setUpWorktree`, `removeWorktree`) for a cross-repo config. All four agree on
- * the same path and branch derivation, so the created worktree is exactly where
- * the engine, collision check, and merge-conflict retry look for it.
+ * the same path and branch derivation, so the engine finds the created worktree
+ * through `getWorktreePath`. The YAML layer's collision check and merge-conflict
+ * retry build `<worktreeDir>/<slug>` from their own configured `worktreeDir`
+ * instead, so they agree with these hooks only for a flat layout.
+ *
+ * A worktree already at the issue's fresh path is reused or removed only while it
+ * has the issue's branch checked out: someone may have made one there by hand.
  */
 export declare function deriveWorktreeHooks(options?: DeriveWorktreeHooksOptions): WorktreeHooks;
