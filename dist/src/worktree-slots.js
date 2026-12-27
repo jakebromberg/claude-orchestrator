@@ -131,10 +131,9 @@ export class WorktreeSlots {
             this.warn(`[worktree-slots] ${repoDir}: could not release ${wtPath} (${failureText(err)}); it stays held`);
         }
     }
-    /** Report a worktree on `branch` that is neither a slot nor where a fresh worktree goes, and so is not the engine's to remove. */
-    leaveAlone(repoDir, wtPath, branch) {
-        this.warn(`[worktree-slots] ${repoDir}: ${wtPath} has ${branch} checked out but is neither a slot nor the engine's own ` +
-            `worktree path; leaving it alone`);
+    /** Report a worktree that is not the engine's to remove; `reason` completes "`<path>` ...". */
+    leaveAlone(repoDir, wtPath, reason) {
+        this.warn(`[worktree-slots] ${repoDir}: ${wtPath} ${reason}; leaving it alone`);
     }
     /** Forget what is remembered about `branch`'s worktree, once it is gone. */
     forget(repoDir, branch) {
