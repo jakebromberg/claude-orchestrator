@@ -47,7 +47,7 @@ export interface WorktreeSlotOptions {
   warn?: (message: string) => void;
 }
 
-/** A slot is `<root>/slot-<n>/<checkout folder>`: one folder deeper than a fresh worktree's `<repo>-worktrees/<slug>`. */
+/** A slot is `<root>/slot-<n>/<checkout folder>`: told apart from a fresh worktree's `<repo>-worktrees/<slug>/<checkout folder>` by the `slot-<n>` folder. */
 export function isSlotPath(p: string): boolean {
   return /^slot-\d+$/.test(path.basename(path.dirname(p)));
 }
