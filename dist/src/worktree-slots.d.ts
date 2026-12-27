@@ -28,7 +28,7 @@ export interface WorktreeSlotOptions {
     /** Where the fallback and a refused release are reported. Default `console.warn`. */
     warn?: (message: string) => void;
 }
-/** A slot is `<root>/slot-<n>/<checkout folder>`: one folder deeper than a fresh worktree's `<repo>-worktrees/<slug>`. */
+/** A slot is `<root>/slot-<n>/<checkout folder>`: told apart from a fresh worktree's `<repo>-worktrees/<slug>/<checkout folder>` by the `slot-<n>` folder. */
 export declare function isSlotPath(p: string): boolean;
 /** What a failed script says: its stderr when it wrote any, else the error's own message. */
 export declare function failureText(err: unknown): string;

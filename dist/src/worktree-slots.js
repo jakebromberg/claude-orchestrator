@@ -19,7 +19,7 @@ export const SLOT_SCRIPT = "scripts/worktree-slot.sh";
  * asynchronously, so unlike {@link GIT_TIMEOUT_MS} it does not hold the event loop (and so the lease heartbeat) still.
  */
 export const SLOT_COMMAND_TIMEOUT_MS = 180_000;
-/** A slot is `<root>/slot-<n>/<checkout folder>`: one folder deeper than a fresh worktree's `<repo>-worktrees/<slug>`. */
+/** A slot is `<root>/slot-<n>/<checkout folder>`: told apart from a fresh worktree's `<repo>-worktrees/<slug>/<checkout folder>` by the `slot-<n>` folder. */
 export function isSlotPath(p) {
     return /^slot-\d+$/.test(path.basename(path.dirname(p)));
 }
