@@ -13,7 +13,7 @@ import type { Issue } from "../src/types.js";
 const REPOS = "/repos/WXYC";
 const REPO_DIR = `${REPOS}/App`;
 const SLOT_PATH = "/slots/slot-2/App";
-const FRESH_PATH = `${REPO_DIR}-worktrees/my-slug`;
+const FRESH_PATH = `${REPO_DIR}-worktrees/my-slug/App`;
 const BRANCH = "orchestrator/my-slug";
 
 function makeIssue(slug = "my-slug", number = 1): Issue {
@@ -454,7 +454,7 @@ esac
 
       await hooks.setUpWorktree(issue);
 
-      const fresh = path.join(`${f.repoDir}-worktrees`, "fixture-slug");
+      const fresh = path.join(`${f.repoDir}-worktrees`, "fixture-slug", "App");
       expect(hooks.getWorktreePath(issue)).toBe(fresh);
       expect(existsSync(fresh)).toBe(true);
       expect(warnings).toHaveLength(1);
@@ -471,7 +471,7 @@ esac
     try {
       const hooks = deriveWorktreeHooks({ reposDir: f.reposDir, slots: false });
       const issue = makeIssue("fixture-slug");
-      const fresh = path.join(`${f.repoDir}-worktrees`, "fixture-slug");
+      const fresh = path.join(`${f.repoDir}-worktrees`, "fixture-slug", "App");
 
       await hooks.setUpWorktree(issue);
 
@@ -492,7 +492,7 @@ esac
       const warnings: string[] = [];
       const hooks = deriveWorktreeHooks({ reposDir: f.reposDir, slots: { warn: (m) => void warnings.push(m) } });
       const issue = makeIssue("fixture-slug");
-      const fresh = path.join(`${f.repoDir}-worktrees`, "fixture-slug");
+      const fresh = path.join(`${f.repoDir}-worktrees`, "fixture-slug", "App");
 
       await hooks.setUpWorktree(issue);
       expect(hooks.getWorktreePath(issue)).toBe(fresh);
