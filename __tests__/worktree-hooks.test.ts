@@ -25,11 +25,17 @@ function makeGit(opts: {
   base?: string;
   addBehavior?: ("ok" | "throw")[];
   removeBehavior?: "ok" | "throw";
+  /** What the worktree at the path has checked out; an Error for a lookup that fails. */
+  head?: string | Error;
 } = {}) {
   const calls: GitCall[] = [];
   let addIdx = 0;
   const runGit = (args: string[], cwd: string): string => {
     calls.push({ args, cwd });
+    if (args.at(-1) === "HEAD") {
+      if (opts.head instanceof Error) throw opts.head;
+      return `${opts.head ?? "orchestrator/s"}\n`;
+    }
     if (args.includes("rev-parse")) {
       return `origin/${opts.base ?? "main"}\n`;
     }
@@ -230,7 +236,7 @@ describe("deriveWorktreeHooks — setUpWorktree", () => {
     ]);
   });
 
-  it("reuses an already-present worktree without touching git", async () => {
+  it("reuses an already-present worktree on the issue's branch without adding or pruning", async () => {
     const git = makeGit({ base: "main", addBehavior: ["throw", "throw"] });
     const repoDir = `${REPOS}/lml`;
     const wtPath = `${repoDir}-worktrees/s/lml`;
@@ -297,6 +303,7 @@ describe("deriveWorktreeHooks — removeWorktree", () => {
     await hooks.removeWorktree(makeIssue("WXYC/lml", "s"));
 
     expect(git.calls).toEqual([
+      { args: ["rev-parse", "--abbrev-ref", "HEAD"], cwd: wtPath },
       { args: ["worktree", "remove", wtPath, "--force"], cwd: repoDir },
     ]);
   });
@@ -427,7 +434,7 @@ describe("deriveWorktreeHooks — the leaf folder has the repository's name", ()
 
 // A real filesystem, with git faked, for what removal does to the folders around the worktree.
 describe("deriveWorktreeHooks — the <slug> parent after removal", () => {
-  async function remove(opts: { flat?: boolean; siblingOfCheckout?: boolean; extra?: string[] }) {
+  async function remove(opts: { flat?: boolean; siblingOfCheckout?: boolean; extra?: string[]; head?: string }) {
     const reposDir = mkdtempSync(path.join(tmpdir(), "worktree-hooks-"));
     const repoDir = path.join(reposDir, "lml");
     const root = opts.siblingOfCheckout ? reposDir : `${repoDir}-worktrees`;
@@ -443,7 +450,7 @@ describe("deriveWorktreeHooks — the <slug> parent after removal", () => {
       slots: false,
       runGit: (args) => {
         if (args[1] === "remove") rmSync(args[2], { recursive: true });
-        return "";
+        return args.at(-1) === "HEAD" ? `${opts.head ?? "orchestrator/s"}\n` : "";
       },
     });
     try {
@@ -467,5 +474,77 @@ describe("deriveWorktreeHooks — the <slug> parent after removal", () => {
     { name: "keeps the root when the worktree is beside the checkout", opts: { siblingOfCheckout: true }, slugDir: undefined },
   ])("$name", async ({ opts, slugDir }) => {
     expect(await remove(opts)).toEqual({ worktree: false, slugDir, root: true });
+  });
+
+  it("keeps a worktree on another branch, and its parent", async () => {
+    expect(await remove({ head: "feature/by-hand" })).toEqual({ worktree: true, slugDir: ["lml"], root: true });
+  });
+});
+
+// The engine's path can hold a worktree someone made by hand, which is theirs while it is on another branch.
+describe("deriveWorktreeHooks — only a worktree on the issue's branch is reused or removed", () => {
+  const repoDir = `${REPOS}/lml`;
+  const nested = `${repoDir}-worktrees/s/lml`;
+  const flat = `${repoDir}-worktrees/s`;
+  const paths = [
+    { layout: "nested", wtPath: nested, present: [nested] },
+    { layout: "old flat", wtPath: flat, present: [flat, `${flat}/.git`] },
+  ];
+  const heads = [
+    { on: "another branch", head: "feature/by-hand", named: "feature/by-hand" },
+    { on: "a detached HEAD", head: "HEAD", named: "detached HEAD" },
+    { on: "no readable branch", head: new Error("not a git repository"), named: "no readable branch" },
+  ];
+  const rows = paths.flatMap((p) => heads.map((h) => ({ ...p, ...h })));
+
+  function rig(present: string[], head: string | Error) {
+    const git = makeGit({ head });
+    const io = makeIo([repoDir, ...present]);
+    const hooks = deriveWorktreeHooks({
+      reposDir: REPOS,
+      slots: false,
+      runGit: git.runGit,
+      existsSync: io.existsSync,
+      mkdirSync: io.mkdirSync,
+    });
+    return { git, hooks };
+  }
+
+  it.each(rows)("does not remove the $layout path on $on", async ({ present, head }) => {
+    const { git, hooks } = rig(present, head);
+
+    await hooks.removeWorktree(makeIssue("WXYC/lml", "s"));
+
+    expect(git.calls.filter((c) => c.args[1] === "remove")).toEqual([]);
+  });
+
+  it.each(rows)("refuses to set up over the $layout path on $on", async ({ wtPath, present, head, named }) => {
+    const { git, hooks } = rig(present, head);
+
+    const failure = await hooks.setUpWorktree(makeIssue("WXYC/lml", "s")).then(
+      () => "resolved",
+      (err: Error) => err.message,
+    );
+
+    for (const part of [wtPath, named, "orchestrator/s"]) expect(failure).toContain(part);
+    expect(git.calls.filter((c) => c.args[1] === "add")).toEqual([]);
+  });
+
+  it("refuses a path on another branch that appears while the worktree is being added", async () => {
+    const io = makeIo([repoDir]);
+    const git = makeGit({ head: "feature/by-hand" });
+    const hooks = deriveWorktreeHooks({
+      reposDir: REPOS,
+      slots: false,
+      runGit: (args, cwd) => {
+        if (args[1] !== "add") return git.runGit(args, cwd);
+        io.markExists(nested);
+        throw new Error("git worktree add failed");
+      },
+      existsSync: io.existsSync,
+      mkdirSync: io.mkdirSync,
+    });
+
+    await expect(hooks.setUpWorktree(makeIssue("WXYC/lml", "s"))).rejects.toThrow(/feature\/by-hand/);
   });
 });

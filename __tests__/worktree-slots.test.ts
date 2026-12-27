@@ -44,6 +44,8 @@ function makeRig(
     slots?: false;
     runScript?: (script: string, args: string[], cwd: string) => Promise<string>;
     present?: string[];
+    /** What a worktree at a path has checked out. */
+    head?: string;
   } = {},
 ): Rig {
   const git: Rig["git"] = [];
@@ -52,6 +54,7 @@ function makeRig(
   const existing = new Set([REPO_DIR, ...(opts.present ?? [])]);
   const runGit = (args: string[], cwd: string): string => {
     git.push({ args, cwd });
+    if (args.at(-1) === "HEAD") return `${opts.head ?? BRANCH}\n`;
     if (args.includes("rev-parse")) return `origin/${opts.base ?? "main"}\n`;
     if (args[0] === "worktree" && args[1] === "list") return opts.list ?? porcelain();
     return "";
@@ -212,6 +215,7 @@ describe("what the hooks remember is forgotten with the worktree", () => {
       reposDir: REPOS,
       runGit: (args, cwd) => {
         git.push({ args, cwd });
+        if (args.at(-1) === "HEAD") return `${BRANCH}\n`;
         if (args.includes("rev-parse")) return "origin/main\n";
         return args[0] === "worktree" && args[1] === "list" ? state.list : "";
       },
@@ -323,6 +327,40 @@ describe("removal touches only what the engine could have made (issue #332)", ()
   );
 });
 
+describe("the engine's own path, holding a worktree on another branch", () => {
+  const FLAT = `${REPO_DIR}-worktrees/my-slug`;
+
+  it.each([
+    { layout: "nested", wtPath: FRESH_PATH, present: [FRESH_PATH] },
+    { layout: "old flat", wtPath: FLAT, present: [FLAT, `${FLAT}/.git`] },
+  ])("is neither removed nor released, and says so once ($layout)", async ({ wtPath, present }) => {
+    const rig = makeRig({ script: "S", present, head: "feature/by-hand" });
+
+    await rig.hooks.removeWorktree(makeIssue());
+
+    expect(rig.git.some((c) => c.args[0] === "worktree" && c.args[1] === "remove")).toBe(false);
+    expect(rig.scripts).toEqual([]);
+    expect(rig.warnings).toHaveLength(1);
+    expect(rig.warnings[0]).toContain(wtPath);
+    expect(rig.warnings[0]).toContain("feature/by-hand");
+  });
+
+  it("is not set up over, and takes no slot", async () => {
+    const rig = makeRig({ script: "S", present: [FRESH_PATH], head: "feature/by-hand" });
+
+    await expect(rig.hooks.setUpWorktree(makeIssue())).rejects.toThrow(/feature\/by-hand/);
+    expect(rig.scripts).toEqual([]);
+  });
+
+  it("does not stop set-up when a slot already has the issue's branch", async () => {
+    const list = porcelain({ path: SLOT_PATH, branch: BRANCH });
+    const rig = makeRig({ script: "S", list, present: [FRESH_PATH], head: "feature/by-hand" });
+
+    await expect(rig.hooks.setUpWorktree(makeIssue())).resolves.toBeUndefined();
+    expect(rig.scripts).toEqual([]);
+  });
+});
+
 describe("a repo without the script behaves exactly as before", () => {
   it.each([
     { name: "no script on the default branch", slots: undefined as false | undefined, script: undefined },
@@ -343,7 +381,10 @@ describe("a repo without the script behaves exactly as before", () => {
     const removal = makeRig({ script, slots, present: [FRESH_PATH] });
     await removal.hooks.removeWorktree(issue);
 
-    expect(removal.git).toEqual([{ args: ["worktree", "remove", FRESH_PATH, "--force"], cwd: REPO_DIR }]);
+    expect(removal.git).toEqual([
+      { args: ["rev-parse", "--abbrev-ref", "HEAD"], cwd: FRESH_PATH },
+      { args: ["worktree", "remove", FRESH_PATH, "--force"], cwd: REPO_DIR },
+    ]);
     expect([...rig.scripts, ...removal.scripts]).toEqual([]);
     expect([...rig.warnings, ...removal.warnings]).toEqual([]);
   });
@@ -363,7 +404,7 @@ describe("isSlotPath", () => {
 });
 
 // The default runners, against a real repository and a stub script standing in for a repo's.
-describe("default runners against a fixture repository", () => {
+describe("default runners against a fixture repository", { timeout: 60_000 }, () => {
   const STUB = `#!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >> "$PM_SLOT_ROOT/calls.log"
