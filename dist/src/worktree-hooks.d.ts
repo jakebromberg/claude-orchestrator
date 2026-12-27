@@ -47,6 +47,8 @@ export interface DeriveWorktreeHooksOptions {
      */
     slots?: false | WorktreeSlotOptions;
     existsSync?: (p: string) => boolean;
+    /** Read a text file. Defaults to `fs.readFileSync`. */
+    readFile?: (p: string) => string;
     /** Create a directory (recursively). Defaults to `fs.mkdirSync(p, {recursive}`. */
     mkdirSync?: (p: string) => void;
 }
@@ -59,6 +61,7 @@ export interface DeriveWorktreeHooksOptions {
  * instead, so they agree with these hooks only for a flat layout.
  *
  * A worktree already at the issue's fresh path is reused or removed only while it
- * has the issue's branch checked out: someone may have made one there by hand.
+ * is on the issue's branch (checked out, or being rebased there): someone may
+ * have made one there by hand.
  */
 export declare function deriveWorktreeHooks(options?: DeriveWorktreeHooksOptions): WorktreeHooks;
