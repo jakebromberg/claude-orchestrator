@@ -12,6 +12,7 @@
  * A third, `simulator/`, is one slot (none at `critical`) that a command running tests or apps on an iOS simulator takes before
  * its heavy slot, under the same holder id, so two simulator runs never overlap.
  */
+import { removeHalt, writeHalt, type Halt } from "./halt.js";
 import { randomBytes } from "node:crypto";
 import { lstatSync, readdirSync, rmSync, statSync, unlinkSync, utimesSync } from "node:fs";
 import { cpus } from "node:os";
@@ -1521,6 +1522,16 @@ export function releaseHolder(opts: LeaseOptions, id: string): boolean {
     return true;
   };
   return [HEAVY, SIMULATOR].map(remove).some(Boolean);
+}
+
+/** Halts the heavy queue: nothing new is admitted until `resumeQueue`. */
+export async function haltQueue(opts: LeaseOptions, reason: string): Promise<{ halt: Halt; already: boolean }> {
+  return writeHalt(opts.dir, reason, (opts.now ?? Date.now)());
+}
+
+/** Lifts a halt; returns it, or `undefined` when there was none. */
+export function resumeQueue(opts: LeaseOptions): Halt | undefined {
+  return removeHalt(opts.dir);
 }
 
 /** Read-only: creates nothing, reaps nothing. Reports no live holders when the directory cannot be read. */
