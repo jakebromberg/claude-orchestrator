@@ -86,6 +86,11 @@ describe("the record", () => {
       expect(JSON.parse(readFileSync(join(dir, HALT_FILE), "utf-8")).reason).toBe(clean);
     });
 
+    it("is cleaned in the halt event", async () => {
+      await halt(given);
+      expect(lease.events).toEqual([{ type: "halt", reason: clean }]);
+    });
+
     it("is cleaned when a record written by hand is read", () => {
       mkdirSync(dir, { mode: 0o700 });
       writeFileSync(join(dir, HALT_FILE), JSON.stringify({ reason: given, at: new Date(lease.clock.ms).toISOString() }));
