@@ -408,6 +408,8 @@ describe("what is left running", () => {
   it.each<[string, string]>([
     ["/usr/local/bin/docker build .", "docker"],
     ["docker-compose up", "docker-compose"],
+    // Its arguments would read as an `xcodebuild` that only compiles.
+    ["podman build", "podman"],
     ["/Applications/Xcode beta.app/Contents/Developer/usr/bin/xcodebuild test", "xcodebuild"],
     ["git push origin main", "git push"],
     ["/usr/bin/git -C /r -c a=b push", "git push"],
@@ -489,6 +491,7 @@ describe("an xcodebuild under a job (#396)", () => {
     ["frobnicate", "left"],
     ["-scheme App build frobnicate", "left"],
     ["-frobnicate build", "left"],
+    ["-scheme App -frobnicate build", "left"],
     ["-quiet Simulator", "left"],
   ])("with arguments '%s' is %s", async (args, outcome) => {
     under(`${XCODEBUILD} ${args}`.trim());
