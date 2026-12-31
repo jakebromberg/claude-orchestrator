@@ -3,9 +3,9 @@
  * executable, with its subcommand where that matters), never from text elsewhere on a command line: a shell is looked
  * through its children. No load-time side effects.
  */
-import { XCODE_TOOLS } from "./ps.js";
+import { onlyCompiles } from "./xcodebuild.js";
 /** Programs whose work runs in a service outside the job's tree, so freezing the client does not stop it. */
-const SERVICE_TOOLS = new Set([...XCODE_TOOLS, "docker", "docker-compose", "podman", "podman-compose"]);
+const SERVICE_TOOLS = new Set(["xcodebuild", "simctl", "docker", "docker-compose", "podman", "podman-compose"]);
 /** The executable's directory (an app bundle's may hold spaces), its basename, and the rest of the command line. */
 const PROGRAM = /^(?:\/(?:(?! [-/]).)*\.app\/Contents\/)?(?:[^ ]*\/)?([^ /]+)(?: +(.*))?$/;
 /** `ssh ... git-upload-pack '<repo>'`: the far end of a fetch, which changes nothing there. */
@@ -27,7 +27,8 @@ export function programOf(command) {
 /** Why one process keeps its whole job running: the tool's name, `"fetch"` for an ssh that only fetches, or `undefined`. */
 function toolOf(command) {
     const { name, args } = programOf(command);
-    if (SERVICE_TOOLS.has(name))
+    // A build's compilers are all in its own tree, so a freeze stops them; any other `xcodebuild` is a service's client.
+    if (SERVICE_TOOLS.has(name) && !(name === "xcodebuild" && onlyCompiles(args)))
         return { why: name, service: true };
     const [verb, object] = subcommands(args);
     if (name === "git-receive-pack")
