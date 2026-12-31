@@ -94,18 +94,9 @@ function freezeGroup({ dir, deps, halt, table, pgid, members, job }) {
 function continueRecord(dir, deps, record, table) {
     const found = identified(record, table);
     let alive = found.length > 0;
+    // A recorded process since moved to another group is left to the walk for stopped groups without a record, which starts at it.
     if (found.some((r) => r.pgid === record.pgid))
         alive = signalGroup(record.pgid, "SIGCONT", deps.kill);
-    // A recorded process that was moved to another group is continued by itself.
-    for (const r of found.filter((r) => r.pgid !== record.pgid)) {
-        try {
-            deps.kill(r.pid, "SIGCONT");
-        }
-        catch (err) {
-            if (err.code !== "ESRCH")
-                throw err;
-        }
-    }
     removeSuspension(dir, record.pgid);
     return alive;
 }
