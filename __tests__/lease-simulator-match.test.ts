@@ -67,6 +67,7 @@ const NOT_SIMULATOR = [
   // An option's value named test is not the action.
   `xcodebuild -scheme test -destination '${SIM}' build`,
   `xcodebuild -testPlan test -destination '${SIM}' build`,
+  `xcodebuild -archivePath test -destination '${SIM}' build`,
   // A device is not a simulator.
   "xcodebuild test -scheme X -destination 'platform=iOS,name=My iPhone'",
   "xcodebuild test -scheme X -destination 'platform=iOS,id=00008110-0001'",
