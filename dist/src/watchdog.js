@@ -101,7 +101,10 @@ function buildTool(command) {
 const busyWhileHalted = (c) => {
     if (!c.halt)
         return [];
-    const excused = new Set(descendants(c.procs, c.leftRoots).map((p) => p.pid));
+    const excused = new Set(c.leftRoots.flatMap(({ pid, since }) => descendants(c.procs, [pid])
+        // A hook holder's root is its whole agent session: only what started after the hook's command was admitted is that command's.
+        .filter((p) => since === undefined || !(c.now - p.elapsedMs < since - HOOK_START_MARGIN_MS))
+        .map((p) => p.pid)));
     const busy = c.procs.flatMap((p) => {
         const pct = c.cpu.get(p.pid) ?? 0;
         const tool = pct >= BUSY_CPU_PCT && !p.stat.startsWith("T") && !excused.has(p.pid) ? buildTool(p.command) : undefined;
@@ -159,7 +162,9 @@ function readCpu(text) {
         return m ? [[Number(m[1]), Number(m[2].replace(",", "."))]] : [];
     }));
 }
-/** The root of each holder a halt froze nothing of: its child, or without one its own process. `holders/` is read directly, since this module does not import `lease.ts`. */
+/** `etime` is whole seconds and the holder is written just before its command starts, so a start may read a little early. */
+const HOOK_START_MARGIN_MS = 5_000;
+/** The root of each holder a halt froze nothing of: its child, or without one its own process (a hook holder's is its session). `holders/` is read directly, since this module does not import `lease.ts`. */
 function leftRootsOf(dir, records) {
     const frozen = new Set(records.filter(isHaltRecord).map((r) => r.job));
     const holders = join(dir, "holders");
@@ -170,7 +175,8 @@ function leftRootsOf(dir, records) {
             try {
                 const h = JSON.parse(readLeaseRecord(holders, n)?.text ?? "null");
                 const root = h?.childPid ?? h?.pid;
-                return h && !frozen.has(h.id) && isPid(root) ? [root] : [];
+                const since = h?.expiresAt !== undefined && typeof h.startedAt === "number" ? h.startedAt : undefined;
+                return h && !frozen.has(h.id) && isPid(root) ? [{ pid: root, since }] : [];
             }
             catch {
                 return [];
