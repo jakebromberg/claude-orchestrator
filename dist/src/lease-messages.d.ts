@@ -17,7 +17,7 @@ export declare function throttledProgress<S extends {
 }): (s: S) => void;
 /** The admitted line, with the simulator slot's share when the command took one; the hook prints the same text as `additionalContext`. */
 export declare function formatAdmitted(a: LeaseHandle["admission"]): string;
-/** The words every surface uses for a halt. The reason is the owner's text, kept to one line. */
+/** The words every surface uses for a halt; `reason` is a record's, already one printable line (`halt.ts`). */
 export declare const formatHalted: (reason: string) => string;
 /**
  * The no-slot line; the hook denies with it as the reason. A refusal from the simulator slot (`slot: "simulator"`) names it and counts

@@ -724,8 +724,9 @@ function weigh(opts, cls, { step, capacity = 0, signals }, live) {
     return { usable, budget, of, report, free };
 }
 /**
- * The halt that holds a new admission in `cls`, or `undefined`. Sessions are not affected. Neither is a command that runs
- * under a live heavy holder: a job left running during a halt would otherwise deadlock on its own nested command.
+ * The halt that holds a new admission in `cls`, or `undefined`. Sessions are not affected. Neither is a command that inherits a live heavy holder's id
+ * (`LeaseOptions.inheritedHolderId`): a job left running during a halt would otherwise deadlock on its own nested command. A live detached id is
+ * borrowed before this is asked. `heavy-queue run` never borrows an ancestor hook slot, so one nested in a foreground hook command is held.
  */
 function haltFor(opts, cls) {
     const halt = cls === SESSIONS ? undefined : readHalt(opts.dir);
@@ -1254,7 +1255,7 @@ export async function haltQueue(opts, reason) {
     const { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = opts;
     const written = writeHalt(opts.dir, reason, now());
     if (!written.already)
-        guarded(opts, opts.onEvent, { type: "halt", reason });
+        guarded(opts, opts.onEvent, { type: "halt", reason: written.halt.reason });
     try {
         for (let i = 0; i < HALT_BARRIER_TRIES; i++) {
             const lock = tryLockOnce(join(opts.dir, ".mutex"), { staleAfterMs: MUTEX_STALE_MS, now: opts.now });
