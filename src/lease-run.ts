@@ -7,7 +7,7 @@
  * interaction through `LeaseCliDeps`; `cliLeaseDeps` wires real I/O.
  */
 
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { constants } from "node:os";
 import type { PressureSampler } from "./memory-pressure.js";
 import { describeBoundedFailure } from "./bounded-failure.js";
@@ -19,7 +19,7 @@ import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT
 import { formatAdmitted, formatHalted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
 import { ps, PS_START_ENV, psAncestors, runsTool, signalGroup, XCODE_TOOLS, procStart } from "./ps.js";
 import { sampleUnowned, type UnownedMemory } from "./unowned-memory.js";
-import { removeLeaseSuspension } from "./suspensions.js";
+import { isHaltRecord, readSuspensions, removeLeaseSuspension } from "./suspensions.js";
 
 const DEFAULT_MAX_WAIT_SEC = 100;
 const ANCESTOR_DEPTH = 32;
@@ -31,6 +31,7 @@ const EX_CONFIG = 78;
 const GOVERN_MS = 2_000;
 /** A halt runs on a loaded machine, so its `ps` gets longer than the lease's own. */
 const HALT_PS_TIMEOUT_MS = 10_000;
+const TMUTIL_TIMEOUT_MS = 5_000;
 /** Commands whose work runs outside their own process group, so SIGSTOP would pause only the client (heavy-queue's `UNSUSPENDABLE`). */
 const NEVER_SUSPEND = [...XCODE_TOOLS, "docker", "podman", "ssh"];
 
@@ -186,7 +187,16 @@ export interface StatusView {
   halted?: LeaseStatus["halted"];
 }
 
-const holderView = (h: HolderInfo): HolderView => ({ pid: h.pid, command: h.command, ageSec: h.ageSec, ...(h.override && { override: true as const }), ...(h.suspended && { suspended: true as const }), ...(h.priority && { priority: h.priority }) });
+const holderView = (h: HolderInfo, frozen?: Set<string>): HolderView => ({ ...(frozen?.has(h.id) && { frozen: true as const }),  pid: h.pid, command: h.command, ageSec: h.ageSec, ...(h.override && { override: true as const }), ...(h.suspended && { suspended: true as const }), ...(h.priority && { priority: h.priority }) });
+
+/** The ids of the holders a halt froze, from its records. `status` never fails on them: unreadable records mark nothing. */
+function frozenJobs(opts: LeaseOptions): Set<string> {
+  try {
+    return new Set(readSuspensions(opts.dir).flatMap((r) => (isHaltRecord(r) && r.job !== undefined ? r.job : [])));
+  } catch {
+    return new Set();
+  }
+}
 
 /** Reads the lease into the shape `status` prints; throws what `leaseOptions` or `leaseStatus` throws. */
 export function statusView(d: Pick<LeaseCliDeps, "leaseStatus" | "unowned" | "queueSummary">, opts: LeaseOptions): StatusView {
@@ -194,8 +204,9 @@ export function statusView(d: Pick<LeaseCliDeps, "leaseStatus" | "unowned" | "qu
   const { level, capacity, live, weights, sessions, waiting, simulator, halted } = status;
   const summary = queueSummaryOf(d, opts, status);
   const unowned = d.unowned?.(opts, (sessions?.live ?? []).map((h) => h.pid), live.flatMap((h) => h.childPid ?? (h.expiresAt !== undefined ? h.pid : [])));
-  const slot = simulator && { capacity: simulator.capacity, live: simulator.live.map(holderView), ...(simulator.waiting?.length && { waiting: simulator.waiting }) };
-  return { ...(halted && { halted }), level, capacity, live: live.map(holderView), ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(slot && { simulator: slot }), ...(unowned && { unowned }), ...summary };
+  const frozen = frozenJobs(opts);
+  const slot = simulator && { capacity: simulator.capacity, live: simulator.live.map((h) => holderView(h, frozen)), ...(simulator.waiting?.length && { waiting: simulator.waiting }) };
+  return { ...(halted && { halted }), level, capacity, live: live.map((h) => holderView(h, frozen)), ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(slot && { simulator: slot }), ...(unowned && { unowned }), ...summary };
 }
 
 /** The view's `stats`, or `statsError` when the summary throws (a log problem never fails `status`), or neither with no `queueSummary`. */
@@ -408,6 +419,8 @@ export function cliLeaseDeps(err: (line: string) => void, base: { env?: NodeJS.P
       pid: process.pid,
       uid: process.getuid?.(),
       ...(process.platform === "linux" && { stableStart: procStart }),
+      cpu: () => ps(["-axo", "pid=,time=,command="], { timeoutMs: HALT_PS_TIMEOUT_MS, env: { LC_ALL: "C" } }),
+      ...(process.platform === "darwin" && { tmutil: () => execFileSync("tmutil", ["status"], { encoding: "utf8", timeout: TMUTIL_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"] }) }),
     },
     governor: { every: (fn, ms) => { const t = setInterval(fn, ms); t.unref(); return () => clearInterval(t); } },
     spawn: (file, fileArgs, opts) => spawn(file, fileArgs, { stdio: "inherit", env: opts.env, detached: opts.detached }),
