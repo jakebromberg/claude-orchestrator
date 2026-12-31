@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -66,6 +66,31 @@ describe("the record", () => {
     expect(writeHalt(dir, "new", lease.clock.ms).already).toBe(true);
     expect(removeHalt(dir)).toMatchObject({ unreadable: true });
     expect(readHalt(dir)).toBeUndefined();
+  });
+
+  it.skipIf(process.getuid?.() === 0)("still halts when the record cannot be opened (mode 000), and resume removes it", () => {
+    writeHalt(dir, "video call", lease.clock.ms);
+    chmodSync(join(dir, HALT_FILE), 0o000);
+    expect(readHalt(dir)).toMatchObject({ unreadable: true });
+    expect(removeHalt(dir)).toMatchObject({ unreadable: true });
+    expect(readHalt(dir)).toBeUndefined();
+  });
+
+  // [name, the reason as given, as every reader gets it]
+  describe.each<[string, string, string]>([
+    ["a newline", "video\r\ncall", "video call"],
+    ["an escape sequence", "video \x1b[31mcall\x1b[0m\x1b]0;title\x07", "video call"],
+  ])("a reason holding %s", (_name, given, clean) => {
+    it("is cleaned when `halt` writes it", () => {
+      expect(writeHalt(dir, given, lease.clock.ms).halt.reason).toBe(clean);
+      expect(JSON.parse(readFileSync(join(dir, HALT_FILE), "utf-8")).reason).toBe(clean);
+    });
+
+    it("is cleaned when a record written by hand is read", () => {
+      mkdirSync(dir, { mode: 0o700 });
+      writeFileSync(join(dir, HALT_FILE), JSON.stringify({ reason: given, at: new Date(lease.clock.ms).toISOString() }));
+      expect(readHalt(dir)!.reason).toBe(clean);
+    });
   });
 
   it.each<[string, () => string]>([

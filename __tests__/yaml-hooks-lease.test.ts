@@ -11,6 +11,7 @@ import { scriptedPressureSampler } from "../src/testing.js";
 import type { Issue } from "../src/types.js";
 import type { YamlConfig } from "../src/yaml-types.js";
 import { failFsCall, scriptedLease, unwritableLeaseDir, type FakeLeaseClock, type ScriptedLease } from "./helpers/lease.js";
+import { removeHalt, writeHalt } from "../src/halt.js";
 
 const issue = { number: 7, slug: "foo", ref: "7", wave: 1, dependsOn: [], deps: [], description: "d" } as Issue;
 
@@ -387,6 +388,16 @@ describe("leased postSessionCheck", () => {
 
       const lines = warnings.filter((m) => m.startsWith("Issue #7 post-check waiting for a lease slot ("));
       expect(lines).toHaveLength(3);
+    });
+
+    it("names the owner's halt as the cause of the wait (#389)", async () => {
+      writeHalt(lease.dir, "video call", clock.ms);
+      clock.onSleep = () => {
+        if (clock.sleeps.length === 2) removeHalt(lease.dir);
+      };
+      const hooks = deriveHooks(makeYaml({ postSessionCheck: { commands: ["npm test"] } }), { runCommand: vi.fn(async () => "") });
+      expect(await hooks.postSessionCheck!(issue, "/tmp/worktrees/foo", { lease: leaseOptions() })).toEqual({ passed: true });
+      expect(warnings.filter((m) => m.startsWith("Issue #7 post-check waiting for a lease slot ("))).toEqual([expect.stringContaining("the owner halted heavy work (video call)")]);
     });
   });
 });
