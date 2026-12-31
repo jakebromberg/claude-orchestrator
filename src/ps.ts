@@ -1,12 +1,15 @@
 import { basename } from "node:path";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 
 /** The default bound of one `ps` call. */
 export const PS_TIMEOUT_MS = 2_000;
+/** Room for a process table with very long command lines; `execFileSync` fails past its bound. */
+const PS_MAX_BUFFER = 64 * 1024 * 1024;
 
 /** Runs `ps` and returns trimmed stdout; throws on failure. Bounded (`PS_TIMEOUT_MS` unless `timeoutMs`) and stderr is discarded, so a hung `ps` cannot stall a caller and nothing writes past a `warn` seam. */
 export function ps(args: string[], { timeoutMs = PS_TIMEOUT_MS, env }: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): string {
-  return execFileSync("ps", args, { encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"], ...(env && { env: { ...process.env, ...env } }) }).trim();
+  return execFileSync("ps", args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: PS_MAX_BUFFER, stdio: ["ignore", "pipe", "ignore"], ...(env && { env: { ...process.env, ...env } }) }).trim();
 }
 
 /** One `ps -o <field>= -p <pid>` value; throws on failure. */
@@ -143,9 +146,9 @@ export interface StartRow {
 /** The rows of `PS_START_ARGS` output; a line that is not a row is skipped. */
 export function parseStartTable(text: string): StartRow[] {
   return text.split("\n").flatMap((line) => {
-    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d+:\d+:\d+\s+\d{4})\s+(.*)$/.exec(line);
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d+:\d+:\d+\s+\d{4})(?:\s+(.*))?$/.exec(line);
     const startMs = m ? Date.parse(`${m[6]} UTC`) : NaN;
-    return m && Number.isFinite(startMs) ? [{ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), uid: Number(m[4]), stat: m[5]!, startMs, command: m[7]! }] : [];
+    return m && Number.isFinite(startMs) ? [{ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), uid: Number(m[4]), stat: m[5]!, startMs, command: m[7] ?? "" }] : [];
   });
 }
 
@@ -164,12 +167,28 @@ export function descendants<R extends Pick<ProcRow, "pid" | "ppid">>(rows: R[], 
   return [...found];
 }
 
-/** A process's start from `/proc`, which no clock change shifts; `undefined` without one. */
-export function procStart(_pid: number, _read?: (path: string) => string): number | undefined {
-  return undefined;
+/**
+ * A process's start from `/proc/<pid>/stat`, in ms since boot, which no clock change shifts (Linux's `lstart` is derived
+ * from the boot time, which does); `undefined` without one. The field counts clock ticks, 100 to the second in userspace.
+ */
+export function procStart(pid: number, read: (path: string) => string = (path) => readFileSync(path, "utf8")): number | undefined {
+  try {
+    const stat = read(`/proc/${pid}/stat`);
+    // The command, in parentheses, may hold spaces and parentheses; the fields after the last one start at the state (field 3), and the start time is field 22.
+    const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]);
+    return Number.isFinite(ticks) ? ticks * 10 : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
-/** The start of `pid` as a halt compares it, or `undefined` when it cannot be read. */
-export function processStart(_pid: number): number | undefined {
-  return undefined;
+/** The start of `pid` as a halt compares it (`procStart` on Linux, `lstart` elsewhere), or `undefined` when it cannot be read. */
+export function processStart(pid: number): number | undefined {
+  if (process.platform === "linux") return procStart(pid);
+  try {
+    const started = Date.parse(`${ps(["-o", "lstart=", "-p", String(pid)], { env: PS_START_ENV })} UTC`);
+    return Number.isFinite(started) ? started : undefined;
+  } catch {
+    return undefined;
+  }
 }

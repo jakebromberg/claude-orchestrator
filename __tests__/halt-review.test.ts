@@ -106,6 +106,16 @@ describe("one halt or resume at a time", () => {
     tree();
     m.afterScan = () => void removeHalt(dir);
     await freeze();
+    expect(stops()).toEqual([]);
+    expect(recorded()).toEqual([]);
+  });
+
+  it("continues what it stopped when the halt is lifted during a pass with nothing left to stop", async () => {
+    tree();
+    m.afterScan = () => {
+      if (m.stopped().length > 0) removeHalt(dir);
+    };
+    await expect(freeze()).resolves.toMatchObject({ lifted: true, frozen: [] });
     expect(m.stopped()).toEqual([]);
     expect(recorded()).toEqual([]);
   });
@@ -177,6 +187,7 @@ describe("a group whose identity does not match", () => {
     tree();
     m.holders = [{ ...m.holders[0]!, childStart: 200_000 }];
     await freeze();
+    expect(m.stopped()).toEqual([200, 210]);
     for (const p of m.procs) p.start = STARTED + 5_000;
     const report = resume();
     expect(report.unverified).toEqual([]);
@@ -189,6 +200,15 @@ describe("a group whose identity does not match", () => {
 });
 
 describe("every live holder is in exactly one list", () => {
+  it("says why a job nested in one left running is left too", async () => {
+    tree();
+    m.add({ pid: 220, ppid: 210, pgid: 210, command: "node cli-heavy-queue.js run" }, { pid: 230, ppid: 220, pgid: 230, command: "inner" }, { pid: 240, ppid: 200, pgid: 200, command: "docker build ." });
+    m.holders.push({ ...m.holders[0]!, id: "n", pid: 220, childPid: 230, pgid: 230, command: "s: nested" });
+    const report = await freeze();
+    expect(report.left.map((l) => [l.label, l.why])).toEqual([["s: tests", "docker"], ["s: nested", "inside a job that is left running"]]);
+    expect(m.signals).toEqual([]);
+  });
+
   const lists = (r: FreezeReport): string[] => [...r.frozen, ...r.left, ...r.unfrozen, ...r.suspended].map((e) => e.label).sort();
 
   it("lists a running group under another's record as not frozen, and a stopped one as suspended", async () => {
