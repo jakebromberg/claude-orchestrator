@@ -3,9 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { removeHalt, writeHalt } from "../src/halt.js";
-import { FREEZE_MAX_PASSES, freezeJobs, hasHaltRecords, resumeJobs, type FreezeReport, type ResumeReport } from "../src/halt-freeze.js";
+import { FREEZE_MAX_PASSES, freezeJobs, HALT_LOCK, hasHaltRecords, resumeJobs, type FreezeReport, type ResumeReport } from "../src/halt-freeze.js";
 import { readSuspensions, suspensionFile, suspensionOf, writeSuspension, type SuspensionRecord } from "../src/suspensions.js";
-import { CALLER, FakeMachine, STARTED } from "./helpers/fake-machine.js";
+import { CALLER, FakeMachine, STARTED, type FakeProc } from "./helpers/fake-machine.js";
 
 /** What a halt freezes and a resume continues, on a scripted process table (#390). */
 let dir: string;
@@ -396,5 +396,92 @@ describe("the owner's rules", () => {
     m.add({ pid: 410, ppid: 400, pgid: 410, command: "docker run file-watch" });
     await freezeWith({ freeze: [/linker|file-watch/] });
     expect(stops()).toEqual([200, 210, 220]);
+  });
+});
+
+describe("what a freeze rule may never touch", () => {
+  const rules = (freeze: RegExp[], leave: RegExp[] = []) => ({ leave, freeze, problems: [] });
+  const freezeWith = (freeze: RegExp[], over: object = {}) => freezeJobs({ ...input(), rules: rules(freeze), ...over });
+  const holder = (over: object) => ({ id: "h", pid: 500, command: "s: hook", cwd: "/", startedAt: m.now, level: "normal" as const, ageSec: 1, ...over });
+
+  it.each<[string, () => void]>([
+    ["a hook holder's session", () => {
+      m.add({ pid: 500, ppid: 1, pgid: 500, command: "claude" }, { pid: 510, ppid: 500, pgid: 510, command: "file-watch" });
+      m.holders.push(holder({ expiresAt: m.now + 60_000 }));
+    }],
+    ["a job heavy-queue did not start", () => {
+      m.add({ pid: 500, ppid: 1, pgid: 500, command: "node engine" }, { pid: 510, ppid: 500, pgid: 510, command: "file-watch" });
+      m.holders.push(holder({}));
+    }],
+    ["a job left running", () => {
+      m.job("b", "s: docker", 500, 505);
+      m.add({ pid: 506, ppid: 505, pgid: 505, command: "docker build ." }, { pid: 510, ppid: 505, pgid: 510, command: "file-watch" });
+    }],
+  ])("is a process of %s", async (_name, arrange) => {
+    arrange();
+    await freezeWith([/file-watch/]);
+    expect(stops()).not.toContain(510);
+  });
+
+  it("is a process of a holder outside the heavy class", async () => {
+    m.add({ pid: 500, ppid: 1, pgid: 500, command: "node engine" }, { pid: 510, ppid: 500, pgid: 510, command: "file-watch" });
+    await freezeWith([/file-watch/], { others: () => [holder({})] });
+    expect(m.signals).toEqual([]);
+  });
+
+  it("is a group that shares a member with a holder's tree", async () => {
+    m.add({ pid: 500, ppid: 1, pgid: 500, command: "node engine" }, { pid: 510, ppid: 500, pgid: 300, command: "helper" }, { pid: 300, ppid: 1, pgid: 300, command: "file-watch" });
+    m.holders.push(holder({}));
+    await freezeWith([/file-watch/]);
+    expect(m.signals).toEqual([]);
+  });
+
+  it.each<[string, Partial<FakeProc>[]]>([
+    ["claude", [{ command: "/u/bin/claude -p file-watch" }]],
+    ["agy", [{ command: "agy --resume file-watch" }]],
+    ["codex run by node", [{ command: "node /opt/bin/codex file-watch" }]],
+    ["an agent's child", [{ pid: 299, pgid: 299, command: "claude" }, { ppid: 299, command: "file-watch" }]],
+    ["tmux", [{ command: "tmux: server file-watch" }]],
+    ["screen", [{ command: "SCREEN -S file-watch" }]],
+    ["zellij", [{ command: "zellij --server file-watch" }]],
+    ["iTermServer", [{ command: "/u/Library/iTermServer-3.5.0 file-watch" }]],
+    ["ssh", [{ command: "ssh host file-watch" }]],
+    ["a macOS system process", [{ command: "/System/Library/CoreServices/file-watch" }]],
+    ["the watchdog", [{ command: "node /x/dist/src/cli-watchdog.js file-watch" }]],
+  ])("is %s", async (_name, procs) => {
+    m.add(...procs.map((p) => ({ pid: 300, ppid: 1, pgid: 300, command: "", ...p })));
+    const report = await freezeWith([/file-watch/]);
+    expect(m.signals).toEqual([]);
+    expect(report.frozen).toEqual([]);
+  });
+
+  it("is anything, for a pattern that matches more than 10 process groups", async () => {
+    for (let i = 0; i < 11; i++) m.add({ pid: 300 + i, ppid: 1, pgid: 300 + i, command: "worker" });
+    m.add({ pid: 400, ppid: 1, pgid: 400, command: "file-watch" });
+    const report = await freezeWith([/worker/, /file-watch/]);
+    expect(stops()).toEqual([400]);
+    expect(report.problems).toEqual([expect.stringMatching(/worker.*11/)]);
+  });
+
+  it("matches only the first 512 characters of a command", async () => {
+    m.add({ pid: 300, ppid: 1, pgid: 300, command: `tool ${"x".repeat(600)} file-watch` });
+    await freezeWith([/file-watch/]);
+    expect(m.signals).toEqual([]);
+  });
+
+  it("matches what it can before it takes the lock", async () => {
+    const held: boolean[] = [];
+    class Spy extends RegExp {
+      override test(text: string): boolean {
+        held.push(existsSync(join(dir, HALT_LOCK)));
+        return super.test(text);
+      }
+    }
+    tree();
+    m.add({ pid: 300, ppid: 1, pgid: 300, command: "file-watch" });
+    await freezeWith([new Spy("file-watch")]);
+    expect(held.length).toBeGreaterThan(0);
+    expect(held).not.toContain(true);
+    expect(stops()).toContain(300);
   });
 });

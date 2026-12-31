@@ -241,6 +241,11 @@ describe("the report once the load settles (#390)", () => {
     expect(err.join("\n")).toContain("could not measure the load");
   });
 
+  it("puts the error in the JSON document when the freeze fails", async () => {
+    expect(await on(["halt", "--reason", "x", "--json", "--settle", "0"], { ps: () => { throw new Error("ps timed out"); } })).toBe(1);
+    expect(JSON.parse(printed())).toMatchObject({ error: "ps timed out", frozen: [] });
+  });
+
   it("applies the owner's rules and reports what it ignored in them", async () => {
     writeFileSync(join(lease.dir, "halt-rules.json"), JSON.stringify({ leave: ["s: tests", "("] }));
     await on(["halt", "--reason", "x", "--settle", "0"]);

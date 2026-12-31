@@ -50,4 +50,12 @@ describe("halt-rules.json", () => {
     expect(got.freeze).toEqual([]);
     expect(got.problems).toHaveLength(4);
   });
+
+  it.each(["", ".*", "a*", "^", "x|"])("drops %j, which matches the empty string, from either list", (pattern) => {
+    put(JSON.stringify({ leave: [pattern], freeze: [pattern, "ok"] }));
+    const got = read();
+    expect(got.leave).toEqual([]);
+    expect(got.freeze).toEqual(["ok"]);
+    expect(got.problems).toHaveLength(2);
+  });
 });

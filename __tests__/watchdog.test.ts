@@ -262,6 +262,15 @@ describe("watchdog", () => {
       expect(findings()[0]).not.toContain("811");
     });
 
+    it("excuses only what a hook holder's session started after the hook's command was admitted", () => {
+      halt();
+      writeRecord("holders", "hook.json", { id: "hook", pid: 800, startedAt: T0 - 60_000, expiresAt: T0 + 600_000 });
+      rows = [[800, 1, 800, "S", "claude"], [810, 800, 810, "R", "clang -c new.c", "00:30"], [820, 800, 820, "R", "clang -c old.c", "10:00"]];
+      checkAt(0, { cpu: cpu([810, 820]) });
+      expect(findings()).toEqual([expect.stringContaining("pid 820")]);
+      expect(findings()[0]).not.toContain("810");
+    });
+
     it("says nothing with no halt, and measures nothing", () => {
       rows = [[900, 1, 900, "R", "clang -c a.c"]];
       const measure = vi.fn(() => "900 99.0");
