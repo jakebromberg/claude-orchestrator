@@ -883,7 +883,11 @@ export function isHeavyHookCall(
 }
 
 /** The directory the call runs in. */
-const inputCwd = (input: HookInput): string => (typeof input.cwd === "string" ? input.cwd : process.cwd());
+const inputCwd = (input: { cwd?: unknown }): string => (typeof input.cwd === "string" ? input.cwd : process.cwd());
+
+/** Whether `command`, run in `cwd`, belongs in a slot: the matcher with this machine's extra patterns, light rules and heavy-queue exemption. */
+const isHeavyHere = (command: string, cwd: string, env: NodeJS.ProcessEnv, heavyQueuePath: string): boolean =>
+  isHeavyCommand(command, extraPatterns(env), () => isHeavyQueueShim(heavyQueuePath), lightSegments(command, cwd, env));
 
 const isHeavyInput = (
   input: HookInput,
@@ -895,7 +899,7 @@ const isHeavyInput = (
     input.hook_event_name === "PreToolUse" &&
     input.tool_name === "Bash" &&
     typeof command === "string" &&
-    isHeavyCommand(command, extraPatterns(env), () => isHeavyQueueShim(heavyQueuePath), lightSegments(command, inputCwd(input), env))
+    isHeavyHere(command, inputCwd(input), env, heavyQueuePath)
   );
 };
 
@@ -956,19 +960,22 @@ const pathWord = (file: string): string => file.replace(/[^A-Za-z0-9_./-]/g, "\\
 const labelSummary = (command: string): string =>
   command.split("\n")[0]!.replace(/[^A-Za-z0-9 _./:=@+,-]/g, "").replace(/\s+/g, " ").trim().slice(0, LABEL_MAX).trim() || "heavy command";
 
+/** The `heavy-queue run` command line that runs `command` unchanged, labeled with where it came from. */
+const queueCommand = (heavyQueue: string, source: string, command: string): string =>
+  `${pathWord(heavyQueue)} run --label "${source}: ${labelSummary(command)}" --shell ${shellQuote(command)}`;
+
 /**
  * The decision that moves a command to `heavy-queue run`: allow, with the whole original input carried over (the
  * hook's `updatedInput` replaces the input object) and the command wrapped and set to run in the background, since
  * the queue's wait has no cap and can pass the foreground limit.
  */
 function rerouteDecision(heavyQueue: string, input: NonNullable<HookInput["tool_input"]>, command: string): string {
-  const wrapped = `${pathWord(heavyQueue)} run --label "lease-hook: ${labelSummary(command)}" --shell ${shellQuote(command)}`;
   return decision({
     permissionDecision: "allow",
     permissionDecisionReason: REROUTE_REASON,
     // `permissionDecisionReason` of an allow reaches only the debug log; the model needs to know why its command changed.
     additionalContext: REROUTE_REASON,
-    updatedInput: { ...input, command: wrapped, run_in_background: true },
+    updatedInput: { ...input, command: queueCommand(heavyQueue, "lease-hook", command), run_in_background: true },
   });
 }
 
@@ -1019,14 +1026,40 @@ async function handleEvent(stdin: string, io: HookIo): Promise<void> {
   else if (got.leased) io.out(decision({ additionalContext: formatAdmitted(got.admission) }));
 }
 
-/** The `hook` subcommand's arguments after `hook`. Always returns 0 for live hook invocations; `--write-entry-script` propagates build errors. */
+/** The fields of Antigravity's `PreToolUse` input that the hook reads. */
+interface AntigravityInput {
+  hookEventName?: unknown;
+  cwd?: unknown;
+  toolCall?: { name?: unknown; args?: { CommandLine?: unknown } };
+}
+
+/**
+ * Antigravity's `PreToolUse`: denies a heavy command, with the `heavy-queue run` command to use instead, and prints nothing for any other
+ * call. It takes no slot itself, so it needs no Post event. It never answers `allow`, which a rewrite would need and which
+ * Antigravity documents as allowing the call automatically, so the user's own permission rules always decide. The answer holds only `decision` and `reason`: the parser is strict about other keys.
+ */
+function handleAntigravityEvent(stdin: string, io: HookIo): void {
+  const { env } = io;
+  if (env.CO_LEASE_HOOK !== "on") return;
+  const input = JSON.parse(stdin) as AntigravityInput;
+  const command = input.toolCall?.args?.CommandLine;
+  if (input.hookEventName !== "PreToolUse" || input.toolCall?.name !== "run_command" || typeof command !== "string") return;
+  const heavyQueue = io.heavyQueuePath ?? defaultHeavyQueuePath();
+  if (!canRunQueue(heavyQueue) || !isHeavyHere(command, inputCwd(input), env, heavyQueue)) return;
+  const reason = `lease: builds and tests on this machine go through the heavy queue, which may wait before it starts. This is not a failure; run this instead:\n${queueCommand(heavyQueue, "antigravity", command)}`;
+  io.out(`${JSON.stringify({ decision: "deny", reason })}\n`);
+}
+
+/** The `hook` subcommand's arguments after `hook` (`--antigravity` selects that tool's input, answer and settings entry). Always returns 0 for live hook invocations; `--write-entry-script` propagates build errors. */
 export async function runHook(args: string[], io: HookIo): Promise<number> {
   if (args[0] === "--write-entry-script") {
     writeHookEntryScript();
     return 0;
   }
   try {
-    if (args[0] === "--print-settings-entry") io.out(`${JSON.stringify(settingsEntries(), null, 2)}\n`);
+    const antigravity = args[0] === "--antigravity";
+    if (args[antigravity ? 1 : 0] === "--print-settings-entry") io.out(`${JSON.stringify(antigravity ? antigravityEntries() : settingsEntries(), null, 2)}\n`);
+    else if (antigravity) handleAntigravityEvent(await io.readStdin(), io);
     else await handleEvent(await io.readStdin(), io);
   } catch {
     // Silent by design: a failing hook would show an error on every Bash call.
@@ -1112,7 +1145,8 @@ export function hookEntryScript(cliLeasePath?: string): string {
     "fi",
     '[ -f "$cli" ] || { printf \'claude-orchestrator-lease hook: %s is missing; print the settings entries again and install them\\n\' "$cli" >&2; exit 0; }',
     "sp=$PPID",
-    'printf \'%s\' "$input" | CO_LEASE_SESSION_PID=$sp exec node "$cli" hook',
+    'if [ "$mode" = antigravity ]; then set -- --antigravity; else set --; fi',
+    'printf \'%s\' "$input" | CO_LEASE_SESSION_PID=$sp exec node "$cli" hook "$@"',
     "",
   ].join("\n");
 }
@@ -1131,19 +1165,21 @@ export interface HookEntry {
   hooks: [{ type: "command"; command: string; timeout?: number }];
 }
 
+/** Runs the entry script beside `cliLeasePath` in `mode`; a missing script is reported on stderr and lets the call through. */
+function entryCommand(cliLeasePath: string, mode: "pre" | "post" | "antigravity"): string {
+  const entryPath = defaultHookEntryPath(cliLeasePath);
+  const entryQuoted = shellQuote(entryPath);
+  const missing = shellQuote(`claude-orchestrator-lease hook: ${entryPath} is missing; print the settings entries again and install them`);
+  return `[ -f ${entryQuoted} ] || { printf '%s\\n' ${missing} >&2; exit 0; }; exec /bin/sh ${entryQuoted} ${mode}`;
+}
+
 /**
  * The `hooks` settings for the user to install, one `Bash` entry per event. Each delegates via `exec /bin/sh` to the
  * build-generated `lease-hook-entry.sh` beside `cliLeasePath`, so `~/.claude/settings.json` never drifts when
  * `DEFAULT_PATTERNS` changes and `$PPID` stays the parent session PID.
  */
 export function settingsEntries(cliLeasePath: string = defaultCliLeasePath()): { hooks: Record<"PreToolUse" | "PostToolUse" | "PostToolUseFailure", [HookEntry]> } {
-  const entryPath = defaultHookEntryPath(cliLeasePath);
-  const entryQuoted = shellQuote(entryPath);
-  const missing = shellQuote(`claude-orchestrator-lease hook: ${entryPath} is missing; print the settings entries again and install them`);
-  const cmd = (mode: "pre" | "post"): string =>
-    `[ "\${CO_LEASE_HOOK:-}" = on ] || exit 0; ` +
-    `[ -f ${entryQuoted} ] || { printf '%s\\n' ${missing} >&2; exit 0; }; ` +
-    `exec /bin/sh ${entryQuoted} ${mode}`;
+  const cmd = (mode: "pre" | "post"): string => `[ "\${CO_LEASE_HOOK:-}" = on ] || exit 0; ${entryCommand(cliLeasePath, mode)}`;
   // PreToolUse waits for a slot (part 2: up to 450 s); a hook that times out lets the call through unleased.
   const entry = (mode: "pre" | "post", timeout?: number): [HookEntry] => [{ matcher: "Bash", hooks: [{ type: "command", command: cmd(mode), ...(timeout && { timeout }) }] }];
   return { hooks: { PreToolUse: entry("pre", 500), PostToolUse: entry("post"), PostToolUseFailure: entry("post") } };
@@ -1152,7 +1188,11 @@ export function settingsEntries(cliLeasePath: string = defaultCliLeasePath()): {
 /** An Antigravity `hooks.json` file: named hooks, each with its events. */
 export type AntigravityEntries = Record<"heavy-queue", { PreToolUse: [{ matcher: "run_command"; hooks: [{ type: "command"; command: string; timeout: number }] }] }>;
 
-/** The `~/.gemini/config/hooks.json` entry for the user to install. */
-export function antigravityEntries(_cliLeasePath: string = defaultCliLeasePath()): AntigravityEntries {
-  return { "heavy-queue": { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "", timeout: 0 }] }] } };
+/**
+ * The `~/.gemini/config/hooks.json` entry for the user to install. It exports the gate itself, since Antigravity's settings pass a hook no
+ * environment. The hook never waits for a slot, so the timeout only bounds a slow start; past it Antigravity runs the command.
+ */
+export function antigravityEntries(cliLeasePath: string = defaultCliLeasePath()): AntigravityEntries {
+  const command = `export CO_LEASE_HOOK=on; ${entryCommand(cliLeasePath, "antigravity")}`;
+  return { "heavy-queue": { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command, timeout: 30 }] }] } };
 }
