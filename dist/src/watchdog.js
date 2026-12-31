@@ -79,7 +79,7 @@ const oldHalt = (c) => {
 // A record a halt left with no halt in force is a group nothing will continue by itself.
 const leftByHalt = (c) => {
     const pgids = c.halt ? [] : c.records.filter(isHaltRecord).map((r) => r.pgid).sort((a, b) => a - b);
-    return pgids.length === 0 ? [] : [{ key: "halt-left", message: `a halt left suspension records with no halt in force (process group${pgids.length === 1 ? "" : "s"} ${pgids.join(", ")}); \`heavy-queue resume\` continues them` }];
+    return pgids.length === 0 ? [] : [{ key: "halt-left", message: `a halt left suspension records with no halt in force (process group${pgids.length === 1 ? "" : "s"} ${pgids.join(", ")}); \`heavy-queue resume\` continues them; a group it reports as not matching its record is checked with \`ps -g N\` and continued with \`claude-orchestrator-lease resume N\`` }];
 };
 /** The share of one core from which a process counts as using the CPU. */
 export const BUSY_CPU_PCT = 5;
