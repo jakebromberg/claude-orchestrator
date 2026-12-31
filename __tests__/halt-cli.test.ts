@@ -1,10 +1,12 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseHeavyQueueArgs, runHeavyQueue } from "../src/cli-heavy-queue.js";
+import { tryLockOnce } from "../src/file-lock.js";
 import { readHalt, writeHalt } from "../src/halt.js";
+import { HALT_LOCK, HALT_LOCK_STALE_MS } from "../src/halt-freeze.js";
 import { renderQueue } from "../src/heavy-queue-watch.js";
 import { cliLeaseDeps, type LeaseCliDeps, type StatusView } from "../src/lease-run.js";
 import { suspensionOf, writeSuspension } from "../src/suspensions.js";
@@ -233,5 +235,24 @@ describe("resume and a group it cannot identify", () => {
     expect(err.join("\n")).toContain("claude-orchestrator-lease resume 300");
     expect(suspensionOf(lease.dir, 300)).toBeDefined();
     expect(m.signals).toEqual([]);
+  });
+});
+
+describe("halt and resume wait for each other", () => {
+  it.each<[string, string[], boolean]>([
+    ["halt writes its record", ["halt", "--reason", "x"], false],
+    ["resume lifts the halt", ["resume"], true],
+  ])("%s only once the lock is free", async (_name, argv, halted) => {
+    if (halted) writeHalt(lease.dir, "video call", lease.clock.ms);
+    else mkdirSync(lease.dir, { recursive: true, mode: 0o700 });
+    const lock = tryLockOnce(join(lease.dir, HALT_LOCK), { staleAfterMs: HALT_LOCK_STALE_MS })!;
+    const during: boolean[] = [];
+    const sleep = async (): Promise<void> => {
+      during.push(readHalt(lease.dir) !== undefined);
+      lock.release();
+    };
+    expect(await runHeavyQueue(argv, deps({ leaseOptions: () => lease.opts({ sleep }) }))).toBe(0);
+    expect(during[0]).toBe(halted);
+    expect(readHalt(lease.dir) !== undefined).toBe(!halted);
   });
 });
