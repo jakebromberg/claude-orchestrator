@@ -214,6 +214,79 @@ describe("watchdog", () => {
     });
   });
 
+  describe("while halted (#390)", () => {
+    const halt = (): void => writeFileSync(join(dir, "halt.json"), JSON.stringify({ reason: "video call", at: new Date(T0).toISOString() }));
+    const frozen = (pgid: number, job = "a"): void => writeRecord("suspensions", `${pgid}.json`, { ...suspension(pgid), by: "halt", job, remindAt: "2026-10-16T12:00:00.000Z" });
+    const findings = (): string[] => (JSON.parse(readFileSync(join(dir, "watchdog.json"), "utf-8")).findings as { message: string }[]).map((f) => f.message);
+    const cpu = (busy: number[]) => () => rows.map(([pid]) => `${pid} ${busy.includes(pid) ? "88.0" : "0.0"}`).join("\n");
+
+    it.each<[string]>([
+      ["/usr/bin/swift-frontend -c a.swift"],
+      ["/usr/bin/clang -c a.c"],
+      ["xcodebuild test"],
+      ["node /p/node_modules/.bin/tsc --noEmit"],
+      ["node (vitest 3)"],
+      ["node /p/node_modules/jest/bin/jest.js"],
+      ["cargo build"],
+      ["/x/bin/rustc --crate-name a"],
+      ["python3 -m pytest -q"],
+      ["go test ./..."],
+    ])("reports %s using the CPU", (command) => {
+      halt();
+      rows = [[50, 1, 50, "S", "zsh"], [900, 50, 900, "R", command]];
+      checkAt(1, { cpu: cpu([900]) });
+      expect(findings()).toEqual([expect.stringContaining("pid 900")]);
+      expect(brief()).toContain("while heavy work is halted");
+    });
+
+    it.each<[string, Row, number[]]>([
+      ["idle", [900, 50, 900, "S", "clang -c a.c"], []],
+      ["stopped", [900, 50, 900, "T", "clang -c a.c"], [900]],
+      ["not a compiler", [900, 50, 900, "R", "node server.js --name tsc"], [900]],
+    ])("says nothing of one that is %s", (_name, row, busy) => {
+      halt();
+      rows = [[50, 1, 50, "S", "zsh"], row];
+      checkAt(1, { cpu: cpu(busy) });
+      expect(findings()).toEqual([]);
+    });
+
+    it("says nothing under a job the halt left running, and reports one under a frozen job", () => {
+      halt();
+      frozen(300, "frozen");
+      writeRecord("holders", "left.json", { id: "left", pid: 800, childPid: 810 });
+      writeRecord("holders", "frozen.json", { id: "frozen", pid: 850, childPid: 300 });
+      rows = [[810, 800, 810, "S", "make"], [811, 810, 810, "R", "clang -c a.c"], [300, 850, 300, "T", "make"], [301, 300, 301, "R", "clang -c b.c"]];
+      checkAt(1, { cpu: cpu([811, 301]) });
+      expect(findings()).toEqual([expect.stringMatching(/pid 301/)]);
+      expect(findings()[0]).not.toContain("811");
+    });
+
+    it("says nothing with no halt, and measures nothing", () => {
+      rows = [[900, 1, 900, "R", "clang -c a.c"]];
+      const measure = vi.fn(() => "900 99.0");
+      checkAt(1, { cpu: measure });
+      expect(measure).not.toHaveBeenCalled();
+      expect(findings()).toEqual([]);
+    });
+
+    it("raises no finding of its own for a group the halt froze", () => {
+      halt();
+      frozen(300);
+      frozen(400);
+      rows = [[50, 1, 50, "S", "zsh"], [300, 1, 300, "T", "make"]];
+      checkAt(30);
+      expect(findings()).toEqual([]);
+    });
+
+    it("reports records a halt left behind once no halt is in force", () => {
+      frozen(300);
+      frozen(400);
+      rows = [[50, 1, 50, "S", "zsh"], [300, 1, 300, "T", "make"]];
+      checkAt(1);
+      expect(findings()).toEqual([expect.stringMatching(/300, 400.*heavy-queue resume/)]);
+    });
+  });
+
   describe("engine registry", () => {
     const stoppedEngine: Row[] = [[700, 1, 700, "T", "node run.js"]];
 

@@ -57,6 +57,11 @@ describe("parsing", () => {
   it.each<[string, string[], unknown]>([
     ["halt", ["halt", "--reason", "video call"], { kind: "halt", reason: "video call" }],
     ["resume", ["resume"], { kind: "resume" }],
+    ["halt with a settle wait and JSON", ["halt", "--json", "--settle", "0", "--reason", "x"], { kind: "halt", reason: "x", settleSec: 0, json: true }],
+    ["halt with a settle that is not a number", ["halt", "--reason", "x", "--settle", "soon"], undefined],
+    ["halt with a negative settle", ["halt", "--reason", "x", "--settle", "-1"], undefined],
+    ["halt with a settle past an hour", ["halt", "--reason", "x", "--settle", "3601"], undefined],
+    ["halt with a repeated option", ["halt", "--reason", "x", "--json", "--json"], undefined],
     ["halt with no reason", ["halt"], undefined],
     ["halt with no reason value", ["halt", "--reason"], undefined],
     ["halt with a blank reason", ["halt", "--reason", "  "], undefined],
@@ -184,7 +189,79 @@ describe("halt and resume with running jobs (#390)", () => {
   });
 });
 
+describe("the report once the load settles (#390)", () => {
+  let m: FakeMachine;
+  let slept: number[];
+  const on = (argv: string[], over: Partial<NonNullable<LeaseCliDeps["processes"]>> = {}): Promise<number> => {
+    let n = 0;
+    const readings = ["7 0:00.00 node server.js\n", "7 0:02.50 node server.js\n"];
+    const processes = { ...m.deps(), cpu: () => readings[n++]!, tmutil: () => "Running = 1;", ...over };
+    return runHeavyQueue(argv, deps({ processes, leaseOptions: () => lease.opts({ sleep: async (ms) => { slept.push(ms); if (ms >= 1_000) printedBeforeWait ??= printed(); } }) }));
+  };
+  let printedBeforeWait: string | undefined;
+
+  beforeEach(() => {
+    m = new FakeMachine();
+    slept = [];
+    printedBeforeWait = undefined;
+    lease.alive.add(150);
+    m.add({ pid: 150, ppid: CALLER.shell, pgid: 150, command: "node cli-heavy-queue.js run" }, { pid: 200, ppid: 150, pgid: 200, command: "make" });
+    plantHolder(lease, "a", { pid: 150, childPid: 200, pgid: 200, command: "s: tests" });
+  });
+
+  it("prints what it froze, waits a minute, then names the busiest processes and a backup", async () => {
+    expect(await on(["halt", "--reason", "x"])).toBe(0);
+    expect(slept).toContain(60_000);
+    expect(printedBeforeWait).toContain("frozen: s: tests");
+    expect(printed()).toContain("50% node server.js (pid 7)");
+    expect(printed()).toContain("a Time Machine backup is running");
+  });
+
+  it("waits as long as --settle says, and not at all at 0", async () => {
+    await on(["halt", "--reason", "x", "--settle", "7"]);
+    expect(slept).toContain(7_000);
+    slept = [];
+    out = [];
+    await on(["halt", "--reason", "x", "--settle", "0"]);
+    expect(slept).not.toContain(7_000);
+    expect(printed()).not.toContain("server.js");
+  });
+
+  it("prints one JSON document with --json", async () => {
+    expect(await on(["halt", "--reason", "x", "--json"])).toBe(0);
+    expect(JSON.parse(printed())).toMatchObject({ halted: { reason: "x", already: false }, frozen: [{ label: "s: tests", groups: 1 }], left: [], unfrozen: [], problems: [], timeMachine: true, load: { top: [{ pid: 7, cpuPct: 50 }] } });
+  });
+
+  it("goes on when the backup or the load cannot be read", async () => {
+    const fail = () => {
+      throw new Error("no");
+    };
+    expect(await on(["halt", "--reason", "x"], { tmutil: fail, cpu: fail })).toBe(0);
+    expect(printed()).toContain("frozen: s: tests");
+    expect(err.join("\n")).toContain("could not measure the load");
+  });
+
+  it("applies the owner's rules and reports what it ignored in them", async () => {
+    writeFileSync(join(lease.dir, "halt-rules.json"), JSON.stringify({ leave: ["s: tests", "("] }));
+    await on(["halt", "--reason", "x", "--settle", "0"]);
+    expect(printed()).toContain("left running: s: tests (matches a leave rule");
+    expect(printed()).toContain("halt-rules.json");
+    expect(m.signals).toEqual([]);
+  });
+});
+
 describe("status", () => {
+  it("marks a job the halt froze", async () => {
+    plantHolder(lease, "a", { command: "s: tests" });
+    lease.alive.add(4242);
+    await run("status");
+    expect(JSON.parse(printed()).live[0]).not.toHaveProperty("frozen");
+    writeSuspension(lease.dir, { pgid: 200, by: "halt", reason: "x", at: new Date(0).toISOString(), remindAt: new Date(0).toISOString(), leader: null, job: "a" });
+    out = [];
+    await run("status");
+    expect(JSON.parse(printed()).live[0].frozen).toBe(true);
+  });
+
   it("has a halted field only while halted", async () => {
     await run("status");
     expect(JSON.parse(printed())).not.toHaveProperty("halted");
@@ -216,6 +293,11 @@ describe("run", () => {
 describe("watch", () => {
   const view: StatusView = { level: "normal", capacity: 2, live: [] };
   const header = (v: StatusView): string => renderQueue(v, { now: new Date(0), width: 200, timeZone: "UTC" }).split("\n")[0]!;
+
+  it("shows a frozen job as frozen by the halt", () => {
+    const frame = renderQueue({ ...view, live: [{ pid: 1, command: "s: tests", ageSec: 1, frozen: true }] }, { now: new Date(0), width: 200, timeZone: "UTC" });
+    expect(frame).toContain("FROZEN (halt)");
+  });
 
   it("shows the halt, its reason and its age in the header", () => {
     expect(header({ ...view, halted: { reason: "video\ncall", at: "2026-12-31T00:00:00.000Z", ageSec: 3725 } })).toContain("HALTED 1:02:05 (video call)");

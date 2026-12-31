@@ -9,6 +9,7 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { tryLockOnce, type FileLock } from "./file-lock.js";
+import type { HaltRules } from "./halt-rules.js";
 import { readHalt, type Halt } from "./halt.js";
 import { leftRunning } from "./left-running.js";
 import type { HolderInfo } from "./lease.js";
@@ -72,6 +73,8 @@ export interface HaltJobsInput {
   holders: () => HolderInfo[];
   deps: HaltProcessDeps;
   notes?: HaltLockNotes;
+  /** The owner's rules; absent, none. Read by a freeze only. */
+  rules?: HaltRules;
   /** The halt lock the caller holds; a signal is not sent once it has been taken over. */
   lock?: FileLock;
 }

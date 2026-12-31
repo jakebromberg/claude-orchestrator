@@ -342,3 +342,59 @@ describe("resume", () => {
     expect(m.stopped()).toContain(200);
   });
 });
+
+describe("the owner's rules", () => {
+  const rules = (over: { leave?: RegExp[]; freeze?: RegExp[] }) => ({ leave: [], freeze: [], problems: [], ...over });
+  const freezeWith = (over: { leave?: RegExp[]; freeze?: RegExp[] }) => freezeJobs({ ...input(), rules: rules(over) });
+
+  it.each<[string, RegExp]>([
+    ["label", /^s: tests$/],
+    ["command of a descendant", /linker/],
+  ])("leaves a job running whose %s matches a leave rule", async (_name, leave) => {
+    tree();
+    const report = await freezeWith({ leave: [leave] });
+    expect(m.signals).toEqual([]);
+    expect(report.left).toEqual([{ label: "s: tests", ageSec: 90, pid: 150, why: "matches a leave rule", cancel: false }]);
+  });
+
+  it("freezes and records the group of a process a freeze rule names, and resume continues it", async () => {
+    m.add({ pid: 300, ppid: 1, pgid: 300, command: "/opt/bin/file-watch --all" }, { pid: 301, ppid: 300, pgid: 300, command: "helper" });
+    const report = await freezeWith({ freeze: [/file-watch/] });
+    expect(stops()).toEqual([300]);
+    expect(report.frozen).toEqual([{ label: "file-watch (freeze rule)", ageSec: 3600, groups: 1 }]);
+    expect(suspensionOf(dir, 300)).toMatchObject({ by: "halt", label: "file-watch (freeze rule)", members: [{ pid: 300, start: STARTED }, { pid: 301, start: STARTED }] });
+    resume();
+    expect(conts()).toEqual([300]);
+  });
+
+  it.each<[string, (ms: FakeMachine) => void, string]>([
+    ["a shell", (ms) => ms.add({ pid: 301, ppid: 300, pgid: 300, command: "/bin/sh -c x" }), "its group has a shell"],
+    ["a login shell", (ms) => ms.add({ pid: 301, ppid: 300, pgid: 300, command: "-zsh" }), "its group has a shell"],
+    ["a terminal", (ms) => ms.add({ pid: 301, ppid: 300, pgid: 300, command: "/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal" }), "its group has a terminal"],
+    ["a waiting lease front end", (ms) => ms.add({ pid: 301, ppid: 300, pgid: 300, command: "node /x/dist/src/cli-heavy-queue.js run -- file-watch" }), "its group has a lease front end"],
+    ["the caller's ancestor", (ms) => void (ms.proc(300).pgid = 50), "it is this command's own group or an ancestor's"],
+    ["the caller itself", (ms) => void (ms.proc(300).pgid = 60), "it is this command's own group or an ancestor's"],
+  ])("never freezes by rule a group with %s", async (_name, arrange, why) => {
+    m.add({ pid: 300, ppid: 1, pgid: 300, command: "file-watch" });
+    arrange(m);
+    const report = await freezeWith({ freeze: [/file-watch/] });
+    expect(m.signals).toEqual([]);
+    expect(report.left).toContainEqual({ label: "file-watch (freeze rule)", ageSec: 3600, pid: 300, why, cancel: false });
+    expect(report.unfrozen).toEqual([]);
+  });
+
+  it("ignores another user's process, and one a leave rule also names", async () => {
+    m.add({ pid: 300, ppid: 1, pgid: 300, uid: 0, command: "file-watch" }, { pid: 310, ppid: 1, pgid: 310, command: "file-watch --keep" });
+    const report = await freezeWith({ freeze: [/file-watch/], leave: [/--keep/] });
+    expect(m.signals).toEqual([]);
+    expect(report).toEqual({ frozen: [], left: [], unfrozen: [] });
+  });
+
+  it("does not take a process inside a job for a rule's", async () => {
+    tree();
+    m.job("b", "s: docker", 160, 400);
+    m.add({ pid: 410, ppid: 400, pgid: 410, command: "docker run file-watch" });
+    await freezeWith({ freeze: [/linker|file-watch/] });
+    expect(stops()).toEqual([200, 210, 220]);
+  });
+});
