@@ -85,9 +85,7 @@ describe("the Claude Code hook during a halt", () => {
   it("admits a call that runs inside a live holder", async () => {
     plantHolder(lease, "hook-outer", { pid: process.pid, expiresAt: lease.clock.ms + 600_000 });
     halt();
-    // The options a session inside a queue job gets from `CO_LEASE_HOLDER`.
-    lease = { ...lease, opts: (over) => scriptedLease(dir).opts({ inheritedHolderId: "hook-outer", ...over }) };
-    expect(await claude("npm test")).toMatchObject({ additionalContext: expect.stringMatching(/^lease: admitted/) });
+    expect(await claude("npm test", {}, { CO_LEASE_HOLDER: "hook-outer" })).toMatchObject({ additionalContext: expect.stringMatching(/^lease: admitted/) });
   });
 
   it("denies, saying why, when there is no heavy-queue to send the command to", async () => {

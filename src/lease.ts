@@ -12,7 +12,6 @@
  * A third, `simulator/`, is one slot (none at `critical`) that a command running tests or apps on an iOS simulator takes before
  * its heavy slot, under the same holder id, so two simulator runs never overlap.
  */
-import { removeHalt, writeHalt, type Halt } from "./halt.js";
 import { randomBytes } from "node:crypto";
 import { lstatSync, readdirSync, rmSync, statSync, unlinkSync, utimesSync } from "node:fs";
 import { cpus } from "node:os";
@@ -21,6 +20,7 @@ import { sweepDeadTemps, writeFileAtomic } from "./atomic-write.js";
 import { isWithinWindow, tryLockOnce } from "./file-lock.js";
 import { headroomCapacity, heavyBudget, MAX_STEP, RAMP_MS, sessionHeadroomCapacity, simulatorCapacity, type FreeBudget } from "./headroom.js";
 import { defaultHeadroomSampler, levelView, type HeadroomReading, type HeadroomSampler } from "./headroom-sampler.js";
+import { haltView, readHalt, removeHalt, writeHalt, type Halt, type HaltView } from "./halt.js";
 import { ensureOwnSubdir, isOwnDir, readLeaseRecord, readOwnFile } from "./lease-dir.js";
 import { BlockedTracker, describeBlock, describeJoin, type BlockedDetail, type BlockedReason, type BlockedSummary, type GateFailures, type QueueDepth } from "./lease-blocked.js";
 import { leaseEventSink } from "./lease-events.js";
@@ -145,12 +145,15 @@ export type LeaseEvent = (
   | ({ type: "blocked"; id: string; waitedMs: number; level: PressureLevel; step: number } & BlockedDetail)
   | { type: "release"; id: string; heldMs: number; exitCode?: number; priority?: LeasePriority; label?: string }
   | { type: "reap"; id: string; reason: ReapReason }
-  /** `level` is the confirmed level of a `stopped` refusal. */
-  | ({ type: "timeout"; refused: "max-wait" | "stopped" | "disk-full"; waitedMs: number; level?: PressureLevel; priority?: LeasePriority; label?: string; joined?: QueueDepth } & Partial<BlockedSummary>)
+  /** `level` is the confirmed level of a `stopped` refusal. `halted` is a wait ended by `LeaseWait.stopOnHalt`, not a timeout. */
+  | ({ type: "timeout"; refused: "max-wait" | "stopped" | "disk-full" | "halted"; waitedMs: number; level?: PressureLevel; priority?: LeasePriority; label?: string; joined?: QueueDepth } & Partial<BlockedSummary>)
   /** `code` and `message` describe the I/O error; a busy mutex has neither. */
   | { type: "fail-open"; reason: "mutex-busy" | "io-error"; waitedMs: number; code?: string; message?: string }
   /** A SIGSTOP or SIGCONT the lease sent to a holder's group; `reason` is the trigger, or `dead-owner` for the continue of a group whose front end is gone. */
   | { type: "suspend" | "resume"; id: string; pgid: number; reason: string }
+  /** The owner's halt of the whole queue, and its end (`resume` is taken by the SIGCONT above). Neither carries a `class`. */
+  | { type: "halt"; reason: string }
+  | { type: "halt-resume"; haltedMs: number }
 ) & {
   /** The holder class the event is about; absent in a record an older writer wrote, which means `heavy`. */
   class?: "heavy" | "sessions" | "simulator";
@@ -308,6 +311,8 @@ export interface LeaseStatus {
   waiting?: WaitingTicket[];
   /** Set by `leaseStatus` only: the simulator slot's capacity at the same reading, its live holders, and (only while a simulator ticket waits) its eligible tickets in admission order. */
   simulator?: { capacity: number; live: HolderInfo[]; waiting?: WaitingTicket[] };
+  /** Set only while the owner's halt is in force (by `leaseStatus`, and on the status a waiter's `onWait` gets). */
+  halted?: HaltView;
 }
 
 /** A waiting ticket as `leaseStatus` reports it. */
@@ -349,7 +354,7 @@ export interface LeaseHandle {
 }
 
 export interface LeaseRefusal {
-  refused: "max-wait" | "stopped" | "disk-full";
+  refused: "max-wait" | "stopped" | "disk-full" | "halted";
   waitedMs: number;
   level: PressureLevel;
   /** The live holders of the class that refused. */
@@ -358,6 +363,8 @@ export interface LeaseRefusal {
   slot?: "simulator";
   /** The out-of-space error code of a `disk-full` refusal. */
   code?: string;
+  /** The owner's reason, on a `halted` refusal. */
+  reason?: string;
 }
 
 /** What one reading of the machine step means for a holder class: the reading plus the capacity it allows that class. */
@@ -373,7 +380,7 @@ interface HolderHandle extends LeaseHandle {
 
 type Attempt =
   | { kind: "admitted"; handle: HolderHandle; borrowed?: true }
-  | ({ kind: "full" | "busy" } & Snapshot)
+  | ({ kind: "full" | "busy"; halted?: Halt } & Snapshot)
   | ({ kind: "error"; error: unknown } & Snapshot);
 
 /**
@@ -1027,6 +1034,15 @@ function weigh(opts: LeaseOptions, cls: LeaseClass, { step, capacity = 0, signal
 }
 
 /**
+ * The halt that holds a new admission in `cls`, or `undefined`. Sessions are not affected. Neither is a command that runs
+ * under a live heavy holder: a job left running during a halt would otherwise deadlock on its own nested command.
+ */
+function haltFor(opts: LeaseOptions, cls: LeaseClass): Halt | undefined {
+  const halt = cls === SESSIONS ? undefined : readHalt(opts.dir);
+  return halt && !heavyHolderOf(opts, opts.inheritedHolderId) ? halt : undefined;
+}
+
+/**
  * One admission attempt for a holder class: sample the step, then weigh and write holders under the mutex. Weights are bytes when the class
  * has a `budget` and the reading carries the machine's memory (the unmatched weight, a fixed `unmatchedBytes` capped at `usable`, stands in for a missing one),
  * else every weight is 1 and the budget is the capacity, which is the count rule. Admission is FIFO: a waiter (`ticketId` set) is
@@ -1034,7 +1050,8 @@ function weigh(opts: LeaseOptions, cls: LeaseClass, { step, capacity = 0, signal
  * is live or ahead and the step is above 0 (a command heavier than the budget runs alone, and a head-of-line waiter blocks
  * lighter ones behind it), and a refused one writes or refreshes its ticket. Without a `ticketId` (`tryAcquireLease`) it is admitted
  * only when it fits and no ticket counts as ahead, and writes none. Caller code (`warn`, `onEvent`) runs only after the mutex is released,
- * so a slow callback cannot outlive its staleness window. `from` carries what the two acquires of a simulator command share: the id of the holder written, its `parent`, and whether its ticket `holdsHeavy`.
+ * so a slow callback cannot outlive its staleness window. While `haltFor` returns a halt nothing is admitted, the no-wedge case included, and only a
+ * borrow of a live holder passes; a refused waiter still writes its ticket. `from` carries what the two acquires of a simulator command share: the id of the holder written, its `parent`, and whether its ticket `holdsHeavy`.
  */
 function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs: number, ticketId?: string, blocked?: BlockedTracker, from?: Continuation): Attempt {
   const snap = snapshot(opts, cls);
@@ -1128,8 +1145,9 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
         const behindGated = gated && others.some((t) => t.gated);
         // No-wedge: with nothing live, the oldest gated ticket is admitted past its gates, except at step 0 (capacity 0 already refuses there; the clause keeps the rule true if a policy ever gives step 0 a slot).
         const gate = gated ? gateFailures(opts, live, nowMs) : undefined;
+        const halted = haltFor(opts, cls);
         const ready = gate === undefined || !(gate.cpu || gate.spacing || gate.suspended) || (live.length === 0 && snap.step > 0);
-        if (ready && !behindGated && fits && slotsFree && (ticketId !== undefined || ahead.length === 0)) {
+        if (!halted && ready && !behindGated && fits && slotsFree && (ticketId !== undefined || ahead.length === 0)) {
           if (gated) writeMark(opts.dir, "lastAdmit", nowMs);
           r = { kind: "admitted", handle: createHolder(opts, cls, meta, command, admission, from?.holderId, from?.parent) };
           try {
@@ -1147,6 +1165,7 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
                 const liveWeight = live.reduce((sum, x) => sum + weightOf(x), 0);
                 const head = [...others].sort(byAdmission)[0];
                 const detail = describeBlock({
+                  halted: halted !== undefined,
                   fits,
                   slotsFree,
                   ready,
@@ -1167,7 +1186,7 @@ function attempt(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, waitedMs
               }
             }
           }
-          r = { kind: "full", ...snap };
+          r = { kind: "full", ...snap, ...(halted && { halted }) };
         }
       }
     } finally {
@@ -1239,7 +1258,7 @@ export function tryAcquireLease(opts: LeaseOptions, meta: HolderMeta): LeaseHand
     emit(opts, HEAVY, { type: "timeout", refused: "disk-full", waitedMs: 0, ...jobFields(HEAVY, { label: meta.jobLabel, priority: meta.priority }) });
     return null;
   }
-  return r.kind === "error" && r.level !== "critical" ? failOpen(opts, HEAVY, r.level, r.capacity, 0, "io-error", r.error) : null;
+  return r.kind === "error" && r.level !== "critical" && !haltFor(opts, HEAVY) ? failOpen(opts, HEAVY, r.level, r.capacity, 0, "io-error", r.error) : null;
 }
 
 /** Live holders of `cls`, or none when the directory cannot be read. */
@@ -1453,6 +1472,8 @@ type LeaseWait = {
   stopWhen?(s: LeaseStatus): boolean;
   /** Aborting it ends the wait with a `stopped` refusal at the next poll, and gives back, at once and synchronously, the simulator slot a simulator command holds while it waits for its heavy slot. */
   signal?: AbortSignal;
+  /** Ends the wait with a `halted` refusal at the first poll that finds the owner's halt, for a caller that cannot sit it out (the hook). Absent, the wait goes on through a halt. */
+  stopOnHalt?: boolean;
 };
 
 async function pollForLease(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, wait: LeaseWait, ticketId: string, from: Continuation): Promise<HolderHandle | LeaseRefusal> {
@@ -1471,17 +1492,23 @@ async function pollForLease(opts: LeaseOptions, cls: LeaseClass, meta: HolderMet
     const r = attempt(opts, cls, meta, waitedMs, ticketId, blocked, from);
     if (r.kind === "admitted") return r.handle;
     if (r.kind === "full" && from.yieldWhen?.()) return { refused: "stopped", waitedMs, level: r.level, live: 0 };
+    // A busy poll says nothing about the halt for this waiter (it may borrow a holder), so it never ends the wait; it never fails open during a halt either.
+    const halted = r.kind === "full" ? r.halted : haltFor(opts, cls);
+    if (halted && wait.stopOnHalt && r.kind !== "busy") {
+      emit(opts, cls, { type: "timeout", refused: "halted", waitedMs, ...job, ...blocked.summary(waitedMs), ...blocked.joinedField() });
+      return { refused: "halted", waitedMs, level: r.level, live: 0, reason: halted.reason };
+    }
     busySince = r.kind === "busy" ? (busySince ?? now()) : undefined;
     const code = r.kind === "error" ? diskFullCode(r.error) : undefined;
     if (code !== undefined) {
       emit(opts, cls, { type: "timeout", refused: "disk-full", waitedMs, ...job, ...blocked.summary(waitedMs), ...blocked.joinedField() });
       return { refused: "disk-full", waitedMs, level: r.level, live: 0, code };
     }
-    if (r.level !== "critical") {
+    if (r.level !== "critical" && !halted) {
       if (r.kind === "error") return failOpen(opts, cls, r.level, r.capacity, waitedMs, "io-error", r.error);
       if (busySince !== undefined && now() - busySince >= FAIL_OPEN_MS) return failOpen(opts, cls, r.level, r.capacity, waitedMs, "mutex-busy");
     }
-    const status = r.kind === "error" ? { level: r.level, capacity: r.capacity, step: r.step, signals: r.signals, live: [] } : statusOf(opts, cls, r);
+    const status = { ...(r.kind === "error" ? { level: r.level, capacity: r.capacity, step: r.step, signals: r.signals, live: [] } : statusOf(opts, cls, r)), ...(halted && { halted: haltView(halted, now()) }) };
     const refuse = (refused: LeaseRefusal["refused"], level: PressureLevel, live: number): LeaseRefusal => {
       emit(opts, cls, { type: "timeout", refused, waitedMs, ...(refused === "stopped" && { level }), ...job, ...blocked.summary(waitedMs), ...blocked.joinedField() });
       return { refused, waitedMs, level, live };
@@ -1524,20 +1551,47 @@ export function releaseHolder(opts: LeaseOptions, id: string): boolean {
   return [HEAVY, SIMULATOR].map(remove).some(Boolean);
 }
 
-/** Halts the heavy queue: nothing new is admitted until `resumeQueue`. */
+/** How often, and how many times at most, `haltQueue` tries the lease mutex: 5 s in all, under the 10 s after which a mutex is stale. */
+const HALT_BARRIER_MS = 50;
+const HALT_BARRIER_TRIES = 100;
+
+/**
+ * Halts the heavy queue until `resumeQueue`. A second halt keeps the first record (`already`) and emits nothing. The record is written first and
+ * the lease mutex then taken once, so that an admission that had not seen the record has finished when this returns: a caller that lists
+ * the live holders afterwards misses none. A mutex that stays busy or cannot be taken does not fail the halt. Throws when the record cannot be written.
+ */
 export async function haltQueue(opts: LeaseOptions, reason: string): Promise<{ halt: Halt; already: boolean }> {
-  return writeHalt(opts.dir, reason, (opts.now ?? Date.now)());
+  const { now = Date.now, sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms)) } = opts;
+  const written = writeHalt(opts.dir, reason, now());
+  if (!written.already) guarded(opts, opts.onEvent, { type: "halt", reason });
+  try {
+    for (let i = 0; i < HALT_BARRIER_TRIES; i++) {
+      const lock = tryLockOnce(join(opts.dir, ".mutex"), { staleAfterMs: MUTEX_STALE_MS, now: opts.now });
+      if (lock) {
+        lock.release();
+        break;
+      }
+      await sleep(HALT_BARRIER_MS);
+    }
+  } catch {
+    // The halt is written; only the wait for an admission in flight is skipped.
+  }
+  return written;
 }
 
-/** Lifts a halt; returns it, or `undefined` when there was none. */
+/** Lifts the halt and returns it, or `undefined` when there was none. Throws when the record cannot be removed. */
 export function resumeQueue(opts: LeaseOptions): Halt | undefined {
-  return removeHalt(opts.dir);
+  const halt = removeHalt(opts.dir);
+  if (halt) guarded(opts, opts.onEvent, { type: "halt-resume", haltedMs: Math.max(0, (opts.now ?? Date.now)() - Date.parse(halt.at)) });
+  return halt;
 }
 
 /** Read-only: creates nothing, reaps nothing. Reports no live holders when the directory cannot be read. */
 export function leaseStatus(opts: LeaseOptions): LeaseStatus {
   const snap = snapshot(opts, HEAVY);
+  const halt = readHalt(opts.dir);
   return {
+    ...(halt && { halted: haltView(halt, (opts.now ?? Date.now)()) }),
     ...statusOf(opts, HEAVY, snap),
     ...waitingOf(opts, HEAVY),
     sessions: { capacity: SESSIONS.capacity(snap.step, SESSIONS.ceiling(opts)), live: liveOf(opts, SESSIONS) },

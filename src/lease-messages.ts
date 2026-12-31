@@ -33,6 +33,9 @@ export function formatAdmitted(a: LeaseHandle["admission"]): string {
   return `lease: admitted after ${seconds(a.waitedMs)}s (pressure=${a.level}, ${a.live}/${a.capacity} live${weightsText(a.weights)}${simulator})`;
 }
 
+/** The words every surface uses for a halt. The reason is the owner's text, kept to one line. */
+export const formatHalted = (reason: string): string => `the owner halted heavy work (${reason.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")})`;
+
 /**
  * The no-slot line; the hook denies with it as the reason. A refusal from the simulator slot (`slot: "simulator"`) names it and counts
  * that slot's capacity and holders, from `status.simulator`; any other counts the heavy slot's.
@@ -41,7 +44,10 @@ export function formatNoSlot(refusal: LeaseRefusal, status: LeaseStatus): string
   const simulator = refusal.slot === "simulator";
   const { capacity, live } = simulator ? (status.simulator ?? { capacity: 1, live: [] }) : status;
   const holders = live.map((h) => `${h.pid} ${h.command}`).join(", ") || "none";
-  return `lease: no slot after ${seconds(refusal.waitedMs)}s (${simulator ? "the simulator slot, " : ""}pressure=${refusal.level}, capacity ${capacity}${simulator ? "" : weightsText(status.weights)}, ${live.length} live: ${holders}); rerun the command — this is not a test failure`;
+  const why = status.halted
+    ? `${formatHalted(status.halted.reason)}; do not resume or bypass it — \`heavy-queue run\` waits until they resume; this is not a test failure`
+    : "rerun the command — this is not a test failure";
+  return `lease: no slot after ${seconds(refusal.waitedMs)}s (${simulator ? "the simulator slot, " : ""}pressure=${refusal.level}, capacity ${capacity}${simulator ? "" : weightsText(status.weights)}, ${live.length} live: ${holders}); ${why}`;
 }
 
 /** The disk-full line; the hook denies with it and the CLI prints it. Unlike `formatNoSlot` it says not to rerun. */

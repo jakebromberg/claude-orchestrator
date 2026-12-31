@@ -5,7 +5,7 @@
  */
 
 /** The conditions that can hold a ticketed waiter's poll back, in the fixed order a reason list is written. */
-export const BLOCKED_REASONS = ["memory", "slots", "cpu", "spacing", "suspended", "behindGated", "ahead", "exclusive", "step0"] as const;
+export const BLOCKED_REASONS = ["memory", "slots", "cpu", "spacing", "suspended", "behindGated", "ahead", "exclusive", "step0", "halted"] as const;
 export type BlockedReason = (typeof BLOCKED_REASONS)[number];
 
 /** Which of a gated ticket's gates failed at one poll. */
@@ -37,6 +37,8 @@ export interface BlockInputs {
   /** Set only for a gated waiter. */
   gate?: GateFailures;
   behindGated: boolean;
+  /** The owner's halt held the poll (`attempt()`'s `halted`). */
+  halted?: boolean;
   step: number;
   /** Weight mode: the figures below are bytes, and `exclusive` applies. Count mode leaves the byte fields out of the event. */
   weighed: boolean;
@@ -80,6 +82,7 @@ export function describeBlock(i: BlockInputs): BlockedDetail {
     // Step 0 zeroes the budget, so every holder would read as exclusive there; `step0` already says why.
     exclusive: i.weighed && i.step > 0 && i.heaviest > i.budget,
     step0: i.step === 0,
+    halted: i.halted === true,
   };
   return {
     reasons: BLOCKED_REASONS.filter((r) => held[r]),
@@ -125,8 +128,8 @@ export function describeJoin(i: JoinInputs): QueueDepth {
 /** At most this many `blocked` events per ticket; the `acquire` summary still counts every interval. */
 export const MAX_BLOCKED_EVENTS = 20;
 
-/** The reasons a backfill that skipped the tickets ahead would still wait on: a gate (a backfilled start passes the same gates), the older gated tickets, and critical pressure. */
-const HOLDS_BACKFILL: readonly BlockedReason[] = ["cpu", "spacing", "suspended", "behindGated", "step0"];
+/** The reasons a backfill that skipped the tickets ahead would still wait on: a gate (a backfilled start passes the same gates), the older gated tickets, critical pressure and the owner's halt. */
+const HOLDS_BACKFILL: readonly BlockedReason[] = ["cpu", "spacing", "suspended", "behindGated", "step0", "halted"];
 
 /** Whether a backfill would have admitted a waiter at a poll: it fit against the live holders alone and none of `HOLDS_BACKFILL` held the poll. */
 export const backfillable = (detail: Pick<BlockedDetail, "reasons" | "wouldFitLiveOnly">): boolean => detail.wouldFitLiveOnly && !detail.reasons.some((r) => HOLDS_BACKFILL.includes(r));

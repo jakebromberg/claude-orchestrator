@@ -5,24 +5,30 @@
  *   heavy-queue run --label "<session>: <what>" [--priority normal|high] [--no-suspend] -- <cmd> [args...]
  *   heavy-queue run --label "<session>: <what>" [--priority normal|high] [--no-suspend] --shell '<command line>'
  *   heavy-queue status
+ *   heavy-queue halt --reason <why>
+ *   heavy-queue resume
  *   heavy-queue watch [--interval <sec>]
  *   heavy-queue stats [--since <duration>] [--json]
  *
  * Installed as `claude-orchestrator-heavy-queue`, and behind a two-line `sh` shim at heavy-queue's old path (README, "Heavy-command lease").
  * A run waits with no cap (no `--max-wait`, `CO_LEASE_MAX_WAIT` ignored, never exit 75), in its own gated, background, suspendable
  * holder with no ancestor borrow, and returns the command's exit code (`--priority high`: first in line, the same `nice -n 10` as a normal run, never suspendable, every limit kept); a usage error exits 2, disk full 74, a bad lease directory 78.
+ * `halt` stops all new admissions, whoever asks, until `resume`; both are the owner's, and both exit 0 when there is nothing to change.
  * `status` is the lease's own (`runStatus`); `watch` redraws the same view as tables every interval (2 s by default) until Ctrl-C (`heavy-queue-watch.ts`). The run function lives in `lease-run.ts`; this file never imports `cli-lease.ts`, which runs a startup check at load.
  */
 
 import { cliLeaseDeps, runLeased, runStatus, statusView, type LeaseArgs, type LeaseCliDeps } from "./lease-run.js";
-import { MAX_WATCH_INTERVAL_SEC, MIN_WATCH_INTERVAL_SEC, runWatch, type WatchArgs, type WatchDeps } from "./heavy-queue-watch.js";
-import type { LeaseOptions } from "./lease.js";
+import { age, MAX_WATCH_INTERVAL_SEC, MIN_WATCH_INTERVAL_SEC, runWatch, type WatchArgs, type WatchDeps } from "./heavy-queue-watch.js";
+import { haltQueue, resumeQueue, type LeaseOptions } from "./lease.js";
+import { haltView } from "./halt.js";
 import { computeQueueStats, currentQueue, formatQueueStats, readEventWindow } from "./lease-stats.js";
 import { isEntryPoint } from "./entry-point.js";
 
 const EX_USAGE = 2;
 const USAGE = `usage: heavy-queue run --label "<session>: <what>" [--priority normal|high] [--no-suspend] (-- <cmd> [args...] | --shell '<command line>')
        heavy-queue status
+       heavy-queue halt --reason <why>
+       heavy-queue resume
        heavy-queue watch [--interval <sec>]
        heavy-queue stats [--since <duration>] [--json]`;
 const EX_CONFIG = 78;
@@ -39,6 +45,9 @@ export interface StatsArgs {
   sinceMs: number;
   json: boolean;
 }
+
+/** `halt --reason <why>` or `resume`. */
+export type HaltArgs = { kind: "halt"; reason: string } | { kind: "resume" };
 
 /** `<n>m`, `<n>h` or `<n>d` (whole, unsigned) as milliseconds, from 1 minute to 90 days; `undefined` for anything else. */
 function parseDuration(text: string): number | undefined {
@@ -65,11 +74,13 @@ function parseStatsArgs(rest: string[]): StatsArgs | undefined {
 }
 
 /**
- * Parses heavy-queue's arguments (`run [--label L] [--priority normal|high] [--no-suspend] (--shell C | -- argv...)`, `status`, `watch [--interval S]`); `undefined` is a usage error.
+ * Parses heavy-queue's arguments (`run [--label L] [--priority normal|high] [--no-suspend] (--shell C | -- argv...)`, `status`, `halt --reason R`, `resume`, `watch [--interval S]`); `undefined` is a usage error.
  * The options come in any order before the command, each at most once. `--priority normal` parses to the same result as no `--priority`.
  */
-export function parseHeavyQueueArgs(argv: string[]): LeaseArgs | WatchArgs | StatsArgs | undefined {
+export function parseHeavyQueueArgs(argv: string[]): LeaseArgs | WatchArgs | StatsArgs | HaltArgs | undefined {
   if (argv[0] === "status") return { kind: "status" };
+  if (argv[0] === "halt") return argv.length === 3 && argv[1] === "--reason" && argv[2]!.trim() !== "" ? { kind: "halt", reason: argv[2]! } : undefined;
+  if (argv[0] === "resume") return argv.length === 1 ? { kind: "resume" } : undefined;
   if (argv[0] === "stats") return parseStatsArgs(argv.slice(1));
   if (argv[0] === "watch") {
     if (argv.length === 1) return { kind: "watch", intervalSec: DEFAULT_WATCH_INTERVAL_SEC };
@@ -152,6 +163,32 @@ function runStats(args: StatsArgs, d: LeaseCliDeps): number {
   return 0;
 }
 
+/** Writes or removes the halt record; 0 whether or not anything changed, 78 on a misconfigured lease, 1 when the record cannot be written or removed. */
+async function runHalt(args: HaltArgs, d: LeaseCliDeps): Promise<number> {
+  let opts: LeaseOptions;
+  try {
+    opts = d.leaseOptions();
+  } catch (err) {
+    d.err(`lease: ${(err as Error).message}`);
+    return EX_CONFIG;
+  }
+  const now = opts.now ?? Date.now;
+  try {
+    if (args.kind === "halt") {
+      const { halt, already } = await haltQueue(opts, args.reason);
+      const { ageSec } = haltView(halt, now());
+      d.out(already ? `lease: already halted ${age(ageSec)} ago; keeping that halt (${halt.reason})\n` : `lease: halted (${halt.reason}); no heavy or simulator job starts until \`heavy-queue resume\`\n`);
+    } else {
+      const halt = resumeQueue(opts);
+      d.out(halt ? `lease: resumed; the queue admits again (was halted ${age(haltView(halt, now()).ageSec)}: ${halt.reason})\n` : "lease: not halted; nothing to resume\n");
+    }
+  } catch (err) {
+    d.err(`lease: could not ${args.kind}: ${(err as Error).message}`);
+    return 1;
+  }
+  return 0;
+}
+
 type WatchDepsFactory = (d: LeaseCliDeps, opts: LeaseOptions, notes: () => readonly string[]) => WatchDeps;
 
 export async function runHeavyQueue(argv: string[], d: LeaseCliDeps, watchDeps: WatchDepsFactory = processWatchDeps): Promise<number> {
@@ -162,6 +199,7 @@ export async function runHeavyQueue(argv: string[], d: LeaseCliDeps, watchDeps: 
   }
   if (args.kind === "watch") return watch(args, d, watchDeps);
   if (args.kind === "stats") return runStats(args, d);
+  if (args.kind === "halt" || args.kind === "resume") return runHalt(args, d);
   return args.kind === "status" ? runStatus(d) : runLeased(args, d);
 }
 

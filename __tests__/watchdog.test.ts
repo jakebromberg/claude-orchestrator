@@ -194,7 +194,7 @@ describe("watchdog", () => {
 
   describe("a halt left in place (#389)", () => {
     const halted = (): string[] => (JSON.parse(readFileSync(join(dir, "watchdog.json"), "utf-8")).findings as { message: string }[]).map((f) => f.message).filter((m) => m.includes("halted"));
-    const logged = (): number => (existsSync(join(dir, "watchdog.log")) ? (log().match(/halted/g)?.length ?? 0) : 0);
+    const logged = (): number => (existsSync(join(dir, "watchdog.log")) ? (log().match(/has been halted/g)?.length ?? 0) : 0);
 
     it("is reported from 2 hours on, logged once per 2 hours, and never lifted", () => {
       rows = [[50, 1, 50, "S", "zsh"]];
