@@ -210,6 +210,8 @@ export interface LeaseOptions {
   inheritedHolderId?: string;
   /** The command line of a process group's leader (`ps -o command=` by default); throws when it cannot be read. `attempt()` compares it with a suspension record's `leader` before continuing a dead owner's group; absent, none is continued. */
   processCommand?(pgid: number): string;
+  /** The start of a child, recorded on its holder for a halt to check before it signals. */
+  processStart?(pid: number): number | undefined;
   /** A throw is warned about once per callback and never changes what the lease does. */
   onEvent?(e: LeaseEvent): void;
   warn?(msg: string): void;
@@ -255,6 +257,8 @@ interface HolderRecord {
   childPid?: number;
   /** The command's own process group, when its front end started it in one (for the watchdog and the suspender). */
   pgid?: number;
+  /** When `childPid` started (`processStart`), recorded with `pgid`. */
+  childStart?: number;
   /** The front end may suspend this holder's group. */
   suspendable?: true;
   /** Written only for a high holder; absent reads as normal. */

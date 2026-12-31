@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { writeHalt } from "../src/halt.js";
 import { freezeJobs, resumeJobs, type HaltProcessDeps } from "../src/halt-freeze.js";
 import type { HolderInfo } from "../src/lease.js";
-import { ps, PS_START_ARGS, PS_START_ENV } from "../src/ps.js";
+import { processStart, procStart, ps, PS_START_ENV } from "../src/ps.js";
 
 /**
  * The freeze against real process trees (#390). Every tree is spawned here and prints the pid of each process it starts;
@@ -77,7 +77,8 @@ const field = (pid: number, name: string): string => {
 const stopped = (pid: number): boolean => field(pid, "stat").startsWith("T");
 
 const deps = (over: Partial<HaltProcessDeps> = {}): HaltProcessDeps => ({
-  ps: () => ps(PS_START_ARGS, { timeoutMs: 10_000, env: PS_START_ENV }),
+  ps: (args) => ps(args, { timeoutMs: 10_000, env: PS_START_ENV }),
+  ...(process.platform === "linux" && { stableStart: procStart }),
   kill: (pid, signal) => {
     if (!ours.has(Math.abs(pid))) throw new Error(`test refused to signal ${pid}`);
     process.kill(pid, signal);
@@ -89,7 +90,7 @@ const deps = (over: Partial<HaltProcessDeps> = {}): HaltProcessDeps => ({
   ...over,
 });
 
-const holder = (child: ChildProcess): HolderInfo => ({ id: "a", pid: process.pid, childPid: child.pid, pgid: child.pid, command: "s: tests", cwd: "/", startedAt: Date.now(), level: "normal", ageSec: 1 });
+const holder = (child: ChildProcess): HolderInfo => ({ id: "a", pid: process.pid, childPid: child.pid, pgid: child.pid, childStart: processStart(child.pid!), command: "s: tests", cwd: "/", startedAt: Date.now(), level: "normal", ageSec: 1 });
 const input = (child: ChildProcess, over: Partial<HaltProcessDeps> = {}) => ({ dir, holders: () => [holder(child)], deps: deps(over) });
 
 const SLEEPER = `spawn("sleep", ["60"], { detached: true, stdio: "ignore" })`;

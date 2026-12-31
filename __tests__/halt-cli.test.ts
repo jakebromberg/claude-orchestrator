@@ -7,7 +7,7 @@ import { parseHeavyQueueArgs, runHeavyQueue } from "../src/cli-heavy-queue.js";
 import { readHalt, writeHalt } from "../src/halt.js";
 import { renderQueue } from "../src/heavy-queue-watch.js";
 import { cliLeaseDeps, type LeaseCliDeps, type StatusView } from "../src/lease-run.js";
-import { suspensionOf } from "../src/suspensions.js";
+import { suspensionOf, writeSuspension } from "../src/suspensions.js";
 import { CALLER, FakeMachine } from "./helpers/fake-machine.js";
 import { plantHolder, plantTicket, scriptedLease, unwritableLeaseDir, type ScriptedLease } from "./helpers/lease.js";
 
@@ -218,5 +218,20 @@ describe("watch", () => {
   it("shows the halt, its reason and its age in the header", () => {
     expect(header({ ...view, halted: { reason: "video\ncall", at: "2026-12-31T00:00:00.000Z", ageSec: 3725 } })).toContain("HALTED 1:02:05 (video call)");
     expect(header(view)).not.toContain("HALTED");
+  });
+});
+
+describe("resume and a group it cannot identify", () => {
+  it("lifts the halt, exits nonzero, and gives the command for the group", async () => {
+    const m = new FakeMachine();
+    m.add({ pid: 300, ppid: 1, pgid: 300, stat: "T", command: "other" });
+    writeHalt(lease.dir, "video call", lease.clock.ms);
+    const at = new Date(lease.clock.ms).toISOString();
+    writeSuspension(lease.dir, { pgid: 300, by: "halt", reason: "video call", at, remindAt: at, leader: null, label: "s: tests", members: [{ pid: 300, start: 0 }] });
+    expect(await runHeavyQueue(["resume"], deps({ processes: m.deps() }))).toBe(1);
+    expect(readHalt(lease.dir)).toBeUndefined();
+    expect(err.join("\n")).toContain("claude-orchestrator-lease resume 300");
+    expect(suspensionOf(lease.dir, 300)).toBeDefined();
+    expect(m.signals).toEqual([]);
   });
 });

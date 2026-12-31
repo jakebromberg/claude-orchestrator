@@ -17,7 +17,7 @@ import { StatsCache, summarizeQueue, type QueueSummary } from "./lease-stats.js"
 import { weightFor } from "./lease-weights.js";
 import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT_MS, resumeOldest, SUSPEND_MIN_RUN_MS, suspendNewest, type HolderInfo, type LeaseOptions, type LeasePriority, type LeaseStatus } from "./lease.js";
 import { formatAdmitted, formatHalted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
-import { ps, PS_START_ARGS, PS_START_ENV, psAncestors, runsTool, signalGroup, XCODE_TOOLS } from "./ps.js";
+import { ps, PS_START_ENV, psAncestors, runsTool, signalGroup, XCODE_TOOLS } from "./ps.js";
 import { sampleUnowned, type UnownedMemory } from "./unowned-memory.js";
 import { removeLeaseSuspension } from "./suspensions.js";
 
@@ -398,7 +398,7 @@ export function cliLeaseDeps(err: (line: string) => void, base: { env?: NodeJS.P
     unowned: (opts, sessionPids, leasedRoots) => sampleUnowned({ dir: opts.dir, now: opts.now }, sessionPids, leasedRoots),
     ancestors: () => psAncestors(process.ppid, ANCESTOR_DEPTH),
     processes: {
-      ps: () => ps(PS_START_ARGS, { timeoutMs: HALT_PS_TIMEOUT_MS, env: PS_START_ENV }),
+      ps: (args) => ps(args, { timeoutMs: HALT_PS_TIMEOUT_MS, env: PS_START_ENV }),
       kill: (pid, signal) => void process.kill(pid, signal),
       pid: process.pid,
       uid: process.getuid?.(),
