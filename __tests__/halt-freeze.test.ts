@@ -116,6 +116,17 @@ describe("freeze", () => {
     expect(m.signals).toEqual([]);
   });
 
+  it("stops freezing when the halt is lifted part way", async () => {
+    tree();
+    m.beforeSignal = (pid) => {
+      if (pid !== -200) return;
+      removeHalt(dir);
+      m.add({ pid: 230, ppid: 205, pgid: 230, command: "new" });
+    };
+    await freeze();
+    expect(stops()).not.toContain(230);
+  });
+
   it("freezes again what a second halt finds running, and re-records nothing else", async () => {
     tree();
     await freeze();
@@ -212,9 +223,10 @@ describe("freeze", () => {
 
   it("replaces a halt record left for an earlier group of the same id", async () => {
     tree();
-    writeSuspension(dir, { ...theirs(210, "halt"), members: [{ pid: 210, start: STARTED - 60_000 }] });
+    writeSuspension(dir, { ...theirs(210, "halt"), at: new Date(0).toISOString(), members: [{ pid: 210, start: STARTED - 60_000 }] });
     await freeze();
     expect(stops()).toContain(210);
+    expect(Date.parse(suspensionOf(dir, 210)!.at)).toBeGreaterThan(STARTED);
     expect(suspensionOf(dir, 210)!.members).toEqual([{ pid: 210, start: STARTED }]);
   });
 });
@@ -274,7 +286,8 @@ describe("resume", () => {
 
   it("continues a recorded member that was moved to another group", async () => {
     await frozen();
-    m.proc(220).pgid = 225;
+    // Its parent gone too, so only its record leads to it.
+    Object.assign(m.proc(220), { pgid: 225, ppid: 1 });
     resume();
     expect(m.stopped()).toEqual([]);
   });
