@@ -23,6 +23,16 @@ beforeEach(() => {
   ours = new Set();
 });
 afterEach(() => {
+  // Stop each root first, so it forks no more, then take its children from the table: a pid line may not have been read yet.
+  for (const root of roots) {
+    try {
+      process.kill(root.pid!, "SIGSTOP");
+    } catch {}
+    for (const line of execFileSync("ps", ["-axo", "ppid=,pid="], { encoding: "utf8" }).split("\n")) {
+      const [ppid, pid] = line.trim().split(/\s+/).map(Number);
+      if (ppid === root.pid) ours.add(pid!);
+    }
+  }
   for (const signal of ["SIGCONT", "SIGKILL"] as const) {
     for (const pid of ours) {
       for (const target of [-pid, pid]) {

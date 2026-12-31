@@ -5,8 +5,8 @@ import { execFileSync } from "node:child_process";
 export const PS_TIMEOUT_MS = 2_000;
 
 /** Runs `ps` and returns trimmed stdout; throws on failure. Bounded (`PS_TIMEOUT_MS` unless `timeoutMs`) and stderr is discarded, so a hung `ps` cannot stall a caller and nothing writes past a `warn` seam. */
-export function ps(args: string[], { timeoutMs = PS_TIMEOUT_MS }: { timeoutMs?: number } = {}): string {
-  return execFileSync("ps", args, { encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"] }).trim();
+export function ps(args: string[], { timeoutMs = PS_TIMEOUT_MS, env }: { timeoutMs?: number; env?: NodeJS.ProcessEnv } = {}): string {
+  return execFileSync("ps", args, { encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"], ...(env && { env: { ...process.env, ...env } }) }).trim();
 }
 
 /** One `ps -o <field>= -p <pid>` value; throws on failure. */
@@ -139,11 +139,25 @@ export interface StartRow {
 }
 
 /** The rows of `PS_START_ARGS` output; a line that is not a row is skipped. */
-export function parseStartTable(_text: string): StartRow[] {
-  throw new Error("not implemented");
+export function parseStartTable(text: string): StartRow[] {
+  return text.split("\n").flatMap((line) => {
+    const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d+:\d+:\d+\s+\d{4})\s+(.*)$/.exec(line);
+    const startMs = m ? Date.parse(`${m[6]} UTC`) : NaN;
+    return m && Number.isFinite(startMs) ? [{ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), uid: Number(m[4]), stat: m[5]!, startMs, command: m[7]! }] : [];
+  });
 }
 
 /** The rows of `roots` and of everything descended from them through `rows`, parents before children, each once. */
-export function descendants<R extends Pick<ProcRow, "pid" | "ppid">>(_rows: R[], _roots: Iterable<number>): R[] {
-  throw new Error("not implemented");
+export function descendants<R extends Pick<ProcRow, "pid" | "ppid">>(rows: R[], roots: Iterable<number>): R[] {
+  const byPid = new Map(rows.map((r) => [r.pid, r]));
+  const children = new Map<number, R[]>();
+  for (const r of rows) {
+    const siblings = children.get(r.ppid);
+    if (siblings) siblings.push(r);
+    else children.set(r.ppid, [r]);
+  }
+  const found = new Set([...roots].flatMap((pid) => byPid.get(pid) ?? []));
+  // A set's iteration reaches what is added during it, which makes this a breadth-first walk that ends on a loop.
+  for (const r of found) for (const child of children.get(r.pid) ?? []) found.add(child);
+  return [...found];
 }

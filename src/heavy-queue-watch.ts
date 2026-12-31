@@ -68,7 +68,7 @@ function clock(now: Date, timeZone: string | undefined): string {
 }
 
 /** Control characters (a newline in a `--shell` command, an escape sequence) become spaces, so a cell stays on one line and writes no raw bytes. */
-const oneLine = (text: string): string => text.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+export const oneLine = (text: string): string => text.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 
 /**
  * The program's name in a `ps command=` line: the text before the first argument (whitespace followed by `-` or `/`), then its last path piece.

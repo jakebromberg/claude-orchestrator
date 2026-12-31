@@ -88,7 +88,7 @@ describe("freeze", () => {
   it("stops at the bound and reports a group that will not stop", async () => {
     tree();
     let scans = 0;
-    m.afterScan = () => {
+    m.beforeScan = () => {
       scans++;
       m.proc(210).stat = "U";
     };
@@ -247,7 +247,8 @@ describe("resume", () => {
 
   it("does not signal a reused process group", async () => {
     await frozen();
-    m.proc(220).start = STARTED + 60_000;
+    // Another process under the same id, outside the job's tree.
+    Object.assign(m.proc(220), { start: STARTED + 60_000, ppid: 1 });
     const report = resume();
     expect(conts()).toEqual([210, 200]);
     expect(recorded()).toEqual([]);

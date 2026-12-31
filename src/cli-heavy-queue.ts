@@ -18,9 +18,10 @@
  */
 
 import { cliLeaseDeps, runLeased, runStatus, statusView, type LeaseArgs, type LeaseCliDeps } from "./lease-run.js";
-import { age, MAX_WATCH_INTERVAL_SEC, MIN_WATCH_INTERVAL_SEC, runWatch, type WatchArgs, type WatchDeps } from "./heavy-queue-watch.js";
+import { age, oneLine, MAX_WATCH_INTERVAL_SEC, MIN_WATCH_INTERVAL_SEC, runWatch, type WatchArgs, type WatchDeps } from "./heavy-queue-watch.js";
 import { haltQueue, resumeQueue, type LeaseOptions } from "./lease.js";
-import { haltView } from "./halt.js";
+import { haltView, readHalt } from "./halt.js";
+import { freezeJobs, hasHaltRecords, resumeJobs, type FreezeReport, type HaltJobsInput, type ResumeReport } from "./halt-freeze.js";
 import { computeQueueStats, currentQueue, formatQueueStats, readEventWindow } from "./lease-stats.js";
 import { isEntryPoint } from "./entry-point.js";
 
@@ -163,7 +164,66 @@ function runStats(args: StatsArgs, d: LeaseCliDeps): number {
   return 0;
 }
 
-/** Writes or removes the halt record; 0 whether or not anything changed, 78 on a misconfigured lease, 1 when the record cannot be written or removed. */
+const count = (n: number, one: string): string => `${n} ${one}${n === 1 ? "" : "s"}`;
+/** One report line; a label or message never adds a line or writes raw bytes. */
+const line = (text: string): string => `lease: ${oneLine(text)}\n`;
+
+const freezeLines = ({ frozen, left, unfrozen }: FreezeReport): string[] => [
+  ...frozen.map((f) => line(`frozen: ${f.label} (running ${age(f.ageSec)}, ${count(f.groups, "process group")})`)),
+  ...left.map((l) => line(`left running: ${l.label} (${l.why}, running ${age(l.ageSec)}, front end pid ${l.pid})${l.cancel ? "; cancel it if it must not run" : ""}`)),
+  ...unfrozen.map((u) => line(`not frozen: ${u.label}, process group ${u.pgid}: ${u.why}`)),
+  ...(frozen.length + left.length + unfrozen.length === 0 ? [line("no running job to freeze")] : []),
+];
+
+const resumeLines = ({ continued, gone, strays }: ResumeReport): string[] => [
+  ...continued.map((c) => line(`continued: ${c.label} (frozen ${age(c.frozenSec)})`)),
+  ...gone.map((g) => line(`gone: ${g.label} (${count(g.groups, "process group")} no longer running)`)),
+  ...strays.map((pgid) => line(`also continued stopped process group ${pgid}, which had no record`)),
+];
+
+/** What a freeze or a resume works on, or `undefined` without the process side. */
+function jobsInput(d: LeaseCliDeps, opts: LeaseOptions): HaltJobsInput | undefined {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  return d.processes && { dir: opts.dir, holders: () => d.leaseStatus(opts).live, deps: { ...d.processes, now: opts.now ?? Date.now, sleep } };
+}
+
+/** Halts the queue, then freezes the running jobs; 1 when the record cannot be written or something that should be frozen is not. */
+async function halt(reason: string, d: LeaseCliDeps, opts: LeaseOptions): Promise<number> {
+  const { halt, already } = await haltQueue(opts, reason);
+  const { ageSec } = haltView(halt, (opts.now ?? Date.now)());
+  d.out(already ? `lease: already halted ${age(ageSec)} ago; keeping that halt (${halt.reason})\n` : `lease: halted (${halt.reason}); no heavy or simulator job starts until \`heavy-queue resume\`\n`);
+  const input = jobsInput(d, opts);
+  if (!input) return 0;
+  try {
+    const report = await freezeJobs(input);
+    for (const l of freezeLines(report)) d.out(l);
+    return report.unfrozen.length > 0 ? 1 : 0;
+  } catch (err) {
+    d.err(`lease: halted, but could not freeze the running jobs: ${(err as Error).message}`);
+    return 1;
+  }
+}
+
+/** Continues what the halt froze, then lifts it; 1, leaving the halt in place, when something could not be continued. */
+function resume(d: LeaseCliDeps, opts: LeaseOptions): number {
+  const input = jobsInput(d, opts);
+  const frozen = input !== undefined && hasHaltRecords(opts.dir);
+  const report = frozen ? resumeJobs(input) : undefined;
+  if (report) for (const l of resumeLines(report)) d.out(l);
+  if (report && report.failed.length > 0) {
+    for (const f of report.failed) d.err(`lease: could not continue ${oneLine(f.label)}, process group ${f.pgid}: ${f.why}`);
+    d.err(readHalt(opts.dir) ? "lease: still halted; run `heavy-queue resume` again" : "lease: run `heavy-queue resume` again");
+    return 1;
+  }
+  const halt = resumeQueue(opts);
+  if (halt) d.out(`lease: resumed; the queue admits again (was halted ${age(haltView(halt, (opts.now ?? Date.now)()).ageSec)}: ${halt.reason})\n`);
+  else if (!report) d.out("lease: not halted; nothing to resume\n");
+  if (halt || report) d.out(line(`${d.leaseStatus(opts).waiting?.length ?? 0} waiting in the queue`));
+  if (report && report.continued.length > 0) d.out(line("a gate or test among them may fail because clocks ran on while it was frozen; rerun it before suspecting the code"));
+  return 0;
+}
+
+/** `halt` and `resume`; 0 when there is nothing to change, 78 on a misconfigured lease, 1 when the command could not finish. */
 async function runHalt(args: HaltArgs, d: LeaseCliDeps): Promise<number> {
   let opts: LeaseOptions;
   try {
@@ -172,21 +232,12 @@ async function runHalt(args: HaltArgs, d: LeaseCliDeps): Promise<number> {
     d.err(`lease: ${(err as Error).message}`);
     return EX_CONFIG;
   }
-  const now = opts.now ?? Date.now;
   try {
-    if (args.kind === "halt") {
-      const { halt, already } = await haltQueue(opts, args.reason);
-      const { ageSec } = haltView(halt, now());
-      d.out(already ? `lease: already halted ${age(ageSec)} ago; keeping that halt (${halt.reason})\n` : `lease: halted (${halt.reason}); no heavy or simulator job starts until \`heavy-queue resume\`\n`);
-    } else {
-      const halt = resumeQueue(opts);
-      d.out(halt ? `lease: resumed; the queue admits again (was halted ${age(haltView(halt, now()).ageSec)}: ${halt.reason})\n` : "lease: not halted; nothing to resume\n");
-    }
+    return args.kind === "halt" ? await halt(args.reason, d, opts) : resume(d, opts);
   } catch (err) {
     d.err(`lease: could not ${args.kind}: ${(err as Error).message}`);
     return 1;
   }
-  return 0;
 }
 
 type WatchDepsFactory = (d: LeaseCliDeps, opts: LeaseOptions, notes: () => readonly string[]) => WatchDeps;
