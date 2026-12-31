@@ -15,7 +15,7 @@ import { runsOnSimulator } from "./lease-hook.js";
 import { StatsCache, summarizeQueue, type QueueSummary } from "./lease-stats.js";
 import { weightFor } from "./lease-weights.js";
 import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT_MS, resumeOldest, SUSPEND_MIN_RUN_MS, suspendNewest, type HolderInfo, type LeaseOptions, type LeasePriority, type LeaseStatus } from "./lease.js";
-import { formatAdmitted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
+import { formatAdmitted, formatHalted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
 import { psAncestors, runsTool, signalGroup, XCODE_TOOLS } from "./ps.js";
 import { sampleUnowned, type UnownedMemory } from "./unowned-memory.js";
 import { removeLeaseSuspension } from "./suspensions.js";
@@ -172,6 +172,8 @@ export interface StatusView {
   stats?: QueueSummary;
   /** Set instead of `stats` when the summary could not be read. */
   statsError?: true;
+  /** Set only while the owner's halt is in force. */
+  halted?: LeaseStatus["halted"];
 }
 
 const holderView = (h: HolderInfo): HolderView => ({ pid: h.pid, command: h.command, ageSec: h.ageSec, ...(h.override && { override: true as const }), ...(h.suspended && { suspended: true as const }), ...(h.priority && { priority: h.priority }) });
@@ -179,11 +181,11 @@ const holderView = (h: HolderInfo): HolderView => ({ pid: h.pid, command: h.comm
 /** Reads the lease into the shape `status` prints; throws what `leaseOptions` or `leaseStatus` throws. */
 export function statusView(d: Pick<LeaseCliDeps, "leaseStatus" | "unowned" | "queueSummary">, opts: LeaseOptions): StatusView {
   const status = d.leaseStatus(opts);
-  const { level, capacity, live, weights, sessions, waiting, simulator } = status;
+  const { level, capacity, live, weights, sessions, waiting, simulator, halted } = status;
   const summary = queueSummaryOf(d, opts, status);
   const unowned = d.unowned?.(opts, (sessions?.live ?? []).map((h) => h.pid), live.flatMap((h) => h.childPid ?? (h.expiresAt !== undefined ? h.pid : [])));
   const slot = simulator && { capacity: simulator.capacity, live: simulator.live.map(holderView), ...(simulator.waiting?.length && { waiting: simulator.waiting }) };
-  return { level, capacity, live: live.map(holderView), ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(slot && { simulator: slot }), ...(unowned && { unowned }), ...summary };
+  return { ...(halted && { halted }), level, capacity, live: live.map(holderView), ...(waiting?.length && { waiting }), ...(weights && { weights }), ...(slot && { simulator: slot }), ...(unowned && { unowned }), ...summary };
 }
 
 /** The view's `stats`, or `statsError` when the summary throws (a log problem never fails `status`), or neither with no `queueSummary`. */
@@ -276,7 +278,7 @@ export async function runLeased(args: RunArgs, d: LeaseCliDeps): Promise<number>
   const got = await d.acquire(hookSlot ? { ...opts, inheritedHolderId: hookSlot } : opts, { command, label: args.label, ...(args.jobLabel !== undefined && { jobLabel: args.jobLabel }), cwd: d.cwd, gated: args.gated, suspendable: suspendable || undefined, ...(high && { priority: "high" as const }), ...(weight !== undefined && { weight }), ...(simulator && { simulator: true as const }) }, {
     maxWaitMs,
     signal: waiting.signal,
-    onWait: throttledProgress((s) => d.err(`lease: waiting ${seconds(s.waitedMs)}s for ${s.slot === "simulator" ? "the simulator slot" : "a slot"} (pressure=${s.level}, ${s.live.length}/${s.capacity} live)`), { skipFirst: true }),
+    onWait: throttledProgress((s) => d.err(`lease: waiting ${seconds(s.waitedMs)}s for ${s.slot === "simulator" ? "the simulator slot" : "a slot"} (${s.halted ? `${formatHalted(s.halted.reason)}; it starts after they resume, ` : ""}pressure=${s.level}, ${s.live.length}/${s.capacity} live)`), { skipFirst: true }),
   });
   if (abortedBy !== undefined && ("leased" in got || got.refused === "stopped")) {
     // The aborted wait's own outcome; reached only when the re-raised signal did not end the process.

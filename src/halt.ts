@@ -3,6 +3,9 @@
  * classes admit nothing new. The record is a file, so it survives a reboot; only `heavy-queue resume` removes it.
  * No load-time side effects, and no import of `lease.ts`, so the watchdog can read it.
  */
+import { lstatSync, mkdirSync, rmSync, type Stats } from "node:fs";
+import { join } from "node:path";
+import { isOwnDir, readOwnFile, writeLeaseRecord } from "./lease-dir.js";
 
 /** The record's file name in the lease directory. */
 export const HALT_FILE = "halt.json";
@@ -25,19 +28,70 @@ export interface HaltView {
   ageSec: number;
 }
 
-/** The halt in force in `dir`, or `undefined` when there is none or the directory cannot be read. */
-export function readHalt(_dir: string): Halt | undefined {
-  return undefined;
+const UNREADABLE = "the halt record cannot be read; `heavy-queue resume` clears it";
+
+/** The stats of `path`, or `undefined` when they cannot be had for any reason. */
+function statsOf(path: string): Stats | undefined {
+  try {
+    return lstatSync(path);
+  } catch {
+    return undefined;
+  }
 }
 
-/** Writes the record unless one is there; `already` means the earlier record was kept. Throws when it cannot be written. */
-export function writeHalt(_dir: string, reason: string, nowMs: number): { halt: Halt; already: boolean } {
-  return { halt: { reason, at: new Date(nowMs).toISOString() }, already: false };
+function parseHalt(text: string): Halt | undefined {
+  try {
+    const rec = JSON.parse(text);
+    return typeof rec?.reason === "string" && typeof rec.at === "string" && !Number.isNaN(Date.parse(rec.at)) ? rec : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
-/** Removes the record and returns what it held, or `undefined` when there was none. */
-export function removeHalt(_dir: string): Halt | undefined {
-  return undefined;
+/**
+ * The halt in force in `dir`, or `undefined` when there is none. An entry at the record's path that is not a record this
+ * user can parse (damaged, a symlink, a directory, unreadable) still halts, since the owner asked for quiet. A lease
+ * directory that cannot be read, or breaks the lease's directory rule, reads as no halt, as the lease fails open there.
+ */
+export function readHalt(dir: string): Halt | undefined {
+  const at = statsOf(dir);
+  if (!at || !isOwnDir(at)) return undefined;
+  const file = join(dir, HALT_FILE);
+  let text: string | undefined;
+  try {
+    text = readOwnFile(file)?.text;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+  }
+  const halt = text === undefined ? undefined : parseHalt(text);
+  if (halt) return halt;
+  const entry = statsOf(file);
+  return entry && { reason: UNREADABLE, at: new Date(entry.mtimeMs).toISOString(), unreadable: true };
 }
 
+/**
+ * Writes the record atomically unless one is there, creating the lease directory if needed; `already` means the earlier
+ * record was kept. Throws when the record cannot be written.
+ */
+export function writeHalt(dir: string, reason: string, nowMs: number): { halt: Halt; already: boolean } {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const halt: Halt = { reason, at: new Date(nowMs).toISOString() };
+  try {
+    if (!writeLeaseRecord(dir, HALT_FILE, JSON.stringify(halt), { exclusive: true })) throw new Error(`${dir} is not a directory this user owns`);
+    return { halt, already: false };
+  } catch (err) {
+    const kept = (err as NodeJS.ErrnoException).code === "EEXIST" ? readHalt(dir) : undefined;
+    if (!kept) throw err;
+    return { halt: kept, already: true };
+  }
+}
+
+/** Removes the record, whatever is at its path, and returns what it held; `undefined` when there was none. Throws when it cannot be removed. */
+export function removeHalt(dir: string): Halt | undefined {
+  const halt = readHalt(dir);
+  if (halt) rmSync(join(dir, HALT_FILE), { recursive: true, force: true });
+  return halt;
+}
+
+/** `halt` with its age at `nowMs`. */
 export const haltView = (halt: Halt, nowMs: number): HaltView => ({ reason: halt.reason, at: halt.at, ageSec: Math.max(0, Math.floor((nowMs - Date.parse(halt.at)) / 1000)) });

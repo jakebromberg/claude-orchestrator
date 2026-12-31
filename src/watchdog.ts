@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { describeBoundedFailure } from "./bounded-failure.js";
 import { REFRESH_MS } from "./engine-registry.js";
 import { isWithinWindow } from "./file-lock.js";
+import { HALT_REMIND_MS, readHalt, type Halt } from "./halt.js";
 import { appendOwnLine, isOwnDir, readLeaseRecord, readRecordDir, writeLeaseRecord } from "./lease-dir.js";
 import { ancestry, isClaudeCommand, isPid, isSimulatorCommand, parsePsTable, ps, PS_TABLE_ARGS, runsTool, simulatorUdid, XCODE_TOOLS, type ProcRow } from "./ps.js";
 import { isLeaseRecord, readSuspensions, type SuspensionRecord } from "./suspensions.js";
@@ -67,6 +68,8 @@ export interface Context {
   stoppedSince: Map<number, number>;
   /** Booted simulators with no `xcodebuild` or `simctl` anywhere in the scan, by UDID: when each was first seen idle and its readable rss total (`undefined` when no row's rss is readable). */
   idleSimulators: Map<string, { since: number; rssBytes: number | undefined }>;
+  /** The owner's halt of the heavy queue, when one is in force. */
+  halt: Halt | undefined;
 }
 
 export type Rule = (c: Context) => Finding[];
@@ -131,8 +134,14 @@ const idleSimulator: Rule = (c) =>
       once: true,
     }));
 
+// Nothing resumes a halt on its own, so a forgotten one is reported. The key counts whole periods, so each is logged once while the report stands.
+const oldHalt: Rule = (c) => {
+  const age = c.halt ? c.now - Date.parse(c.halt.at) : 0;
+  return age >= HALT_REMIND_MS ? [{ key: `halt:${c.halt!.at}:${Math.floor(age / HALT_REMIND_MS)}`, message: `heavy work has been halted ${minutes(age)}m (${c.halt!.reason}); it stays halted until \`heavy-queue resume\`` }] : [];
+};
+
 /** The rules, in report order. A rule reads the context and returns findings; the reporters never change. */
-export const RULES: Rule[] = [unrecordedStoppedGroup, dueReminder, oldLeaseSuspension, stalledEngine, silentEngine, deadEngine, idleSimulator];
+export const RULES: Rule[] = [unrecordedStoppedGroup, dueReminder, oldLeaseSuspension, stalledEngine, silentEngine, deadEngine, idleSimulator, oldHalt];
 
 /** The scan's bound, 60 s because `ps` can be slow at background priority. */
 export const SCAN_TIMEOUT_MS = 60_000;
@@ -262,7 +271,7 @@ export function check(d: WatchdogDeps): void {
   const idleSimulators = new Map([...idleSimulatorRss(procs)].map(([udid, rssBytes]) => [udid, { since: prev.idleSimulators[udid] ?? now, rssBytes }]));
   const records = readSuspensions(d.dir);
   const suspended = new Set(records.map((r) => r.pgid));
-  const found = RULES.flatMap((rule) => rule({ now, procs, engines, suspended, records, stoppedSince, idleSimulators }));
+  const found = RULES.flatMap((rule) => rule({ now, procs, engines, suspended, records, stoppedSince, idleSimulators, halt: readHalt(d.dir) }));
   const findings = found.filter((f) => !(f.once && prev.reported.includes(f.key)));
   const state: State = { stoppedSince: Object.fromEntries(stoppedSince), idleSimulators: Object.fromEntries([...idleSimulators].map(([udid, d]) => [udid, d.since])), reported: found.filter((f) => f.once).map((f) => f.key), findings };
   writeLeaseRecord(d.dir, "watchdog.json", JSON.stringify({ checkedAt: new Date(now).toISOString(), ...state }));

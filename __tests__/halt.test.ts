@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { HALT_FILE, readHalt, removeHalt, writeHalt } from "../src/halt.js";
-import { BLOCKED_REASONS } from "../src/lease-blocked.js";
+import { backfillable, BLOCKED_REASONS } from "../src/lease-blocked.js";
 import { formatNoSlot } from "../src/lease-messages.js";
 import { computeQueueStats, REASON_NAMES, type StatEvent } from "../src/lease-stats.js";
 import { acquireLease, acquireSessionLease, haltQueue, leaseStatus, resumeQueue, tryAcquireLease, type HolderMeta, type LeaseOptions } from "../src/lease.js";
@@ -159,6 +159,20 @@ describe("admission during a halt", () => {
     });
   });
 
+  it("does not end a borrower's wait while the mutex is busy", async () => {
+    plantHolder(lease, "hook-outer", { pid: process.pid, expiresAt: lease.clock.ms + 600_000 });
+    writeHalt(dir, "x", lease.clock.ms);
+    writeFileSync(join(dir, ".mutex"), "other");
+    lease.clock.onSleep = () => {
+      if (lease.clock.sleeps.length === 2) rmSync(join(dir, ".mutex"), { force: true });
+    };
+    expect(await acquireLease(opts(), meta({ detached: detached("hook-outer") }), { maxWaitMs: 60_000, stopOnHalt: true })).toMatchObject({ leased: true, id: "hook-outer" });
+  });
+
+  it("is not counted as a wait a backfill would have skipped", () => {
+    expect(backfillable({ reasons: ["ahead", "halted"], wouldFitLiveOnly: true })).toBe(false);
+  });
+
   describe("fail-open", () => {
     /** A mutex another process holds, kept fresh on the lease clock. */
     const busyMutex = (): void => {
@@ -168,13 +182,13 @@ describe("admission during a halt", () => {
       stamp();
       lease.clock.onSleep = stamp;
     };
-    /** `holders` as a plain file: every attempt is an I/O error, and the record beside it still reads. */
-    const brokenHolders = (): void => {
+    /** `waiting` as a plain file: every attempt is an I/O error, and the record beside it still reads. */
+    const brokenWaiting = (): void => {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeFileSync(join(dir, "holders"), "");
+      writeFileSync(join(dir, "waiting"), "");
     };
 
-    it.each<[string, () => void]>([["a mutex busy past 30 s", busyMutex], ["an I/O error beside a readable record", brokenHolders]])("does not happen during a halt on %s", async (_name, arrange) => {
+    it.each<[string, () => void]>([["a mutex busy past 30 s", busyMutex], ["an I/O error beside a readable record", brokenWaiting]])("does not happen during a halt on %s", async (_name, arrange) => {
       writeHalt(dir, "x", lease.clock.ms);
       arrange();
       expect(await acquireLease(opts(), meta(), { maxWaitMs: 60_000 })).toMatchObject({ refused: "max-wait" });
