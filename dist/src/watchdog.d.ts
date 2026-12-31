@@ -57,7 +57,7 @@ export interface Context {
     /** During a halt, the CPU share of each process (`pcpu`); empty otherwise. */
     cpu: Map<number, number>;
     /** During a halt, the processes under which a job was left running: those of every holder the halt froze nothing of. */
-    leftRoots: number[];
+    leftRoots: LeftRoot[];
 }
 export type Rule = (c: Context) => Finding[];
 /** The share of one core from which a process counts as using the CPU. */
@@ -83,6 +83,11 @@ export interface WatchdogDeps {
         blocks: number;
     };
 }
+/** Where a holder's builds hang from; `since` limits them to what started after that time. */
+interface LeftRoot {
+    pid: number;
+    since?: number;
+}
 /**
  * One cycle: scan, run every rule, then write `watchdog.json`, `watchdog.brief` (the one-line summary, empty when all
  * is well) and `watchdog.log` (each newly emitted finding). Writes nothing unless the lease directory passes the
@@ -96,3 +101,4 @@ export declare const DISK_FULL_FRACTION = 0.02;
 export declare function diskFullText(dir: string, pct: string): string;
 /** Runs `check` or `brief` (`argv[0]`): exit 0 done, 64 usage. `brief` prints `watchdog.brief` (nothing when it is empty or missing), then a disk-full line when the volume is nearly full (a live `statfsSync`, no file written). */
 export declare function runWatchdog(argv: string[], d: WatchdogDeps): number;
+export {};

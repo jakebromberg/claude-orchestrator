@@ -220,7 +220,11 @@ function lockNotes(d) {
 }
 /** What a freeze or a resume works on, or `undefined` without the process side. */
 function jobsInput(d, opts, notes) {
-    return d.processes && { dir: opts.dir, notes, holders: () => d.leaseStatus(opts).live, deps: { ...d.processes, ...timers(opts) } };
+    const others = () => {
+        const { simulator, sessions } = d.leaseStatus(opts);
+        return [...(simulator?.live ?? []), ...(sessions?.live ?? [])];
+    };
+    return d.processes && { dir: opts.dir, notes, holders: () => d.leaseStatus(opts).live, others, deps: { ...d.processes, ...timers(opts) } };
 }
 const loadLines = ({ sampleSec, idlePct, top }) => [
     line(`${idlePct === undefined ? "" : `${idlePct}% CPU idle; `}busiest over ${sampleSec} s:${top.length === 0 ? " nothing" : ""}`),
@@ -271,16 +275,16 @@ async function halt(args, d, opts) {
     const input = jobsInput(d, opts, notes);
     const rules = readHaltRules(opts.dir);
     let report = { frozen: [], left: [], unfrozen: [], suspended: [] };
-    let failed = false;
+    let error;
     if (input) {
         try {
             report = await freezeJobs({ ...input, rules });
-            for (const l of [...freezeLines(report), ...rules.problems.map(line)])
+            for (const l of [...freezeLines(report), ...[...rules.problems, ...(report.problems ?? [])].map(line)])
                 say(l);
         }
         catch (err) {
-            d.err(`lease: halted, but could not freeze the running jobs: ${err.message}`);
-            failed = true;
+            error = err.message;
+            d.err(`lease: halted, but could not freeze the running jobs: ${error}`);
         }
     }
     const load = input && (await settledLoad(d, opts, input, args.settleSec ?? SETTLE_SEC, say));
@@ -291,8 +295,8 @@ async function halt(args, d, opts) {
     if (timeMachine)
         say(line("a Time Machine backup is running"));
     if (args.json)
-        d.out(`${JSON.stringify({ halted: { reason: halt.reason, at: halt.at, already }, ...report, problems: rules.problems, timeMachine, ...(load && { load }) }, null, 2)}\n`);
-    return failed || report.unfrozen.length > 0 || report.stuck ? 1 : 0;
+        d.out(`${JSON.stringify({ halted: { reason: halt.reason, at: halt.at, already }, ...report, problems: [...rules.problems, ...(report.problems ?? [])], ...(error !== undefined && { error }), timeMachine, ...(load && { load }) }, null, 2)}\n`);
+    return error !== undefined || report.unfrozen.length > 0 || report.stuck ? 1 : 0;
 }
 const haltedLine = (halt, already, opts) => already
     ? `lease: already halted ${age(haltView(halt, (opts.now ?? Date.now)()).ageSec)} ago; keeping that halt (${halt.reason})\n`

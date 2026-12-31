@@ -16,8 +16,8 @@ const TAKES_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespac
 function subcommands(args) {
     return args.filter((word, i) => !word.startsWith("-") && !TAKES_VALUE.has(args[i - 1] ?? "") && !word.includes("/"));
 }
-/** A process's program and argument words. `xcrun` is read as the tool it runs. */
-function programOf(command) {
+/** A process's program (the basename of its executable) and argument words. `xcrun` is read as the tool it runs. */
+export function programOf(command) {
     const found = PROGRAM.exec(command);
     const name = found?.[1] ?? "";
     const args = found?.[2]?.split(/\s+/) ?? [];

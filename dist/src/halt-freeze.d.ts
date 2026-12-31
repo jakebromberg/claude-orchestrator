@@ -45,6 +45,8 @@ export interface HaltJobsInput {
     notes?: HaltLockNotes;
     /** The owner's rules; absent, none. Read by a freeze only. */
     rules?: HaltRules;
+    /** Live holders of the other classes (simulator, engine sessions), whose trees a freeze rule never touches either. */
+    others?: () => HolderInfo[];
     /** The halt lock the caller holds; a signal is not sent once it has been taken over. */
     lock?: FileLock;
 }
@@ -77,6 +79,8 @@ export interface FreezeReport {
         pgid: number;
         by: string;
     }[];
+    /** Freeze patterns ignored for matching too much. */
+    problems?: string[];
     /** The halt was lifted while this ran; what it had stopped was continued. */
     lifted?: true;
     /** After a lifted halt, the groups that could not be continued. */
@@ -124,8 +128,7 @@ export declare function withHaltLock<T>(dir: string, deps: HaltLockDeps, fn: (lo
  * left to stop or the bound is reached. A job `leftRunning` names is left running, and what was already frozen of it is
  * continued; one only fetching over ssh is waited for, and frozen when the fetch ends or at the time bound. A group with a
  * suspension record that is not the halt's is left to its owner. The owner's `leave` rules leave a job running the same way,
- * and a `freeze` rule's process, outside every job, has its group frozen unless it holds a shell, a terminal or a lease front
- * end. If the halt is lifted part way, what this run stopped is continued. Throws when this command's ancestry or the table cannot be read.
+ * and a `freeze` rule's process has its group frozen unless `ruleRefusal` names something in it that must not be. If the halt is lifted part way, what this run stopped is continued. Throws when this command's ancestry or the table cannot be read.
  */
 export declare function freezeJobs(input: HaltJobsInput): Promise<FreezeReport>;
 /** Whether a resume has anything to continue. */
