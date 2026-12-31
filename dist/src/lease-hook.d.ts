@@ -55,7 +55,7 @@ export interface HookIo {
     /** Test seam: where heavy-queue lives (default `~/.local/share/heavy-queue/heavy-queue`). */
     heavyQueuePath?: string;
 }
-/** The `hook` subcommand's arguments after `hook`. Always returns 0 for live hook invocations; `--write-entry-script` propagates build errors. */
+/** The `hook` subcommand's arguments after `hook` (`--antigravity` selects that tool's input, answer and settings entry). Always returns 0 for live hook invocations; `--write-entry-script` propagates build errors. */
 export declare function runHook(args: string[], io: HookIo): Promise<number>;
 /** Default path for the generated thin shell entry script beside `cliLeasePath`. */
 export declare function defaultHookEntryPath(cliLeasePath?: string): string;
@@ -89,3 +89,19 @@ export interface HookEntry {
 export declare function settingsEntries(cliLeasePath?: string): {
     hooks: Record<"PreToolUse" | "PostToolUse" | "PostToolUseFailure", [HookEntry]>;
 };
+/** An Antigravity `hooks.json` file: named hooks, each with its events. */
+export type AntigravityEntries = Record<"heavy-queue", {
+    PreToolUse: [{
+        matcher: "run_command";
+        hooks: [{
+            type: "command";
+            command: string;
+            timeout: number;
+        }];
+    }];
+}>;
+/**
+ * The `~/.gemini/config/hooks.json` entry for the user to install. It exports the gate itself, since Antigravity's settings pass a hook no
+ * environment. The hook never waits for a slot, so the timeout only bounds a slow start; past it Antigravity runs the command.
+ */
+export declare function antigravityEntries(cliLeasePath?: string): AntigravityEntries;
