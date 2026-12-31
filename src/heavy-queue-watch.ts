@@ -74,7 +74,7 @@ export const oneLine = (text: string): string => text.replace(/[\x00-\x1f\x7f-\x
  * The program's name in a `ps command=` line: the text before the first argument (whitespace followed by `-` or `/`), then its last path piece.
  * A heuristic: a program path with spaces keeps them, and a bare argument that is not a flag or a path stays in the name.
  */
-function programName(command: string): string {
+export function programName(command: string): string {
   const program = command.trim().split(/\s+(?=[-/])/)[0] ?? "";
   return program.split("/").at(-1) || command;
 }
@@ -124,7 +124,7 @@ function headline(v: StatusView): string {
 function frameLines(v: StatusView): string[] {
   const out = ["", `RUNNING (${v.live.length})`];
   if (v.live.length === 0) out.push("  nothing running");
-  else out.push(...table([["PID", "AGE", "PRI", "STATE", "COMMAND"], ...v.live.map((h) => [String(h.pid), age(h.ageSec), h.priority ?? "normal", h.suspended ? "SUSPENDED" : "running", oneLine(h.command)])]));
+  else out.push(...table([["PID", "AGE", "PRI", "STATE", "COMMAND"], ...v.live.map((h) => [String(h.pid), age(h.ageSec), h.priority ?? "normal", h.frozen ? "FROZEN (halt)" : h.suspended ? "SUSPENDED" : "running", oneLine(h.command)])]));
   const waiting = v.waiting ?? [];
   out.push("", `WAITING (${waiting.length})`);
   if (waiting.length === 0) out.push("  nothing waiting");

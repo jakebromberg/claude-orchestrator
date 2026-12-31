@@ -127,8 +127,11 @@ export function removeSuspension(dir: string, pgid: number): boolean {
   return had;
 }
 
+/** The `by` of every record `heavy-queue halt` writes. */
+export const HALT_BY = "halt";
+
 /** Whether a halt wrote `record`. */
-export const isHaltRecord = (record: SuspensionRecord): boolean => record.by === "halt";
+export const isHaltRecord = (record: SuspensionRecord): boolean => record.by === HALT_BY;
 
 /** Whether the lease wrote `record` (`by: "lease"`) rather than an owner; the one place that tells the two apart. */
 export const isLeaseRecord = (record: SuspensionRecord): boolean => record.by === "lease";

@@ -387,7 +387,7 @@ describe("the owner's rules", () => {
     m.add({ pid: 300, ppid: 1, pgid: 300, uid: 0, command: "file-watch" }, { pid: 310, ppid: 1, pgid: 310, command: "file-watch --keep" });
     const report = await freezeWith({ freeze: [/file-watch/], leave: [/--keep/] });
     expect(m.signals).toEqual([]);
-    expect(report).toEqual({ frozen: [], left: [], unfrozen: [] });
+    expect(report).toEqual({ frozen: [], left: [], unfrozen: [], suspended: [] });
   });
 
   it("does not take a process inside a job for a rule's", async () => {
