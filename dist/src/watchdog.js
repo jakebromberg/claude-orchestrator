@@ -11,8 +11,8 @@ import { REFRESH_MS } from "./engine-registry.js";
 import { isWithinWindow } from "./file-lock.js";
 import { HALT_REMIND_MS, readHalt } from "./halt.js";
 import { appendOwnLine, isOwnDir, readLeaseRecord, readRecordDir, writeLeaseRecord } from "./lease-dir.js";
-import { ancestry, isClaudeCommand, isPid, isSimulatorCommand, parsePsTable, ps, PS_TABLE_ARGS, runsTool, simulatorUdid, XCODE_TOOLS } from "./ps.js";
-import { isLeaseRecord, readSuspensions } from "./suspensions.js";
+import { ancestry, descendants, isClaudeCommand, isPid, isSimulatorCommand, parsePsTable, ps, PS_TABLE_ARGS, runsTool, simulatorUdid, XCODE_TOOLS } from "./ps.js";
+import { isHaltRecord, isLeaseRecord, readSuspensions } from "./suspensions.js";
 const EX_USAGE = 64;
 const USAGE = "usage: claude-orchestrator-watchdog check | brief | print-plist | print-status-line";
 /** A stopped group with no suspension record is reported this long after it was first seen stopped. */
@@ -47,8 +47,9 @@ const deadEngine = (c) => c.engines
     .map((e) => ({ key: `dead:${e.runId}`, message: `engine ${e.runId} (pid ${e.pid}) died, its record is left in engines/`, once: true }));
 // A due reminder is reported while the recorded group is stopped throughout, whatever tree it is in (`c.stoppedSince`
 // holds only in-scope groups). A recorded group with no live members is a stale record, reported once and kept.
+// A halt's records are reported by the halt rules below, not one by one.
 const dueReminder = (c) => c.records
-    .filter((r) => Date.parse(r.remindAt) <= c.now)
+    .filter((r) => !isHaltRecord(r) && Date.parse(r.remindAt) <= c.now)
     .flatMap((r) => {
     const members = c.procs.filter((p) => p.pgid === r.pgid);
     if (members.length === 0)
@@ -75,8 +76,42 @@ const oldHalt = (c) => {
     const age = c.halt ? c.now - Date.parse(c.halt.at) : 0;
     return age >= HALT_REMIND_MS ? [{ key: `halt:${c.halt.at}:${Math.floor(age / HALT_REMIND_MS)}`, message: `heavy work has been halted ${minutes(age)}m (${c.halt.reason}); it stays halted until \`heavy-queue resume\`` }] : [];
 };
+// A record a halt left with no halt in force is a group nothing will continue by itself.
+const leftByHalt = (c) => {
+    const pgids = c.halt ? [] : c.records.filter(isHaltRecord).map((r) => r.pgid).sort((a, b) => a - b);
+    return pgids.length === 0 ? [] : [{ key: "halt-left", message: `a halt left suspension records with no halt in force (process group${pgids.length === 1 ? "" : "s"} ${pgids.join(", ")}); \`heavy-queue resume\` continues them` }];
+};
+/** The share of one core from which a process counts as using the CPU. */
+export const BUSY_CPU_PCT = 5;
+const BUSY_LISTED = 5;
+const BUILD_TOOLS = /^(swift-frontend|swift-build|swift-test|swiftc|xcodebuild|xctest|clang|clang\+\+|gcc|g\+\+|cc1|cc1plus|ld|tsc|vitest|jest|mocha|cargo|rustc|pytest|gradle)$/;
+const RUNTIMES = /^(node|bun|deno|[Pp]ython[\d.]*)$/;
+/** The compiler or test runner `command` is, by its program, or a script or module a runtime was given; `undefined` for anything else. */
+function buildTool(command) {
+    const [first = "", ...rest] = command.trim().split(/\s+/);
+    const name = (word) => (word.split("/").at(-1) ?? "").replace(/\.[cm]?js$/, "");
+    const program = name(first);
+    // A vitest worker's process title is `node (vitest 1)`.
+    const given = RUNTIMES.test(program) ? name((rest.find((w) => !w.startsWith("-")) ?? "").replace(/^\(/, "")) : "";
+    if (program === "go" && rest[0] === "test")
+        return "go test";
+    return [program, given].find((w) => BUILD_TOOLS.test(w));
+}
+// Reported, never signaled: the owner halted heavy work, and this work is not the queue's to stop.
+const busyWhileHalted = (c) => {
+    if (!c.halt)
+        return [];
+    const excused = new Set(descendants(c.procs, c.leftRoots).map((p) => p.pid));
+    const busy = c.procs.flatMap((p) => {
+        const pct = c.cpu.get(p.pid) ?? 0;
+        const tool = pct >= BUSY_CPU_PCT && !p.stat.startsWith("T") && !excused.has(p.pid) ? buildTool(p.command) : undefined;
+        return tool ? [`${tool} pid ${p.pid} (${Math.round(pct)}% CPU)`] : [];
+    });
+    const more = busy.length > BUSY_LISTED ? ` and ${busy.length - BUSY_LISTED} more` : "";
+    return busy.length === 0 ? [] : [{ key: `halt-busy:${c.halt.at}`, message: `running while heavy work is halted: ${busy.slice(0, BUSY_LISTED).join(", ")}${more}` }];
+};
 /** The rules, in report order. A rule reads the context and returns findings; the reporters never change. */
-export const RULES = [unrecordedStoppedGroup, dueReminder, oldLeaseSuspension, stalledEngine, silentEngine, deadEngine, idleSimulator, oldHalt];
+export const RULES = [unrecordedStoppedGroup, dueReminder, oldLeaseSuspension, stalledEngine, silentEngine, deadEngine, idleSimulator, oldHalt, leftByHalt, busyWhileHalted];
 /** The scan's bound, 60 s because `ps` can be slow at background priority. */
 export const SCAN_TIMEOUT_MS = 60_000;
 /** The default scan: one bounded `ps`. A throw skips the cycle. */
@@ -116,6 +151,35 @@ function readEngines(dir, now, procs) {
         const stallTimeout = Number.isFinite(r.stallTimeout) && r.stallTimeout >= 0 ? r.stallTimeout : 0;
         return [{ ...r, pgid: Number.isInteger(r.pgid) ? r.pgid : (row?.pgid ?? null), fresh, alive: row !== undefined && isSameProcess(row, r.startedAt, now), mtimeMs, stopped: row?.stat.startsWith("T") ?? false, stallTimeout, activityMs: fresh && stallTimeout > 0 ? activityOf(r.logDir, r.startedAt) : NaN }];
     });
+}
+/** The CPU share of each process, from `pid=,pcpu=` output. */
+function readCpu(text) {
+    return new Map(text.split("\n").flatMap((l) => {
+        const m = /^\s*(\d+)\s+(\d+(?:[.,]\d+)?)\s*$/.exec(l);
+        return m ? [[Number(m[1]), Number(m[2].replace(",", "."))]] : [];
+    }));
+}
+/** The root of each holder a halt froze nothing of: its child, or without one its own process. `holders/` is read directly, since this module does not import `lease.ts`. */
+function leftRootsOf(dir, records) {
+    const frozen = new Set(records.filter(isHaltRecord).map((r) => r.job));
+    const holders = join(dir, "holders");
+    try {
+        if (!isOwnDir(lstatSync(holders)))
+            return [];
+        return readdirSync(holders).filter((n) => n.endsWith(".json")).flatMap((n) => {
+            try {
+                const h = JSON.parse(readLeaseRecord(holders, n)?.text ?? "null");
+                const root = h?.childPid ?? h?.pid;
+                return h && !frozen.has(h.id) && isPid(root) ? [root] : [];
+            }
+            catch {
+                return [];
+            }
+        });
+    }
+    catch {
+        return [];
+    }
 }
 /** Groups whose every member is stopped (`stat` starts with `T`) and that contain or descend from a `claude` process, or belong to a live registered engine. */
 function stoppedGroups(procs, engines) {
@@ -190,7 +254,17 @@ export function check(d) {
     const idleSimulators = new Map([...idleSimulatorRss(procs)].map(([udid, rssBytes]) => [udid, { since: prev.idleSimulators[udid] ?? now, rssBytes }]));
     const records = readSuspensions(d.dir);
     const suspended = new Set(records.map((r) => r.pgid));
-    const found = RULES.flatMap((rule) => rule({ now, procs, engines, suspended, records, stoppedSince, idleSimulators, halt: readHalt(d.dir) }));
+    const halt = readHalt(d.dir);
+    let cpu = new Map();
+    try {
+        if (halt && d.cpu)
+            cpu = readCpu(d.cpu());
+    }
+    catch (err) {
+        appendLog(d.dir, now, `CPU scan skipped: ${describeBoundedFailure(err, SCAN_TIMEOUT_MS)}`);
+    }
+    const leftRoots = halt ? leftRootsOf(d.dir, records) : [];
+    const found = RULES.flatMap((rule) => rule({ now, procs, engines, suspended, records, stoppedSince, idleSimulators, halt, cpu, leftRoots }));
     const findings = found.filter((f) => !(f.once && prev.reported.includes(f.key)));
     const state = { stoppedSince: Object.fromEntries(stoppedSince), idleSimulators: Object.fromEntries([...idleSimulators].map(([udid, d]) => [udid, d.since])), reported: found.filter((f) => f.once).map((f) => f.key), findings };
     writeLeaseRecord(d.dir, "watchdog.json", JSON.stringify({ checkedAt: new Date(now).toISOString(), ...state }));

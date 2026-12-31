@@ -54,8 +54,14 @@ export interface Context {
     }>;
     /** The owner's halt of the heavy queue, when one is in force. */
     halt: Halt | undefined;
+    /** During a halt, the CPU share of each process (`pcpu`); empty otherwise. */
+    cpu: Map<number, number>;
+    /** During a halt, the processes under which a job was left running: those of every holder the halt froze nothing of. */
+    leftRoots: number[];
 }
 export type Rule = (c: Context) => Finding[];
+/** The share of one core from which a process counts as using the CPU. */
+export declare const BUSY_CPU_PCT = 5;
 /** The rules, in report order. A rule reads the context and returns findings; the reporters never change. */
 export declare const RULES: Rule[];
 /** The scan's bound, 60 s because `ps` can be slow at background priority. */
@@ -69,6 +75,8 @@ export interface WatchdogDeps {
     now: () => number;
     out: (line: string) => void;
     err: (line: string) => void;
+    /** `ps -axo pid=,pcpu=` output, read only during a halt; absent, compilers running then are not reported. */
+    cpu?: () => string;
     /** The volume reader behind `brief`'s disk-full line (default `statfsSync`). */
     statfs?: (dir: string) => {
         bavail: number;

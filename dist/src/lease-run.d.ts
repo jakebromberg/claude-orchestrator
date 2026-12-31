@@ -69,7 +69,12 @@ export interface LeaseCliDeps {
         pid: number;
     };
     /** The process side of `halt` and `resume`; absent, they only write and remove the halt record. */
-    processes?: Omit<HaltProcessDeps, "now" | "sleep">;
+    processes?: Omit<HaltProcessDeps, "now" | "sleep"> & {
+        /** `ps -axo pid=,time=,command=` output; absent, `halt` reports no load. */
+        cpu?: () => string;
+        /** `tmutil status` output (macOS); absent or failing, no backup is reported. */
+        tmutil?: () => string;
+    };
     /** What a suspendable, background run needs to suspend and resume itself; absent, it never does. */
     governor?: {
         /** Calls `fn` every `ms` until the returned function is called. */
@@ -84,6 +89,7 @@ type HolderView = {
     ageSec: number;
     override?: true;
     suspended?: true;
+    frozen?: true;
     priority?: "high";
 };
 /** What `status` prints: the heavy class's level, capacity, live holders, waiting tickets, weights and the memory the lease does not own, and the simulator slot's capacity, holders and waiting tickets. */

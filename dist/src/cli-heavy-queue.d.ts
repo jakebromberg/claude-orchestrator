@@ -25,15 +25,17 @@ export interface StatsArgs {
     sinceMs: number;
     json: boolean;
 }
-/** `halt --reason <why>` or `resume`. */
+/** `halt --reason <why> [--settle <seconds>] [--json]` or `resume`. */
 export type HaltArgs = {
     kind: "halt";
     reason: string;
+    settleSec?: number;
+    json?: true;
 } | {
     kind: "resume";
 };
 /**
- * Parses heavy-queue's arguments (`run [--label L] [--priority normal|high] [--no-suspend] (--shell C | -- argv...)`, `status`, `halt --reason R`, `resume`, `watch [--interval S]`); `undefined` is a usage error.
+ * Parses heavy-queue's arguments (`run [--label L] [--priority normal|high] [--no-suspend] (--shell C | -- argv...)`, `status`, `halt --reason R [--settle S] [--json]`, `resume`, `watch [--interval S]`); `undefined` is a usage error.
  * The options come in any order before the command, each at most once. `--priority normal` parses to the same result as no `--priority`.
  */
 export declare function parseHeavyQueueArgs(argv: string[]): LeaseArgs | WatchArgs | StatsArgs | HaltArgs | undefined;

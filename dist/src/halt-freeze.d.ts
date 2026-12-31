@@ -1,12 +1,11 @@
 import { tryLockOnce, type FileLock } from "./file-lock.js";
+import type { HaltRules } from "./halt-rules.js";
 import type { HolderInfo } from "./lease.js";
 /** How many scans a freeze makes at most while groups are still changing, and how long it goes on for, before it reports what is left. */
 export declare const FREEZE_MAX_PASSES = 20;
 export declare const FREEZE_MAX_MS = 30000;
 /** How far apart two readings of one process's start time may be. */
 export declare const START_TOLERANCE_MS = 2000;
-/** The `by` of every record a halt writes. */
-export declare const HALT_BY = "halt";
 /** The lock's file name in the lease directory. */
 export declare const HALT_LOCK = ".halt.lock";
 /** How long a lock whose owner is alive must go without a refresh to be taken over; a dead owner's is taken at once. */
@@ -44,6 +43,8 @@ export interface HaltJobsInput {
     holders: () => HolderInfo[];
     deps: HaltProcessDeps;
     notes?: HaltLockNotes;
+    /** The owner's rules; absent, none. Read by a freeze only. */
+    rules?: HaltRules;
     /** The halt lock the caller holds; a signal is not sent once it has been taken over. */
     lock?: FileLock;
 }
@@ -122,8 +123,9 @@ export declare function withHaltLock<T>(dir: string, deps: HaltLockDeps, fn: (lo
  * the process table afresh, then records and stops every group of each job's tree, parents first, until a pass finds nothing
  * left to stop or the bound is reached. A job `leftRunning` names is left running, and what was already frozen of it is
  * continued; one only fetching over ssh is waited for, and frozen when the fetch ends or at the time bound. A group with a
- * suspension record that is not the halt's is left to its owner. If the halt is lifted part way, what this run stopped is
- * continued. Throws when this command's ancestry or the table cannot be read.
+ * suspension record that is not the halt's is left to its owner. The owner's `leave` rules leave a job running the same way,
+ * and a `freeze` rule's process, outside every job, has its group frozen unless it holds a shell, a terminal or a lease front
+ * end. If the halt is lifted part way, what this run stopped is continued. Throws when this command's ancestry or the table cannot be read.
  */
 export declare function freezeJobs(input: HaltJobsInput): Promise<FreezeReport>;
 /** Whether a resume has anything to continue. */
