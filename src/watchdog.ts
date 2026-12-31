@@ -155,6 +155,8 @@ export interface WatchdogDeps {
   now: () => number;
   out: (line: string) => void;
   err: (line: string) => void;
+  /** `ps -axo pid=,pcpu=` output, read only during a halt; absent, compilers running then are not reported. */
+  cpu?: () => string;
   /** The volume reader behind `brief`'s disk-full line (default `statfsSync`). */
   statfs?: (dir: string) => { bavail: number; blocks: number };
 }
