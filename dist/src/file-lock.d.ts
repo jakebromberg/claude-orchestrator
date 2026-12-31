@@ -9,6 +9,8 @@ export interface TryLockOptions {
     now?: () => number;
 }
 export interface FileLock {
+    /** Whether the file still carries this lock's token; if so it is dated now, so it stays fresh. */
+    refresh(): boolean;
     /** Removes the lock file while it still carries this lock's token; otherwise does nothing. */
     release(): void;
 }

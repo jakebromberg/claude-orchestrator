@@ -40,6 +40,9 @@ export function parseSuspensionArgs(argv) {
         return { kind: "resume", raw, pgid };
     if (!flags["--by"] || !flags["--reason"])
         throw new Error("suspend needs --by and --reason");
+    // The values that say the lease or a halt wrote a record, which is then continued by them.
+    if (flags["--by"] === "lease" || flags["--by"] === "halt")
+        throw new Error(`--by ${flags["--by"]} is reserved; name who is suspending`);
     const remind = /^([1-9]\d*)([mh])$/.exec(flags["--remind"] ?? "2h");
     const remindMs = remind ? Number(remind[1]) * (remind[2] === "h" ? 3_600_000 : 60_000) : NaN;
     if (!(remindMs <= MAX_REMIND_MS))
@@ -97,6 +100,8 @@ export function removeSuspension(dir, pgid) {
     rmSync(file, { force: true });
     return had;
 }
+/** Whether a halt wrote `record`. */
+export const isHaltRecord = (record) => record.by === "halt";
 /** Whether the lease wrote `record` (`by: "lease"`) rather than an owner; the one place that tells the two apart. */
 export const isLeaseRecord = (record) => record.by === "lease";
 /**

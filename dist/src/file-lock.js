@@ -24,7 +24,7 @@
  *   because this one stalled there past `staleAfterMs`.
  */
 import { randomBytes } from "node:crypto";
-import { closeSync, lstatSync, openSync, rmSync, writeSync } from "node:fs";
+import { closeSync, lstatSync, openSync, rmSync, utimesSync, writeSync } from "node:fs";
 import { readOwnFile } from "./lease-dir.js";
 /**
  * One `O_EXCL` create; on `EEXIST`, reaps a stale lock and retries once. Returns
@@ -33,6 +33,17 @@ import { readOwnFile } from "./lease-dir.js";
 export function tryLockOnce(lockFile, { staleAfterMs, now = Date.now }) {
     const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
     const lock = {
+        refresh() {
+            try {
+                if (readOwnFile(lockFile)?.text !== token)
+                    return false;
+                utimesSync(lockFile, now() / 1000, now() / 1000);
+                return true;
+            }
+            catch {
+                return false;
+            }
+        },
         release() {
             try {
                 // Through the lease directory's read rule, so a lock file replaced by a FIFO or symlink is never waited on or followed.

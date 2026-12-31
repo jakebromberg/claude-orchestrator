@@ -56,6 +56,8 @@ export declare function ancestry<R extends Pick<ProcRow, "pid" | "ppid">>(rows: 
 };
 /** `ps` arguments for the table a halt reads: `PS_TABLE_ARGS`'s columns with the absolute start time in place of the elapsed time and memory. */
 export declare const PS_START_ARGS: string[];
+/** `PS_START_ARGS` without the command column, for a reader that needs only identities. */
+export declare const PS_IDENT_ARGS: string[];
 /** The environment `PS_START_ARGS` must run under: `lstart` is written in the locale's language and the local zone otherwise. */
 export declare const PS_START_ENV: {
     LC_ALL: string;
@@ -76,3 +78,10 @@ export interface StartRow {
 export declare function parseStartTable(text: string): StartRow[];
 /** The rows of `roots` and of everything descended from them through `rows`, parents before children, each once. */
 export declare function descendants<R extends Pick<ProcRow, "pid" | "ppid">>(rows: R[], roots: Iterable<number>): R[];
+/**
+ * A process's start from `/proc/<pid>/stat`, in ms since boot, which no clock change shifts (Linux's `lstart` is derived
+ * from the boot time, which does); `undefined` without one. The field counts clock ticks, 100 to the second in userspace.
+ */
+export declare function procStart(pid: number, read?: (path: string) => string): number | undefined;
+/** The start of `pid` as a halt compares it (`procStart` on Linux, `lstart` elsewhere), or `undefined` when it cannot be read. */
+export declare function processStart(pid: number): number | undefined;

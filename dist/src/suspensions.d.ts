@@ -52,6 +52,8 @@ export declare function writeSuspension(dir: string, record: SuspensionRecord): 
 export declare function replaceSuspension(dir: string, record: SuspensionRecord): void;
 /** Removes the record of `pgid`; returns whether one existed. */
 export declare function removeSuspension(dir: string, pgid: number): boolean;
+/** Whether a halt wrote `record`. */
+export declare const isHaltRecord: (record: SuspensionRecord) => boolean;
 /** Whether the lease wrote `record` (`by: "lease"`) rather than an owner; the one place that tells the two apart. */
 export declare const isLeaseRecord: (record: SuspensionRecord) => boolean;
 /**

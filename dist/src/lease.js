@@ -26,7 +26,7 @@ import { BlockedTracker, describeBlock, describeJoin } from "./lease-blocked.js"
 import { leaseEventSink } from "./lease-events.js";
 import { DEFAULT_RESERVE_PCT, DEFAULT_SESSION_SLOTS, DEFAULT_UNMATCHED_GB, freeBytes, leaseDirectory, pressurePolicyFromEnv, reservePctFromEnv, sessionSlotsFromEnv, unmatchedBytesFromEnv, usableBytes, } from "./memory-pressure.js";
 import { describeBoundedFailure } from "./bounded-failure.js";
-import { isPid, pidAlive, PS_TIMEOUT_MS, psField, signalGroup } from "./ps.js";
+import { isPid, pidAlive, PS_TIMEOUT_MS, psField, signalGroup, processStart } from "./ps.js";
 import { isLeaseRecord, leaseSuspension, readSuspensions, removeLeaseSuspension, removeSuspension, suspensionOf, writeSuspension } from "./suspensions.js";
 export { ensureOwnSubdir, isOwnDir, isPid, pidAlive };
 const MUTEX_STALE_MS = 10_000;
@@ -181,7 +181,7 @@ function parseHolder(text) {
     try {
         const { priority, label, ...rec } = JSON.parse(text) ?? {};
         // A `priority` that is not the string "high" reads as absent, as on a ticket; a `label` that is neither a string nor null reads as absent, which is how an older build's record reads.
-        return isPid(rec?.pid) && (rec.childPid === undefined || isPid(rec.childPid)) && typeof rec.startedAt === "number" && (rec.expiresAt === undefined || Number.isFinite(rec.expiresAt)) ? { ...rec, weight: positive(rec.weight), resumedAt: positive(rec.resumedAt), claimedAt: positive(rec.claimedAt), ...(priority === "high" && { priority }), ...((typeof label === "string" || label === null) && { label }), parent: typeof rec.parent === "string" ? rec.parent : undefined } : null;
+        return isPid(rec?.pid) && (rec.childPid === undefined || isPid(rec.childPid)) && typeof rec.startedAt === "number" && (rec.expiresAt === undefined || Number.isFinite(rec.expiresAt)) ? { ...rec, weight: positive(rec.weight), resumedAt: positive(rec.resumedAt), claimedAt: positive(rec.claimedAt), childStart: positive(rec.childStart), ...(priority === "high" && { priority }), ...((typeof label === "string" || label === null) && { label }), parent: typeof rec.parent === "string" ? rec.parent : undefined } : null;
     }
     catch {
         return null;
@@ -662,8 +662,10 @@ function createHolder(opts, cls, meta, command, admission, holderId, parent) {
             if (released || !isPid(pid))
                 return;
             rec.childPid = pid;
-            if (pgid !== undefined && isPid(pgid))
+            if (pgid !== undefined && isPid(pgid)) {
                 rec.pgid = pgid;
+                rec.childStart = positive(opts.processStart?.(pid));
+            }
             try {
                 // Only a file still there is replaced; a reap between this check and the rename is not detected.
                 if (unlessGone(() => statSync(file)))
@@ -1352,6 +1354,7 @@ export function defaultLeaseOptions(env = process.env, overrides = {}) {
         inheritedHolderId: env.CO_LEASE_HOLDER || undefined,
         cpuTimes: osCpuTicks,
         processCommand: (pgid) => psField(pgid, "command", { timeoutMs: PROCESS_COMMAND_TIMEOUT_MS }),
+        processStart,
         onEvent: leaseEventSink(dir, { warn }),
         warn,
     });
