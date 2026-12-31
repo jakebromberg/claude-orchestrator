@@ -14,7 +14,7 @@ import { perIssueSpawnArgs } from "./model-effort.js";
 import { shellQuote } from "./shell-quote.js";
 import { claudeExecOptions } from "./claude-env.js";
 import { acquireLease, defaultWarn, type LeaseHandle, type LeaseOptions, type LeaseRefusal } from "./lease.js";
-import { formatPostCheckStop, refusalStopReason, throttledProgress } from "./lease-messages.js";
+import { formatHalted, formatPostCheckStop, refusalStopReason, throttledProgress } from "./lease-messages.js";
 import { weightForCommands } from "./lease-weights.js";
 import { SYNC_CALL_TIMEOUT_MS, describeBoundedFailure } from "./sync-budget.js";
 import { stopAtCritical } from "./memory-pressure.js";
@@ -195,7 +195,7 @@ function acquireCheckLease(
     { command: commands[0] ?? "", label: `post-check ${issue.ref}`, jobLabel: `post-check: ${issue.ref}`, cwd, ...(weight > 0 && { weight }) },
     {
       onWait: throttledProgress((s) => (lease.warn ?? defaultWarn)(
-        `Issue #${issue.number} post-check waiting for a lease slot (${s.level}, ${s.live.length}/${s.capacity} slots held)`,
+        `Issue #${issue.number} post-check waiting for a lease slot (${s.halted ? `${formatHalted(s.halted.reason)}; ` : ""}${s.level}, ${s.live.length}/${s.capacity} slots held)`,
       )),
       stopWhen: (s) => stopAtCritical(s.level, s.live.length + runningSessions()),
     },

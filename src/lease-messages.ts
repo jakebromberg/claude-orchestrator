@@ -33,8 +33,8 @@ export function formatAdmitted(a: LeaseHandle["admission"]): string {
   return `lease: admitted after ${seconds(a.waitedMs)}s (pressure=${a.level}, ${a.live}/${a.capacity} live${weightsText(a.weights)}${simulator})`;
 }
 
-/** The words every surface uses for a halt. The reason is the owner's text, kept to one line. */
-export const formatHalted = (reason: string): string => `the owner halted heavy work (${reason.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ")})`;
+/** The words every surface uses for a halt; `reason` is a record's, already one printable line (`halt.ts`). */
+export const formatHalted = (reason: string): string => `the owner halted heavy work (${reason})`;
 
 /**
  * The no-slot line; the hook denies with it as the reason. A refusal from the simulator slot (`slot: "simulator"`) names it and counts
