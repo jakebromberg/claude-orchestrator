@@ -17,7 +17,7 @@ import { StatsCache, summarizeQueue, type QueueSummary } from "./lease-stats.js"
 import { weightFor } from "./lease-weights.js";
 import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT_MS, resumeOldest, SUSPEND_MIN_RUN_MS, suspendNewest, type HolderInfo, type LeaseOptions, type LeasePriority, type LeaseStatus } from "./lease.js";
 import { formatAdmitted, formatHalted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
-import { ps, PS_START_ENV, psAncestors, runsTool, signalGroup, XCODE_TOOLS } from "./ps.js";
+import { ps, PS_START_ENV, psAncestors, runsTool, signalGroup, XCODE_TOOLS, procStart } from "./ps.js";
 import { sampleUnowned, type UnownedMemory } from "./unowned-memory.js";
 import { removeLeaseSuspension } from "./suspensions.js";
 
@@ -402,6 +402,7 @@ export function cliLeaseDeps(err: (line: string) => void, base: { env?: NodeJS.P
       kill: (pid, signal) => void process.kill(pid, signal),
       pid: process.pid,
       uid: process.getuid?.(),
+      ...(process.platform === "linux" && { stableStart: procStart }),
     },
     governor: { every: (fn, ms) => { const t = setInterval(fn, ms); t.unref(); return () => clearInterval(t); } },
     spawn: (file, fileArgs, opts) => spawn(file, fileArgs, { stdio: "inherit", env: opts.env, detached: opts.detached }),

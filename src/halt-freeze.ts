@@ -1,36 +1,38 @@
 /**
  * What `heavy-queue halt` freezes and `heavy-queue resume` continues: the process groups of the running heavy-queue jobs and of
  * all their descendants. Every frozen group has a suspension record (`by: "halt"`) written before its signal, carrying the
- * members' pids and start times, so a reused pid is never signaled. `ps`, signals, sleep and the clock are injected.
+ * members' pids and start times. A group is signaled only while a process with a recorded pid and start time is in it,
+ * read again right before the signal; a job's child is used only while its start time matches the one on its holder.
+ * One lock serializes a freeze pass, a resume and the writing of the halt. `ps`, signals, sleep and the clock are injected.
  * No load-time side effects.
  */
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { tryLockOnce, type FileLock } from "./file-lock.js";
 import { readHalt, type Halt } from "./halt.js";
+import { leftRunning } from "./left-running.js";
 import type { HolderInfo } from "./lease.js";
-import { ancestry, descendants, parseStartTable, PS_START_ARGS, runsTool, signalGroup, XCODE_TOOLS, type StartRow } from "./ps.js";
-import { readSuspensions, removeSuspension, replaceSuspension, suspensionOf, writeSuspension, type SuspensionRecord } from "./suspensions.js";
+import { ancestry, descendants, parseStartTable, PS_IDENT_ARGS, PS_START_ARGS, signalGroup, type StartRow } from "./ps.js";
+import { isHaltRecord, readSuspensions, removeSuspension, replaceSuspension, suspensionOf, writeSuspension, type SuspensionRecord } from "./suspensions.js";
 
-/** How many scans a freeze makes at most, and how long it goes on for, before it reports what is left. */
+/** How many scans a freeze makes at most while groups are still changing, and how long it goes on for, before it reports what is left. */
 export const FREEZE_MAX_PASSES = 20;
 export const FREEZE_MAX_MS = 30_000;
 /** How far apart two readings of one process's start time may be. */
 export const START_TOLERANCE_MS = 2_000;
 /** The `by` of every record a halt writes. */
 export const HALT_BY = "halt";
-const PASS_PAUSE_MS = 100;
 /** The lock's file name in the lease directory, and how old an abandoned one must be to be taken over. */
 export const HALT_LOCK = ".halt.lock";
 export const HALT_LOCK_STALE_MS = 5_000;
-
-/** Runs `fn` while holding the halt lock. */
-export async function withHaltLock<T>(_dir: string, _deps: Pick<HaltProcessDeps, "sleep" | "now">, fn: () => T): Promise<T> {
-  return fn();
-}
+/** How long a halt or a resume waits for another one before it gives up. */
+const HALT_LOCK_WAIT_MS = 30_000;
+const HALT_LOCK_RETRY_MS = 100;
+const PASS_PAUSE_MS = 100;
+/** The pause while a job's fetch is waited for. */
+const FETCH_PAUSE_MS = 500;
 const HALT_REMIND_AFTER_MS = 2 * 3_600_000;
 const MAX_ANCESTRY = 64;
-/** A job running one of these anywhere in its tree is left running: part of its work runs in a service outside the tree, so it cannot be frozen cleanly. */
-const SERVICE_TOOLS = [...XCODE_TOOLS, "docker", "podman"];
-/** `ssh` is left running too: a frozen client can lose its connection. */
-const LEFT_TOOLS = [...SERVICE_TOOLS, "ssh"];
 
 /** The process side of a freeze or a resume, all of it injected. */
 export interface HaltProcessDeps {
@@ -54,24 +56,29 @@ export interface HaltJobsInput {
   /** The live heavy holders, read afresh on each pass. */
   holders: () => HolderInfo[];
   deps: HaltProcessDeps;
+  /** The halt lock the caller holds; a signal is not sent once it has been taken over. */
+  lock?: FileLock;
 }
 
+/** Every live holder is in exactly one of `frozen`, `left`, `unfrozen` and `suspended`, by its label. */
 export interface FreezeReport {
-  /** Jobs with at least one group frozen by the halt. */
-  frozen: { label: string; job: string; ageSec: number; groups: number }[];
+  /** Jobs with at least one group frozen by the halt, and every group that should be. */
+  frozen: { label: string; job?: string; ageSec: number; groups: number }[];
   /** Jobs left running. `cancel` marks one whose work also runs in a service outside its tree. */
   left: { label: string; ageSec: number; pid: number; why: string; cancel: boolean }[];
   /** Groups that should have been frozen and were not. */
   unfrozen: { label: string; pgid: number; why: string }[];
   /** Groups already stopped under a record that is not the halt's. */
   suspended: { label: string; pgid: number; by: string }[];
+  /** The halt was lifted while this ran; what it had stopped was continued. */
+  lifted?: true;
 }
 
 export interface ResumeReport {
   continued: { label: string; groups: number; frozenSec: number }[];
   /** Jobs whose recorded processes no longer exist. */
   gone: { label: string; groups: number }[];
-  /** Groups that could not be continued; their records are kept. */
+  /** Groups that could not be continued; their records are kept and the halt stays. */
   failed: { label: string; pgid: number; why: string }[];
   /** Stopped groups without a record, under a continued job, that were continued too. */
   strays: number[];
@@ -80,120 +87,281 @@ export interface ResumeReport {
 }
 
 type Member = { pid: number; start: number };
+/** A scanned row with `start`, the value identities are compared by. */
+type Row = StartRow & { start: number };
 
 const sameStart = (a: number, b: number): boolean => Math.abs(a - b) <= START_TOLERANCE_MS;
+const isZombie = (r: Row): boolean => r.stat.startsWith("Z");
+const isStopped = (r: Row): boolean => r.stat.startsWith("T");
 /** Neither stopped nor a zombie, so a `SIGSTOP` has something left to do. */
-const isRunning = (r: StartRow): boolean => !/^[TZ]/.test(r.stat);
-const isHaltRecord = (r: SuspensionRecord): boolean => r.by === HALT_BY;
-/** The recorded members that still exist: the same pid started at the same time. */
-function identified(record: SuspensionRecord, table: StartRow[]): StartRow[] {
-  const byPid = new Map(table.map((r) => [r.pid, r]));
-  return (record.members ?? []).flatMap((m) => {
-    const row = byPid.get(m.pid);
-    return row && sameStart(row.startMs, m.start) ? [row] : [];
+const isRunning = (r: Row): boolean => !isStopped(r) && !isZombie(r);
+
+const scanTable = (deps: HaltProcessDeps, args: string[]): Row[] => parseStartTable(deps.ps(args)).map((r) => ({ ...r, start: deps.stableStart ? (deps.stableStart(r.pid) ?? NaN) : r.startMs }));
+
+/** The row of one process, or `undefined` when it cannot be had. */
+function lookUp(deps: HaltProcessDeps, pid: number): Row | undefined {
+  try {
+    return scanTable(deps, ["-o", PS_IDENT_ARGS.at(-1)!, "-p", String(pid)]).find((r) => r.pid === pid);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Whether one of `members`, the leader first, is still the same process in group `pgid`: read right before a signal, so a pid reused since the scan is not signaled. */
+function stillIn(deps: HaltProcessDeps, pgid: number, members: Member[]): boolean {
+  return [...members].sort((a, b) => Number(b.pid === pgid) - Number(a.pid === pgid)).some((m) => {
+    const row = lookUp(deps, m.pid);
+    return row !== undefined && row.pgid === pgid && !isZombie(row) && sameStart(row.start, m.start);
   });
 }
 
-const scanTable = (deps: HaltProcessDeps): StartRow[] => parseStartTable(deps.ps(PS_START_ARGS));
+/** The recorded members that still exist: the same pid started at the same time. A zombie does not count. */
+function identified(record: SuspensionRecord, table: Row[]): Row[] {
+  const byPid = new Map(table.map((r) => [r.pid, r]));
+  return (record.members ?? []).flatMap((m) => {
+    const row = byPid.get(m.pid);
+    return row && !isZombie(row) && sameStart(row.start, m.start) ? [row] : [];
+  });
+}
 
 /** The groups of this process and every ancestor. Fails closed, as `suspend` does: an ancestry the scan cannot complete guards nothing. */
-function ownGroups(table: StartRow[], deps: HaltProcessDeps): Set<number> {
+function ownGroups(table: Row[], deps: HaltProcessDeps): Set<number> {
   const { chain, complete } = ancestry(table, deps.pid, MAX_ANCESTRY);
   if (!complete) throw new Error(`cannot read this command's whole ancestry (stopped at pid ${chain.at(-1)?.ppid ?? deps.pid}); signaling nothing`);
   return new Set(chain.map((r) => r.pgid));
 }
 
+/**
+ * The job's child when it can be shown to be the process its holder recorded: it started when the holder says, or, for a
+ * holder written without that time, the live front end is its parent. `why` says why a process at its pid is not used.
+ */
+function childOf(job: HolderInfo, byPid: Map<number, Row>): { child?: Row; why?: string } {
+  const row = job.childPid === undefined ? undefined : byPid.get(job.childPid);
+  if (!row || isZombie(row)) return {};
+  if (job.childStart !== undefined) return sameStart(row.start, job.childStart) ? { child: row } : { why: "its recorded child pid now belongs to another process" };
+  const front = byPid.get(job.pid);
+  return front && !isZombie(front) && row.ppid === job.pid ? { child: row } : { why: "its child cannot be verified: the holder has no start time and the front end is not its parent" };
+}
+
 /** Why `members`, a whole process group, must not be signaled, or `undefined`. */
-function refusal(pgid: number, members: StartRow[], own: Set<number>, frontEnd: number, uid: number | undefined): string | undefined {
+function refusal(pgid: number, members: Row[], own: Set<number>, frontEnd: number | undefined, uid: number | undefined): string | undefined {
   if (own.has(pgid)) return "it is this command's own group or an ancestor's";
   if (uid !== undefined && members.some((m) => m.uid !== uid)) return "it has a member owned by another user";
   return members.some((m) => m.pid === frontEnd) ? "it holds the job's front end" : undefined;
 }
 
+/**
+ * Takes the lock that serializes halt and resume, waiting while another run holds it. A holder that died is taken over
+ * after `HALT_LOCK_STALE_MS`. Throws when the lock cannot be made, or stays held.
+ */
+export async function acquireHaltLock(dir: string, { sleep, now }: Pick<HaltProcessDeps, "sleep" | "now">): Promise<FileLock> {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const deadline = now() + HALT_LOCK_WAIT_MS;
+  for (;;) {
+    const lock = tryLockOnce(join(dir, HALT_LOCK), { staleAfterMs: HALT_LOCK_STALE_MS });
+    if (lock) return lock;
+    if (now() >= deadline) throw new Error("another halt or resume is still running");
+    await sleep(HALT_LOCK_RETRY_MS);
+  }
+}
+
+/** Runs `fn` while holding the halt lock. */
+export async function withHaltLock<T>(dir: string, deps: Pick<HaltProcessDeps, "sleep" | "now">, fn: (lock: FileLock) => T): Promise<T> {
+  const lock = await acquireHaltLock(dir, deps);
+  try {
+    return fn(lock);
+  } finally {
+    lock.release();
+  }
+}
+
+interface Released {
+  continued: SuspensionRecord[];
+  gone: SuspensionRecord[];
+  unverified: SuspensionRecord[];
+  failed: ResumeReport["failed"];
+  strays: number[];
+}
+
+const labelOf = (record: SuspensionRecord): string => record.label ?? `process group ${record.pgid}`;
+
+/**
+ * Continues the groups of `records`, children before parents, then any stopped group with no record under them or under a
+ * verified job child, which a `SIGSTOP` can leave behind when a child changes group. A record is removed only after that
+ * second walk, so a run that cannot finish it is finished by the next one. A group with stopped members none of which
+ * matches its record is not signaled and keeps it. Throws when the process table cannot be read at the start.
+ */
+function release({ dir, holders, deps, lock }: HaltJobsInput, records: SuspensionRecord[]): Released {
+  const out: Released = { continued: [], gone: [], unverified: [], failed: [], strays: [] };
+  if (records.length === 0) return out;
+  const table = scanTable(deps, PS_IDENT_ARGS);
+  const depthOf = (rows: Row[]): number => Math.max(0, ...rows.map((m) => ancestry(table, m.pid, MAX_ANCESTRY).chain.length));
+  const done: SuspensionRecord[] = [];
+  const roots: number[] = [];
+  const send = (pgid: number, members: Member[]): boolean => {
+    if (lock && !lock.refresh()) throw new Error("another halt or resume took over");
+    if (!stillIn(deps, pgid, members)) throw new Error("it changed while it was being continued; run resume again");
+    return signalGroup(pgid, "SIGCONT", deps.kill);
+  };
+  for (const { record, found } of records.map((record) => ({ record, found: identified(record, table) })).sort((a, b) => depthOf(b.found) - depthOf(a.found))) {
+    try {
+      let alive = found.length > 0;
+      // A recorded process since moved to another group is left to the walk below, which starts at it.
+      if (found.some((r) => r.pgid === record.pgid)) alive = send(record.pgid, record.members!);
+      else if (table.some((r) => r.pgid === record.pgid && isStopped(r))) {
+        out.unverified.push(record);
+        continue;
+      }
+      done.push(record);
+      roots.push(...found.map((r) => r.pid));
+      (alive ? out.continued : out.gone).push(record);
+    } catch (err) {
+      out.failed.push({ label: labelOf(record), pgid: record.pgid, why: (err as Error).message });
+    }
+  }
+  let walked = true;
+  try {
+    const after = scanTable(deps, PS_IDENT_ARGS);
+    const own = ownGroups(after, deps);
+    const byPid = new Map(after.map((r) => [r.pid, r]));
+    const released = new Set(records.map((r) => r.job));
+    for (const job of holders()) {
+      const { child } = released.has(job.id) ? childOf(job, byPid) : {};
+      if (child) roots.push(child.pid);
+    }
+    const stopped = descendants(after, roots).filter((r) => r.pgid > 1 && isStopped(r) && !own.has(r.pgid) && (deps.uid === undefined || r.uid === deps.uid));
+    // `descendants` lists parents first, so the reverse continues children first.
+    for (const r of stopped.reverse()) {
+      if (out.strays.includes(r.pgid)) continue;
+      try {
+        if (suspensionOf(dir, r.pgid) === undefined && send(r.pgid, [r])) out.strays.push(r.pgid);
+      } catch (err) {
+        walked = false;
+        out.failed.push({ label: `process group ${r.pgid}`, pgid: r.pgid, why: (err as Error).message });
+      }
+    }
+  } catch (err) {
+    walked = false;
+    for (const record of done) out.failed.push({ label: labelOf(record), pgid: record.pgid, why: `continued, but could not look for what it left stopped: ${(err as Error).message}` });
+  }
+  if (walked) for (const record of done) removeSuspension(dir, record.pgid);
+  return out;
+}
+
 interface Group {
-  dir: string;
-  deps: HaltProcessDeps;
+  input: HaltJobsInput;
   halt: Halt;
-  table: StartRow[];
+  table: Row[];
   pgid: number;
-  members: StartRow[];
-  job: HolderInfo;
+  members: Row[];
+  job: string;
+  label: string;
 }
 
 /**
- * Records and stops one group, leaving alone a group with a record that is not the halt's. The record is written before the signal and
- * lists every live member. True when a signal was sent; throws when the signal is refused, keeping the record only if a member is already stopped.
+ * Records and stops one group. The record is written before the signal and lists every live member. `"sent"` when a signal
+ * was sent; `"changed"` when the group, the halt or the lock changed since the scan, so nothing was; `"done"` when there is
+ * nothing to do. Throws when the signal is refused, keeping the record only if a member is already stopped.
  */
-function freezeGroup({ dir, deps, halt, table, pgid, members, job }: Group): boolean {
+function freezeGroup({ input: { dir, deps, lock }, halt, table, pgid, members, job, label }: Group): "sent" | "changed" | "done" {
   const held = suspensionOf(dir, pgid);
-  if (held && !isHaltRecord(held)) return false;
-  const live = members.filter((m) => !m.stat.startsWith("Z"));
-  const list: Member[] = live.map((m) => ({ pid: m.pid, start: m.startMs }));
+  const live = members.filter((m) => !isZombie(m));
+  const list: Member[] = live.map((m) => ({ pid: m.pid, start: m.start }));
   // A halt record none of whose members is left belongs to an earlier group that had this id.
   const ours = held !== undefined && identified(held, table).length > 0;
   const at = deps.now();
   const record: SuspensionRecord = {
     ...(ours ? held : { pgid, by: HALT_BY, reason: halt.reason, at: new Date(at).toISOString(), remindAt: new Date(at + HALT_REMIND_AFTER_MS).toISOString(), leader: members.find((m) => m.pid === pgid)?.command ?? null }),
-    job: job.id,
-    label: job.command,
+    job,
+    label,
     members: list,
   };
   if (ours && !live.some(isRunning)) {
     if (JSON.stringify(held.members) !== JSON.stringify(list)) replaceSuspension(dir, record);
-    return false;
+    return "done";
   }
   // Exclusive for a group with no record, so one another writer made since the read is never replaced.
   if (held) replaceSuspension(dir, record);
   else writeSuspension(dir, record);
+  const drop = (): void => {
+    if (!members.some(isStopped)) removeSuspension(dir, pgid);
+  };
   try {
-    if (signalGroup(pgid, "SIGSTOP", deps.kill)) return true;
+    if (readHalt(dir) && (!lock || lock.refresh()) && stillIn(deps, pgid, list) && signalGroup(pgid, "SIGSTOP", deps.kill)) return "sent";
   } catch (err) {
-    if (!members.some((m) => m.stat.startsWith("T"))) removeSuspension(dir, pgid);
+    drop();
     throw err;
   }
-  removeSuspension(dir, pgid);
-  return false;
+  drop();
+  return "changed";
 }
 
-/** Continues the group of one halt record and removes it: false when no recorded process is left. Throws, keeping the record, when the signal is refused. */
-function continueRecord(dir: string, deps: HaltProcessDeps, record: SuspensionRecord, table: StartRow[]): boolean {
-  const found = identified(record, table);
-  let alive = found.length > 0;
-  // A recorded process since moved to another group is left to the walk for stopped groups without a record, which starts at it.
-  if (found.some((r) => r.pgid === record.pgid)) alive = signalGroup(record.pgid, "SIGCONT", deps.kill);
-  removeSuspension(dir, record.pgid);
-  return alive;
+/** One job as a pass sees it. */
+interface Seen {
+  job: HolderInfo;
+  tree: Row[];
+  groups: number[];
+  why?: string;
 }
 
 /**
- * Freezes every running heavy-queue job while the halt record stands. Each pass reads the holders and the process table afresh, then
- * records and stops every group of each job's tree, parents first, until a pass finds nothing left to stop or the bound is reached.
- * A job that runs one of `LEFT_TOOLS` anywhere in its tree is left running, and what was already frozen of it is continued. A group
- * with a suspension record that is not the halt's is left to its owner. Throws when this command's ancestry or the table cannot be read.
+ * Freezes every running heavy-queue job while the halt record stands. Each pass takes the halt lock, reads the holders and
+ * the process table afresh, then records and stops every group of each job's tree, parents first, until a pass finds nothing
+ * left to stop or the bound is reached. A job `leftRunning` names is left running, and what was already frozen of it is
+ * continued; one only fetching over ssh is waited for, and frozen when the fetch ends or at the time bound. A group with a
+ * suspension record that is not the halt's is left to its owner. If the halt is lifted part way, what this run stopped is
+ * continued. Throws when this command's ancestry or the table cannot be read.
  */
-export async function freezeJobs({ dir, holders, deps }: HaltJobsInput): Promise<FreezeReport> {
+export async function freezeJobs(input: HaltJobsInput): Promise<FreezeReport> {
+  const { dir, holders, deps } = input;
   const left = new Map<string, FreezeReport["left"][number]>();
-  const unfrozen = new Map<number, FreezeReport["unfrozen"][number]>();
+  const unfrozen = new Map<string, FreezeReport["unfrozen"][number]>();
+  const suspended = new Map<string, FreezeReport["suspended"][number]>();
   const failedOnce = new Set<number>();
+  /** The groups this run signaled. */
+  const mine = new Set<number>();
   // Every process seen in each job's tree, so one whose parent has exited since is still followed.
   const seen = new Map<string, Map<number, number>>();
-  let jobs: HolderInfo[] = [];
-  let table: StartRow[] = [];
-  const leave = (job: HolderInfo, why: string, cancel = false): void => void left.set(job.id, { label: job.command, ageSec: job.ageSec, pid: job.pid, why, cancel });
+  let jobs: Seen[] = [];
+  let table: Row[] = [];
+  let lifted = false;
   const deadline = deps.now() + FREEZE_MAX_MS;
-  for (let pass = 1; ; pass++) {
+  const leave = (job: HolderInfo, why: string, cancel = false): void => void left.set(job.id, { label: job.command, ageSec: job.ageSec, pid: job.pid, why, cancel });
+  const miss = (job: HolderInfo, pgid: number, why: string): void => void unfrozen.set(`${job.id}:${pgid}`, { label: job.command, pgid, why });
+
+  const liftedNow = (held: HaltJobsInput): void => {
+    lifted = true;
+    release(held, readSuspensions(dir).filter((r) => isHaltRecord(r) && mine.has(r.pgid)));
+  };
+
+  /** One pass under the lock: whether another is needed, and whether a fetch is being waited for. */
+  const pass = (lock: FileLock, force: boolean): { again: boolean; waiting: boolean } => {
+    const held = { ...input, lock };
+    const stopHere = { again: false, waiting: false };
     const halt = readHalt(dir);
-    if (!halt) break;
-    jobs = holders();
-    if (jobs.length === 0) break;
-    table = scanTable(deps);
+    if (!halt) {
+      liftedNow(held);
+      return stopHere;
+    }
+    const live = holders();
+    jobs = [];
+    left.clear();
+    unfrozen.clear();
+    suspended.clear();
+    if (live.length === 0) return stopHere;
+    table = scanTable(deps, PS_START_ARGS);
     const own = ownGroups(table, deps);
-    const inGroup = new Map<number, StartRow[]>();
+    const byPid = new Map(table.map((r) => [r.pid, r]));
+    const inGroup = new Map<number, Row[]>();
     for (const r of table) inGroup.set(r.pgid, [...(inGroup.get(r.pgid) ?? []), r]);
     let again = false;
-    unfrozen.clear();
-    left.clear();
-    for (const job of jobs) {
+    let waiting = false;
+    /** The groups of jobs not to be frozen in this pass, so that a holder nested in one does not freeze them. */
+    const spared = new Set<number>();
+    const rolledBack: Seen[] = [];
+    for (const job of live) {
+      const entry: Seen = { job, tree: [], groups: [] };
+      jobs.push(entry);
       if (job.expiresAt !== undefined) {
         leave(job, "hook command");
         continue;
@@ -206,56 +374,106 @@ export async function freezeJobs({ dir, holders, deps }: HaltJobsInput): Promise
       }
       const known = seen.get(job.id) ?? new Map<number, number>();
       seen.set(job.id, known);
-      const byPid = new Map(table.map((r) => [r.pid, r]));
-      const stillThere = [...known].flatMap(([pid, start]) => (byPid.has(pid) && sameStart(byPid.get(pid)!.startMs, start) ? [pid] : []));
-      const tree = descendants(table, [...(job.childPid === undefined ? [] : [job.childPid]), ...(inGroup.get(job.pgid) ?? []).map((r) => r.pid), ...stillThere]);
-      for (const r of tree) known.set(r.pid, r.startMs);
-      const tool = LEFT_TOOLS.find((t) => tree.some((r) => runsTool(r.command, [t])));
+      const { child, why } = childOf(job, byPid);
+      const stillThere = [...known].flatMap(([pid, start]) => (byPid.has(pid) && sameStart(byPid.get(pid)!.start, start) ? [pid] : []));
+      const group = inGroup.get(job.pgid) ?? [];
+      entry.tree = descendants(table, [...(child ? [child.pid, ...group.map((r) => r.pid)] : []), ...stillThere]);
+      for (const r of entry.tree) known.set(r.pid, r.start);
+      entry.groups = [...new Set(entry.tree.map((r) => r.pgid))].filter((pgid) => pgid > 1 && !inGroup.get(pgid)!.every(isZombie));
+      if (why) miss(job, job.pgid, why);
+      else if (entry.tree.length === 0 && group.some(isRunning)) miss(job, job.pgid, "its child has exited, so what is left of its group cannot be verified");
+      const { tool, fetching } = leftRunning(entry.tree.filter((r) => !isZombie(r)).map((r) => r.command));
       if (tool) {
-        leave(job, tool, SERVICE_TOOLS.includes(tool));
-        for (const record of readSuspensions(dir).filter((r) => isHaltRecord(r) && r.job === job.id)) {
-          try {
-            continueRecord(dir, deps, record, table);
-          } catch (err) {
-            unfrozen.set(record.pgid, { label: job.command, pgid: record.pgid, why: `left running, but could not be continued: ${(err as Error).message}` });
-          }
-        }
+        leave(job, tool.why, tool.service);
+        rolledBack.push(entry);
+      }
+      if (tool || (fetching && !force)) for (const pgid of entry.groups) spared.add(pgid);
+      if (fetching && !tool && !force) waiting = true;
+    }
+    for (const { job, groups } of rolledBack) {
+      const records = readSuspensions(dir).filter((r) => isHaltRecord(r) && (r.job === job.id || groups.includes(r.pgid)));
+      const { failed, unverified } = release(held, records);
+      for (const f of failed) miss(job, f.pgid, `left running, but could not be continued: ${f.why}`);
+      for (const r of unverified) miss(job, r.pgid, "left running, but it no longer matches its record");
+    }
+    for (const { job, tree, groups } of jobs) {
+      if (left.has(job.id) || tree.length === 0) continue;
+      if (groups.some((pgid) => spared.has(pgid))) {
+        // Its own fetch is being waited for, or it is inside a job left running.
+        if (!waiting) leave(job, "inside a job that is left running");
         continue;
       }
-      for (const pgid of new Set(tree.map((r) => r.pgid))) {
+      for (const pgid of groups) {
         const members = inGroup.get(pgid)!;
-        if (pgid <= 1 || members.every((m) => m.stat.startsWith("Z"))) continue;
+        const record = suspensionOf(dir, pgid);
+        if (record && !isHaltRecord(record)) {
+          if (members.some(isRunning)) miss(job, pgid, `it is running, but ${record.by} has a suspension record for it`);
+          else suspended.set(`${job.id}:${pgid}`, { label: job.command, pgid, by: record.by });
+          continue;
+        }
         const why = refusal(pgid, members, own, job.pid, deps.uid);
+        if (why) {
+          miss(job, pgid, why);
+          continue;
+        }
         try {
-          if (why) unfrozen.set(pgid, { label: job.command, pgid, why });
-          else if (freezeGroup({ dir, deps, halt, table, pgid, members, job })) again = true;
+          const done = freezeGroup({ input: held, halt, table, pgid, members, job: job.id, label: job.command });
+          if (done === "sent") mine.add(pgid);
+          if (done !== "done") again = true;
         } catch (err) {
-          unfrozen.set(pgid, { label: job.command, pgid, why: (err as Error).message });
+          miss(job, pgid, (err as Error).message);
           // One more pass tells a group that is exiting from one that refuses.
           if (!failedOnce.has(pgid)) again = true;
           failedOnce.add(pgid);
         }
       }
     }
-    if (!again) break;
-    if (pass >= FREEZE_MAX_PASSES || deps.now() >= deadline) {
-      for (const [id, known] of seen) {
-        for (const r of table.filter((r) => known.has(r.pid) && isRunning(r))) {
+    if (!readHalt(dir)) {
+      liftedNow(held);
+      return stopHere;
+    }
+    return { again, waiting };
+  };
+
+  let busy = 0;
+  let overtime = 0;
+  for (;;) {
+    const force = deps.now() >= deadline;
+    const { again, waiting } = await withHaltLock(dir, deps, (lock) => pass(lock, force));
+    if (lifted || (!again && !waiting)) break;
+    if (!waiting) busy++;
+    // Past the time bound, one pass to freeze what was waited for and one to see that it stopped.
+    if (deps.now() >= deadline) overtime++;
+    if (busy >= FREEZE_MAX_PASSES || overtime >= 2) {
+      for (const { job, tree } of jobs) {
+        for (const r of tree.filter(isRunning)) {
           const record = suspensionOf(dir, r.pgid);
-          const label = jobs.find((j) => j.id === id)?.command;
-          if (label !== undefined && !left.has(id) && !unfrozen.has(r.pgid) && (!record || isHaltRecord(record))) unfrozen.set(r.pgid, { label, pgid: r.pgid, why: "still running after the last pass" });
+          if (!left.has(job.id) && !unfrozen.has(`${job.id}:${r.pgid}`) && (!record || isHaltRecord(record))) miss(job, r.pgid, "still running after the last pass");
         }
       }
       break;
     }
-    await deps.sleep(PASS_PAUSE_MS);
+    await deps.sleep(waiting ? FETCH_PAUSE_MS : PASS_PAUSE_MS);
   }
-  const records = readSuspensions(dir).filter((r) => isHaltRecord(r) && identified(r, table).length > 0);
-  const frozen = jobs.flatMap((job) => {
-    const groups = records.filter((r) => r.job === job.id).length;
-    return groups > 0 ? [{ label: job.command, job: job.id, ageSec: job.ageSec, groups }] : [];
-  });
-  return { frozen, left: [...left.values()], unfrozen: [...unfrozen.values()], suspended: [] };
+
+  if (lifted) return { frozen: [], left: [], unfrozen: [], suspended: [], lifted: true };
+  const records = jobs.length === 0 ? [] : readSuspensions(dir).filter((r) => isHaltRecord(r) && identified(r, table).length > 0);
+  const frozen: FreezeReport["frozen"] = [];
+  const missed = new Set([...unfrozen.keys()].map((key) => key.slice(0, key.lastIndexOf(":"))));
+  for (const { job, groups } of jobs) {
+    if (left.has(job.id)) {
+      for (const key of [...unfrozen.keys()]) if (key.startsWith(`${job.id}:`)) unfrozen.delete(key);
+      continue;
+    }
+    const count = records.filter((r) => r.job === job.id || groups.includes(r.pgid)).length;
+    const theirs = [...suspended.keys()].filter((key) => key.startsWith(`${job.id}:`));
+    if (missed.has(job.id)) for (const key of theirs) suspended.delete(key);
+    else if (count > 0) {
+      frozen.push({ label: job.command, job: job.id, ageSec: job.ageSec, groups: count });
+      for (const key of theirs) suspended.delete(key);
+    } else if (theirs.length === 0) leave(job, "no running process");
+  }
+  return { frozen, left: [...left.values()], unfrozen: [...unfrozen.values()], suspended: [...suspended.values()] };
 }
 
 /** Whether a resume has anything to continue. */
@@ -264,52 +482,26 @@ export function hasHaltRecords(dir: string): boolean {
 }
 
 /**
- * Continues what the halt froze, children before parents, and removes each record after its signal; a group is signaled only while a
- * recorded process is still there. Then continues any stopped group without a record under a continued job, which a `SIGSTOP` can
- * leave behind when a child changes group. Never removes the halt record. Throws when the process table cannot be read.
+ * Continues what the halt froze (`release`) and says what became of each job. Never removes the halt record. The caller
+ * holds the halt lock (`withHaltLock`) from before this until the halt is lifted.
  */
-export function resumeJobs({ dir, holders, deps }: HaltJobsInput): ResumeReport {
-  const report: ResumeReport = { continued: [], gone: [], failed: [], strays: [], unverified: [] };
-  const records = readSuspensions(dir).filter(isHaltRecord);
-  if (records.length === 0) return report;
-  const table = scanTable(deps);
-  const depth = (r: SuspensionRecord): number => Math.max(0, ...identified(r, table).map((m) => ancestry(table, m.pid, MAX_ANCESTRY).chain.length));
+export function resumeJobs(input: HaltJobsInput): ResumeReport {
+  const { dir, deps } = input;
+  const out = release(input, readSuspensions(dir).filter(isHaltRecord));
   const continued = new Map<string, ResumeReport["continued"][number]>();
   const gone = new Map<string, ResumeReport["gone"][number]>();
-  const roots: number[] = [];
-  for (const record of records.map((r) => ({ r, depth: depth(r) })).sort((a, b) => b.depth - a.depth).map(({ r }) => r)) {
+  for (const record of out.continued) {
     const key = record.job ?? String(record.pgid);
-    const label = record.label ?? `process group ${record.pgid}`;
-    try {
-      if (continueRecord(dir, deps, record, table)) {
-        const entry = continued.get(key) ?? { label, groups: 0, frozenSec: 0 };
-        entry.groups++;
-        entry.frozenSec = Math.max(entry.frozenSec, Math.floor((deps.now() - Date.parse(record.at)) / 1000));
-        continued.set(key, entry);
-        roots.push(...identified(record, table).map((m) => m.pid));
-      } else {
-        const entry = gone.get(key) ?? { label, groups: 0 };
-        entry.groups++;
-        gone.set(key, entry);
-      }
-    } catch (err) {
-      report.failed.push({ label, pgid: record.pgid, why: (err as Error).message });
-    }
+    const entry = continued.get(key) ?? { label: labelOf(record), groups: 0, frozenSec: 0 };
+    entry.groups++;
+    entry.frozenSec = Math.max(entry.frozenSec, Math.floor((deps.now() - Date.parse(record.at)) / 1000));
+    continued.set(key, entry);
   }
-  report.continued = [...continued.values()];
-  report.gone = [...gone.values()];
-  if (roots.length > 0) report.strays = continueStrays(dir, deps, [...roots, ...holders().flatMap((h) => (continued.has(h.id) && h.childPid !== undefined ? [h.childPid] : []))]);
-  return report;
-}
-
-/** Continues every stopped group under `roots` that has no suspension record of any kind, and returns their ids. A group whose record cannot be read is left alone. */
-function continueStrays(dir: string, deps: HaltProcessDeps, roots: number[]): number[] {
-  const stopped = descendants(scanTable(deps), roots).filter((r) => r.pgid > 1 && r.stat.startsWith("T") && (deps.uid === undefined || r.uid === deps.uid));
-  return [...new Set(stopped.map((r) => r.pgid))].filter((pgid) => {
-    try {
-      return suspensionOf(dir, pgid) === undefined && signalGroup(pgid, "SIGCONT", deps.kill);
-    } catch {
-      return false;
-    }
-  });
+  for (const record of out.gone) {
+    const key = record.job ?? String(record.pgid);
+    const entry = gone.get(key) ?? { label: labelOf(record), groups: 0 };
+    entry.groups++;
+    gone.set(key, entry);
+  }
+  return { continued: [...continued.values()], gone: [...gone.values()], failed: out.failed, strays: out.strays, unverified: out.unverified.map((r) => ({ label: labelOf(r), pgid: r.pgid })) };
 }

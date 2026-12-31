@@ -262,7 +262,7 @@ describe("resume", () => {
   it("does not signal a reused process group", async () => {
     await frozen();
     // Another process under the same id, outside the job's tree.
-    Object.assign(m.proc(220), { start: STARTED + 60_000, ppid: 1 });
+    Object.assign(m.proc(220), { start: STARTED + 60_000, ppid: 1, stat: "S" });
     const report = resume();
     expect(conts()).toEqual([210, 200]);
     expect(recorded()).toEqual([]);

@@ -24,7 +24,7 @@
  *   because this one stalled there past `staleAfterMs`.
  */
 import { randomBytes } from "node:crypto";
-import { closeSync, lstatSync, openSync, rmSync, writeSync, type Stats } from "node:fs";
+import { closeSync, lstatSync, openSync, rmSync, utimesSync, writeSync, type Stats } from "node:fs";
 import { readOwnFile } from "./lease-dir.js";
 
 export interface TryLockOptions {
@@ -39,6 +39,8 @@ export interface TryLockOptions {
 }
 
 export interface FileLock {
+  /** Whether the file still carries this lock's token; if so it is dated now, so it stays fresh. */
+  refresh(): boolean;
   /** Removes the lock file while it still carries this lock's token; otherwise does nothing. */
   release(): void;
 }
@@ -50,6 +52,15 @@ export interface FileLock {
 export function tryLockOnce(lockFile: string, { staleAfterMs, now = Date.now }: TryLockOptions): FileLock | null {
   const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
   const lock: FileLock = {
+    refresh() {
+      try {
+        if (readOwnFile(lockFile)?.text !== token) return false;
+        utimesSync(lockFile, now() / 1000, now() / 1000);
+        return true;
+      } catch {
+        return false;
+      }
+    },
     release() {
       try {
         // Through the lease directory's read rule, so a lock file replaced by a FIFO or symlink is never waited on or followed.
