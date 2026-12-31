@@ -86,6 +86,10 @@ export interface SuspensionRecord {
   at: string;
   remindAt: string;
   leader: string | null;
+  /** Written by a halt: the id of the job's holder, its label, and each member's pid and start time (epoch ms). */
+  job?: string;
+  label?: string;
+  members?: { pid: number; start: number }[];
 }
 
 /** The record file of a process group: the one place that names the `suspensions/` path. */
@@ -104,6 +108,11 @@ export function writeSuspension(dir: string, record: SuspensionRecord): void {
     if ((err as NodeJS.ErrnoException).code === "EEXIST") throw Object.assign(new Error(`process group ${record.pgid} already has a suspension record (${file})`), { code: "EEXIST" });
     throw err;
   }
+}
+
+/** Writes `record` over whatever the group's record held, atomically. */
+export function replaceSuspension(_dir: string, _record: SuspensionRecord): void {
+  throw new Error("not implemented");
 }
 
 /** Removes the record of `pgid`; returns whether one existed. */

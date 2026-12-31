@@ -11,6 +11,7 @@ import { spawn } from "node:child_process";
 import { constants } from "node:os";
 import type { PressureSampler } from "./memory-pressure.js";
 import { describeBoundedFailure } from "./bounded-failure.js";
+import type { HaltProcessDeps } from "./halt-freeze.js";
 import { runsOnSimulator } from "./lease-hook.js";
 import { StatsCache, summarizeQueue, type QueueSummary } from "./lease-stats.js";
 import { weightFor } from "./lease-weights.js";
@@ -81,6 +82,8 @@ export interface LeaseCliDeps {
   /** `process` in production: `kill(pid, sig)` on its own `pid` re-raises a signal that arrives while waiting. */
   signals: { on(sig: NodeJS.Signals, fn: () => void): unknown; off(sig: NodeJS.Signals, fn: () => void): unknown;
     kill(pid: number, sig: NodeJS.Signals): unknown; pid: number };
+  /** The process side of `halt` and `resume`; absent, they only write and remove the halt record. */
+  processes?: Omit<HaltProcessDeps, "now" | "sleep">;
   /** What a suspendable, background run needs to suspend and resume itself; absent, it never does. */
   governor?: {
     /** Calls `fn` every `ms` until the returned function is called. */

@@ -1,0 +1,328 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { removeHalt, writeHalt } from "../src/halt.js";
+import { FREEZE_MAX_PASSES, freezeJobs, hasHaltRecords, resumeJobs, type FreezeReport, type ResumeReport } from "../src/halt-freeze.js";
+import { readSuspensions, suspensionFile, suspensionOf, writeSuspension, type SuspensionRecord } from "../src/suspensions.js";
+import { CALLER, FakeMachine, STARTED } from "./helpers/fake-machine.js";
+
+/** What a halt freezes and a resume continues, on a scripted process table (#390). */
+let dir: string;
+let m: FakeMachine;
+
+beforeEach(() => {
+  dir = join(mkdtempSync(join(tmpdir(), "halt-freeze-")), "lease");
+  m = new FakeMachine();
+  writeHalt(dir, "video call", m.now);
+});
+afterEach(() => rmSync(join(dir, ".."), { recursive: true, force: true }));
+
+const input = () => ({ dir, holders: () => m.holders, deps: m.deps() });
+const freeze = (): Promise<FreezeReport> => freezeJobs(input());
+const resume = (): ResumeReport => resumeJobs(input());
+const recorded = (): number[] => readSuspensions(dir).map((r) => r.pgid).sort((a, b) => a - b);
+const stops = (): number[] => m.signals.filter(([, s]) => s === "SIGSTOP").map(([p]) => -p);
+const conts = (): number[] => m.signals.filter(([, s]) => s === "SIGCONT").map(([p]) => -p);
+const theirs = (pgid: number, by: string): SuspensionRecord => ({ pgid, by, reason: "x", at: new Date(m.now).toISOString(), remindAt: new Date(m.now).toISOString(), leader: null });
+
+/** A job whose child (200) has a child in its own group (210), which has another (220); 205 shares the root group. */
+function tree(): void {
+  m.job("a", "s: tests", 150, 200);
+  m.add({ pid: 205, ppid: 200, pgid: 200, command: "node runner" }, { pid: 210, ppid: 205, pgid: 210, command: "compile" }, { pid: 220, ppid: 210, pgid: 220, command: "linker" });
+}
+
+describe("freeze", () => {
+  it("stops every group of a job's tree, parents first, and leaves its front end", async () => {
+    tree();
+    const report = await freeze();
+    expect(stops()).toEqual([200, 210, 220]);
+    expect(recorded()).toEqual([200, 210, 220]);
+    expect(m.stopped()).toEqual([200, 205, 210, 220]);
+    expect(report).toEqual({ frozen: [{ label: "s: tests", job: "a", ageSec: 90, groups: 3 }], left: [], unfrozen: [] });
+  });
+
+  it("writes each record, with its members and their start times, before its signal", async () => {
+    tree();
+    const seen: unknown[] = [];
+    m.beforeSignal = (pid) => void seen.push(suspensionOf(dir, -pid));
+    await freeze();
+    expect(seen[0]).toMatchObject({ pgid: 200, by: "halt", reason: "video call", job: "a", label: "s: tests", leader: "/bin/sh -c npm test", members: [{ pid: 200, start: STARTED }, { pid: 205, start: STARTED }] });
+    expect(seen).not.toContain(undefined);
+  });
+
+  it.each(["governor", "owner"])("leaves a group with a record of the %s's alone, and still freezes its descendants", async (who) => {
+    tree();
+    writeSuspension(dir, theirs(200, who === "governor" ? "lease" : "me"));
+    await freeze();
+    expect(stops()).toEqual([210, 220]);
+    expect(suspensionOf(dir, 200)!.by).toBe(who === "governor" ? "lease" : "me");
+    resume();
+    expect(conts()).toEqual([220, 210]);
+  });
+
+  it("finds a child that changed group between the scan and the signal", async () => {
+    tree();
+    m.beforeSignal = (pid) => {
+      if (pid === -200) m.proc(205).pgid = 205;
+    };
+    await freeze();
+    expect(recorded()).toEqual([200, 205, 210, 220]);
+    expect(m.stopped()).toEqual([200, 205, 210, 220]);
+    resume();
+    expect(m.stopped()).toEqual([]);
+  });
+
+  it("converges on a tree that forks between passes", async () => {
+    m.job("a", "s: tests", 150, 200);
+    let n = 0;
+    m.afterScan = () => {
+      if (n < 3 && !m.proc(200).stat) m.add({ pid: 300 + n, ppid: 200, pgid: 300 + n++, command: "worker" });
+    };
+    const report = await freeze();
+    expect(report.unfrozen).toEqual([]);
+    expect(recorded()).toEqual([200, 300]);
+    expect(m.stopped()).toEqual([200, 300]);
+  });
+
+  it("stops at the bound and reports a group that will not stop", async () => {
+    tree();
+    let scans = 0;
+    m.afterScan = () => {
+      scans++;
+      m.proc(210).stat = "U";
+    };
+    const report = await freeze();
+    expect(scans).toBeLessThanOrEqual(FREEZE_MAX_PASSES + 1);
+    expect(report.unfrozen).toEqual([{ label: "s: tests", pgid: 210, why: "still running after the last pass" }]);
+  });
+
+  it("reads the holders again, so a child recorded late is frozen", async () => {
+    m.job("a", "s: tests", 150, 200);
+    const late = m.holders[0]!;
+    m.holders = [{ ...late, childPid: undefined, pgid: undefined }];
+    let scans = 0;
+    m.afterScan = () => {
+      if (++scans === 2) m.holders = [late];
+    };
+    await freeze();
+    expect(stops()).toEqual([200]);
+  });
+
+  it("does nothing once the halt is lifted", async () => {
+    tree();
+    removeHalt(dir);
+    await freeze();
+    expect(m.signals).toEqual([]);
+  });
+
+  it("freezes again what a second halt finds running, and re-records nothing else", async () => {
+    tree();
+    await freeze();
+    m.signals = [];
+    await freeze();
+    expect(m.signals).toEqual([]);
+    m.add({ pid: 230, ppid: 210, pgid: 230, command: "new" });
+    m.proc(220).stat = "S";
+    await freeze();
+    expect(stops()).toEqual([220, 230]);
+  });
+
+  it.each<[string, (ms: FakeMachine) => void]>([
+    ["is this command's own group", (ms) => void (ms.proc(210).pgid = 60)],
+    ["is an ancestor's group", (ms) => void (ms.proc(210).pgid = 50)],
+    ["has another user's member", (ms) => ms.add({ pid: 211, ppid: 210, pgid: 210, uid: 0, command: "sudo x" })],
+    ["holds the job's front end", (ms) => void (ms.proc(210).pgid = 150)],
+  ])("never signals a group that %s", async (_name, arrange) => {
+    tree();
+    arrange(m);
+    const report = await freeze();
+    expect(stops()).toContain(200);
+    expect(stops().filter((g) => [50, 60, 150, 210].includes(g))).toEqual([]);
+    expect(report.unfrozen.map((u) => u.label)).toContain("s: tests");
+  });
+
+  it("refuses to signal anything when its own ancestry cannot be read", async () => {
+    tree();
+    m.remove(CALLER.shell);
+    await expect(freeze()).rejects.toThrow("ancestry");
+    expect(m.signals).toEqual([]);
+  });
+
+  it.each([["ESRCH"], ["EPERM"]])("does not report a group that vanished (%s)", async (code) => {
+    tree();
+    m.beforeSignal = (pid) => {
+      if (pid !== -210) return;
+      m.proc(210).stat = "Z";
+      if (code === "ESRCH") m.remove(210);
+      throw Object.assign(new Error(code), { code });
+    };
+    const report = await freeze();
+    expect(report.unfrozen).toEqual([]);
+    expect(recorded()).toEqual([200, 220]);
+  });
+
+  it("reports a signal that is refused, and keeps no record for it", async () => {
+    tree();
+    m.beforeSignal = (pid) => {
+      if (pid === -210) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    };
+    const report = await freeze();
+    expect(report.unfrozen).toEqual([{ label: "s: tests", pgid: 210, why: "kill EPERM" }]);
+    expect(recorded()).toEqual([200, 220]);
+  });
+
+  it.each<[string, string, boolean]>([
+    ["xcodebuild", "/usr/bin/xcodebuild test", true],
+    ["simctl", "xcrun simctl boot x", true],
+    ["docker", "docker build .", true],
+    ["podman", "/usr/local/bin/podman run x", true],
+    ["ssh", "ssh build-box make", false],
+  ])("leaves a job with a %s descendant running", async (tool, command, cancel) => {
+    tree();
+    m.job("b", "s: other", 160, 400);
+    m.add({ pid: 410, ppid: 400, pgid: 410, command });
+    const report = await freeze();
+    expect(stops()).toEqual([200, 210, 220]);
+    expect(report.left).toEqual([{ label: "s: other", ageSec: 90, pid: 160, why: tool, cancel }]);
+  });
+
+  it("continues what it froze of a job that turns out to run a tool it leaves alone", async () => {
+    m.job("a", "s: tests", 150, 200);
+    m.beforeSignal = (pid, signal) => {
+      if (signal === "SIGSTOP" && pid === -200) m.add({ pid: 210, ppid: 200, pgid: 210, command: "docker run x" });
+    };
+    const report = await freeze();
+    expect(m.stopped()).toEqual([]);
+    expect(recorded()).toEqual([]);
+    expect(report.frozen).toEqual([]);
+    expect(report.left.map((l) => l.why)).toEqual(["docker"]);
+  });
+
+  it.each<[string, object, string]>([
+    ["a hook command", { expiresAt: 1, pgid: undefined, childPid: undefined }, "hook command"],
+    ["a run without its own process group", { pgid: undefined }, "not started by heavy-queue run"],
+  ])("leaves %s running and lists it", async (_name, over, why) => {
+    m.job("a", "s: hook", 150, 200);
+    m.holders = [{ ...m.holders[0]!, ...over }];
+    const report = await freeze();
+    expect(m.signals).toEqual([]);
+    expect(report.left).toEqual([{ label: "s: hook", ageSec: 90, pid: 150, why, cancel: false }]);
+  });
+
+  it("replaces a halt record left for an earlier group of the same id", async () => {
+    tree();
+    writeSuspension(dir, { ...theirs(210, "halt"), members: [{ pid: 210, start: STARTED - 60_000 }] });
+    await freeze();
+    expect(stops()).toContain(210);
+    expect(suspensionOf(dir, 210)!.members).toEqual([{ pid: 210, start: STARTED }]);
+  });
+});
+
+describe("resume", () => {
+  const frozen = async (): Promise<void> => {
+    tree();
+    await freeze();
+    m.signals = [];
+    m.now += 120_000;
+  };
+
+  it("continues children before parents, removes each record and says how long", async () => {
+    await frozen();
+    expect(hasHaltRecords(dir)).toBe(true);
+    const report = resume();
+    expect(conts()).toEqual([220, 210, 200]);
+    expect(recorded()).toEqual([]);
+    expect(hasHaltRecords(dir)).toBe(false);
+    expect(report).toMatchObject({ continued: [{ label: "s: tests", groups: 3, frozenSec: 120 }], gone: [], failed: [], strays: [] });
+  });
+
+  it("signals before it removes the record", async () => {
+    await frozen();
+    const had: boolean[] = [];
+    m.beforeSignal = (pid) => void had.push(existsSync(suspensionFile(dir, -pid)));
+    resume();
+    expect(had).toEqual([true, true, true]);
+  });
+
+  it("does not signal a reused process group", async () => {
+    await frozen();
+    m.proc(220).start = STARTED + 60_000;
+    const report = resume();
+    expect(conts()).toEqual([210, 200]);
+    expect(recorded()).toEqual([]);
+    expect(report.gone).toEqual([{ label: "s: tests", groups: 1 }]);
+  });
+
+  it("reports a job that ended during the halt as gone", async () => {
+    await frozen();
+    m.remove(150, 200, 205, 210, 220);
+    m.holders = [];
+    const report = resume();
+    expect(m.signals).toEqual([]);
+    expect(report).toMatchObject({ continued: [], gone: [{ label: "s: tests", groups: 3 }] });
+    expect(recorded()).toEqual([]);
+  });
+
+  it("continues a group whose leader has gone and whose other member remains", async () => {
+    await frozen();
+    m.remove(200);
+    resume();
+    expect(conts()).toEqual([220, 210, 200]);
+  });
+
+  it("continues a recorded member that was moved to another group", async () => {
+    await frozen();
+    m.proc(220).pgid = 225;
+    resume();
+    expect(m.stopped()).toEqual([]);
+  });
+
+  it("keeps the record of a group it cannot continue, and a second run finishes", async () => {
+    await frozen();
+    m.beforeSignal = (pid) => {
+      if (pid === -210) throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    };
+    expect(resume().failed).toEqual([{ label: "s: tests", pgid: 210, why: "kill EPERM" }]);
+    expect(recorded()).toEqual([210]);
+    m.beforeSignal = () => {};
+    expect(resume().failed).toEqual([]);
+    expect(recorded()).toEqual([]);
+    expect(m.stopped()).toEqual([]);
+  });
+
+  it("finishes after a crash between a signal and the record's removal", async () => {
+    await frozen();
+    m.proc(220).stat = "S";
+    expect(resume().continued).toHaveLength(1);
+    expect(recorded()).toEqual([]);
+  });
+
+  it("finishes after a crash between a record and its signal", async () => {
+    tree();
+    writeSuspension(dir, { ...theirs(200, "halt"), job: "a", label: "s: tests", members: [{ pid: 200, start: STARTED }] });
+    resume();
+    expect(conts()).toEqual([200]);
+    expect(recorded()).toEqual([]);
+  });
+
+  it("continues a stopped descendant group that has no record, and no group with one", async () => {
+    await frozen();
+    m.add({ pid: 240, ppid: 210, pgid: 240, stat: "T", command: "stray" }, { pid: 250, ppid: 210, pgid: 250, stat: "T", command: "held" }, { pid: 260, ppid: 1, pgid: 260, stat: "T", command: "unrelated" });
+    writeSuspension(dir, theirs(250, "me"));
+    const report = resume();
+    expect(report.strays).toEqual([240]);
+    expect(m.stopped()).toEqual([250, 260]);
+  });
+
+  it("leaves a governor's group stopped", async () => {
+    tree();
+    writeSuspension(dir, theirs(200, "lease"));
+    m.proc(200).stat = "T";
+    await freeze();
+    m.signals = [];
+    resume();
+    expect(conts()).toEqual([220, 210]);
+    expect(m.stopped()).toContain(200);
+  });
+});

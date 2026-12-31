@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
 import { ancestry, groupAlive, signalGroup, isPid, pidAlive, parseElapsed, parsePsTable, ps, psField, psAncestors, PS_TABLE_ARGS, isSimulatorCommand, runsTool, XCODE_TOOLS, type ProcRow } from "../src/ps.js";
+import { descendants, parseStartTable } from "../src/ps.js";
 import { psText } from "./helpers/ps-text.js";
 
 vi.mock("node:child_process", async (orig) => ({ ...(await orig<typeof import("node:child_process")>()), execFileSync: vi.fn() }));
@@ -206,5 +207,39 @@ describe("runsTool", () => {
     ["no match", "npm test", false],
   ])("classifies %s", (_name, command, expected) => {
     expect(runsTool(command, XCODE_TOOLS)).toBe(expected);
+  });
+});
+
+describe("parseStartTable", () => {
+  it.each([
+    ["a two-digit day", "  10     1    10   501 Ss   Thu Dec 31 20:56:56 2026     /bin/sh -c a  b", Date.UTC(2026, 11, 31, 20, 56, 56)],
+    ["a one-digit day", "10 1 10 501 Ss Tue Dec  1 00:00:05 2026 /bin/sh -c a  b", Date.UTC(2026, 11, 1, 0, 0, 5)],
+  ])("reads a row with %s", (_name, line, startMs) => {
+    expect(parseStartTable(line)).toEqual([{ pid: 10, ppid: 1, pgid: 10, uid: 501, stat: "Ss", startMs, command: "/bin/sh -c a  b" }]);
+  });
+
+  it("skips a line that is not a row", () => {
+    expect(parseStartTable("\n  PID COMMAND\n10 1 10 501 S yesterday sleep")).toEqual([]);
+  });
+});
+
+describe("descendants", () => {
+  const rows = [
+    { pid: 4, ppid: 3 },
+    { pid: 3, ppid: 2 },
+    { pid: 2, ppid: 1 },
+    { pid: 9, ppid: 1 },
+    { pid: 5, ppid: 2 },
+  ];
+  const pids = (roots: number[]) => descendants(rows, roots).map((r) => r.pid);
+
+  it("lists the roots and everything under them, parents first, each once", () => {
+    expect(pids([2])).toEqual([2, 3, 5, 4]);
+    expect(pids([2, 3])).toEqual([2, 3, 5, 4]);
+    expect(pids([77])).toEqual([]);
+  });
+
+  it("ends on a loop", () => {
+    expect(descendants([{ pid: 2, ppid: 3 }, { pid: 3, ppid: 2 }], [2]).map((r) => r.pid)).toEqual([2, 3]);
   });
 });
