@@ -7,6 +7,7 @@
  * interaction through `LeaseCliDeps`; `cliLeaseDeps` wires real I/O.
  */
 import type { PressureSampler } from "./memory-pressure.js";
+import type { HaltProcessDeps } from "./halt-freeze.js";
 import { type QueueSummary } from "./lease-stats.js";
 import { acquireLease, type LeaseOptions, type LeasePriority, type LeaseStatus } from "./lease.js";
 import { type UnownedMemory } from "./unowned-memory.js";
@@ -67,6 +68,8 @@ export interface LeaseCliDeps {
         kill(pid: number, sig: NodeJS.Signals): unknown;
         pid: number;
     };
+    /** The process side of `halt` and `resume`; absent, they only write and remove the halt record. */
+    processes?: Omit<HaltProcessDeps, "now" | "sleep">;
     /** What a suspendable, background run needs to suspend and resume itself; absent, it never does. */
     governor?: {
         /** Calls `fn` every `ms` until the returned function is called. */

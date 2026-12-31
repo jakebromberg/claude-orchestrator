@@ -43,6 +43,8 @@ export interface WatchDeps {
 }
 /** `m:ss` under an hour, `h:mm:ss` from an hour. */
 export declare function age(sec: number): string;
+/** Control characters (a newline in a `--shell` command, an escape sequence) become spaces, so a cell stays on one line and writes no raw bytes. */
+export declare const oneLine: (text: string) => string;
 /** Draws one frame of the queue, or the read error in place of the tables. */
 export declare function renderQueue(view: StatusView | Error, o: RenderOptions): string;
 /** Redraws the queue every `intervalSec` until `onStop` fires, then restores the screen and resolves 0. A terminal frame is cut one column short of the width (so the last column never wraps) and to the rows; a plain frame is whole. */

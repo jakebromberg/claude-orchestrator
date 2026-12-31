@@ -1,8 +1,9 @@
 /** The default bound of one `ps` call. */
 export declare const PS_TIMEOUT_MS = 2000;
 /** Runs `ps` and returns trimmed stdout; throws on failure. Bounded (`PS_TIMEOUT_MS` unless `timeoutMs`) and stderr is discarded, so a hung `ps` cannot stall a caller and nothing writes past a `warn` seam. */
-export declare function ps(args: string[], { timeoutMs }?: {
+export declare function ps(args: string[], { timeoutMs, env }?: {
     timeoutMs?: number;
+    env?: NodeJS.ProcessEnv;
 }): string;
 /** One `ps -o <field>= -p <pid>` value; throws on failure. */
 export declare const psField: (pid: number, field: string, opts?: {
@@ -53,3 +54,25 @@ export declare function ancestry<R extends Pick<ProcRow, "pid" | "ppid">>(rows: 
     chain: R[];
     complete: boolean;
 };
+/** `ps` arguments for the table a halt reads: `PS_TABLE_ARGS`'s columns with the absolute start time in place of the elapsed time and memory. */
+export declare const PS_START_ARGS: string[];
+/** The environment `PS_START_ARGS` must run under: `lstart` is written in the locale's language and the local zone otherwise. */
+export declare const PS_START_ENV: {
+    LC_ALL: string;
+    TZ: string;
+};
+/** One row of `PS_START_ARGS` output. */
+export interface StartRow {
+    pid: number;
+    ppid: number;
+    pgid: number;
+    uid: number;
+    stat: string;
+    /** Epoch ms the process started, to the second. */
+    startMs: number;
+    command: string;
+}
+/** The rows of `PS_START_ARGS` output; a line that is not a row is skipped. */
+export declare function parseStartTable(text: string): StartRow[];
+/** The rows of `roots` and of everything descended from them through `rows`, parents before children, each once. */
+export declare function descendants<R extends Pick<ProcRow, "pid" | "ppid">>(rows: R[], roots: Iterable<number>): R[];

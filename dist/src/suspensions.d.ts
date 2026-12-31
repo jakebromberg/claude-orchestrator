@@ -36,11 +36,20 @@ export interface SuspensionRecord {
     at: string;
     remindAt: string;
     leader: string | null;
+    /** Written by a halt: the id of the job's holder, its label, and each member's pid and start time (epoch ms). */
+    job?: string;
+    label?: string;
+    members?: {
+        pid: number;
+        start: number;
+    }[];
 }
 /** The record file of a process group: the one place that names the `suspensions/` path. */
 export declare function suspensionFile(dir: string, pgid: number): string;
 /** Writes `record` through the lease's directory rule; throws, with `code` `EEXIST`, when the group already has one. The complete temp file is hard-linked to the final name, so the refusal is atomic and a reader never sees a partial record. Temp files of dead writers (a writer killed mid-write) are removed first. */
 export declare function writeSuspension(dir: string, record: SuspensionRecord): void;
+/** Writes `record` over whatever the group's record held, atomically. For a caller that has read what it replaces. */
+export declare function replaceSuspension(dir: string, record: SuspensionRecord): void;
 /** Removes the record of `pgid`; returns whether one existed. */
 export declare function removeSuspension(dir: string, pgid: number): boolean;
 /** Whether the lease wrote `record` (`by: "lease"`) rather than an owner; the one place that tells the two apart. */

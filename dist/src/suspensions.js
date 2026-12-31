@@ -84,6 +84,11 @@ export function writeSuspension(dir, record) {
         throw err;
     }
 }
+/** Writes `record` over whatever the group's record held, atomically. For a caller that has read what it replaces. */
+export function replaceSuspension(dir, record) {
+    ensureOwnSubdir(dir, "suspensions");
+    writeFileAtomic(suspensionFile(dir, record.pgid), JSON.stringify(record));
+}
 /** Removes the record of `pgid`; returns whether one existed. */
 export function removeSuspension(dir, pgid) {
     ensureOwnSubdir(dir, "suspensions");
@@ -127,7 +132,16 @@ function parseSuspension(text, pgid) {
         const r = JSON.parse(text);
         const isDate = (v) => typeof v === "string" && Number.isFinite(Date.parse(v));
         const ok = r?.pgid === pgid && typeof r.by === "string" && typeof r.reason === "string" && isDate(r.at) && isDate(r.remindAt) && (r.leader === null || typeof r.leader === "string");
-        return ok ? { pgid: r.pgid, by: r.by, reason: r.reason, at: r.at, remindAt: r.remindAt, leader: r.leader } : undefined;
+        if (!ok)
+            return undefined;
+        // The halt's fields are optional: a mistyped one is dropped, and the record still counts.
+        const isMember = (m) => Number.isInteger(m?.pid) && Number.isFinite(m?.start);
+        return {
+            pgid: r.pgid, by: r.by, reason: r.reason, at: r.at, remindAt: r.remindAt, leader: r.leader,
+            ...(typeof r.job === "string" && { job: r.job }),
+            ...(typeof r.label === "string" && { label: r.label }),
+            ...(Array.isArray(r.members) && r.members.every(isMember) && { members: r.members }),
+        };
     }
     catch {
         return undefined;

@@ -3,8 +3,8 @@ import { execFileSync } from "node:child_process";
 /** The default bound of one `ps` call. */
 export const PS_TIMEOUT_MS = 2_000;
 /** Runs `ps` and returns trimmed stdout; throws on failure. Bounded (`PS_TIMEOUT_MS` unless `timeoutMs`) and stderr is discarded, so a hung `ps` cannot stall a caller and nothing writes past a `warn` seam. */
-export function ps(args, { timeoutMs = PS_TIMEOUT_MS } = {}) {
-    return execFileSync("ps", args, { encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"] }).trim();
+export function ps(args, { timeoutMs = PS_TIMEOUT_MS, env } = {}) {
+    return execFileSync("ps", args, { encoding: "utf8", timeout: timeoutMs, stdio: ["ignore", "pipe", "ignore"], ...(env && { env: { ...process.env, ...env } }) }).trim();
 }
 /** One `ps -o <field>= -p <pid>` value; throws on failure. */
 export const psField = (pid, field, opts) => ps(["-o", `${field}=`, "-p", String(pid)], opts);
@@ -95,5 +95,35 @@ export function ancestry(rows, pid, max) {
         pid = row.ppid;
     }
     return { chain, complete: true };
+}
+/** `ps` arguments for the table a halt reads: `PS_TABLE_ARGS`'s columns with the absolute start time in place of the elapsed time and memory. */
+export const PS_START_ARGS = ["-axo", "pid=,ppid=,pgid=,uid=,stat=,lstart=,command="];
+/** The environment `PS_START_ARGS` must run under: `lstart` is written in the locale's language and the local zone otherwise. */
+export const PS_START_ENV = { LC_ALL: "C", TZ: "UTC" };
+/** The rows of `PS_START_ARGS` output; a line that is not a row is skipped. */
+export function parseStartTable(text) {
+    return text.split("\n").flatMap((line) => {
+        const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+\d+:\d+:\d+\s+\d{4})\s+(.*)$/.exec(line);
+        const startMs = m ? Date.parse(`${m[6]} UTC`) : NaN;
+        return m && Number.isFinite(startMs) ? [{ pid: Number(m[1]), ppid: Number(m[2]), pgid: Number(m[3]), uid: Number(m[4]), stat: m[5], startMs, command: m[7] }] : [];
+    });
+}
+/** The rows of `roots` and of everything descended from them through `rows`, parents before children, each once. */
+export function descendants(rows, roots) {
+    const byPid = new Map(rows.map((r) => [r.pid, r]));
+    const children = new Map();
+    for (const r of rows) {
+        const siblings = children.get(r.ppid);
+        if (siblings)
+            siblings.push(r);
+        else
+            children.set(r.ppid, [r]);
+    }
+    const found = new Set([...roots].flatMap((pid) => byPid.get(pid) ?? []));
+    // A set's iteration reaches what is added during it, which makes this a breadth-first walk that ends on a loop.
+    for (const r of found)
+        for (const child of children.get(r.pid) ?? [])
+            found.add(child);
+    return [...found];
 }
 //# sourceMappingURL=ps.js.map
