@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -8,7 +8,7 @@ import { freezeJobs, HALT_LOCK, HALT_LOCK_STALE_MS, resumeJobs, withHaltLock, ty
 import { leaseStatus, tryAcquireLease } from "../src/lease.js";
 import { processStart, procStart, ps } from "../src/ps.js";
 import { parseSuspensionArgs, readSuspensions, writeSuspension, type SuspensionRecord } from "../src/suspensions.js";
-import { FakeMachine, STARTED } from "./helpers/fake-machine.js";
+import { CALLER, FakeMachine, STARTED } from "./helpers/fake-machine.js";
 import { scriptedLease } from "./helpers/lease.js";
 
 /** Scenarios where a freeze or a resume could signal the wrong group, lose one, or wedge the queue (#390). */
@@ -173,13 +173,76 @@ describe("one halt or resume at a time", () => {
     expect(stops()).toEqual([200, 210]);
   });
 
-  it("takes over a lock whose holder died, after a few seconds at most", async () => {
-    expect(HALT_LOCK_STALE_MS).toBeLessThanOrEqual(5_000);
-    writeFileSync(held(), "999999-dead");
-    const old = (Date.now() - HALT_LOCK_STALE_MS - 1_000) / 1000;
-    utimesSync(held(), old, old);
+  const lockedBy = (token: string, ageMs = 0): void => {
+    writeFileSync(held(), token);
+    const at = (Date.now() - ageMs) / 1000;
+    utimesSync(held(), at, at);
+  };
+
+  it.each<[string, string]>([
+    ["is gone", "999999-1-x"],
+    ["has a reused pid", `${CALLER.shell}-${STARTED - 60_000}-x`],
+  ])("takes over at once a lock whose owner %s", async (_name, token) => {
+    lockedBy(token);
+    const from = m.now;
     await expect(withHaltLock(dir, m.deps(), () => "ran")).resolves.toBe("ran");
+    expect(m.now).toBe(from);
     expect(existsSync(held())).toBe(false);
+  });
+
+  it("does not take over from a live owner that is only slow", async () => {
+    const token = `${CALLER.shell}-${STARTED}-x`;
+    lockedBy(token, 30_000);
+    await expect(withHaltLock(dir, m.deps(), () => "ran")).rejects.toThrow("still running");
+    expect(readFileSync(held(), "utf8")).toBe(token);
+  });
+
+  it("takes over from a live owner after a minute without a refresh", async () => {
+    expect(HALT_LOCK_STALE_MS).toBe(60_000);
+    lockedBy(`${CALLER.shell}-${STARTED}-x`, HALT_LOCK_STALE_MS + 1_000);
+    await expect(withHaltLock(dir, m.deps(), () => "ran")).resolves.toBe("ran");
+  });
+
+  it("keeps a resume's records when the lock is taken over during its second scan", async () => {
+    await frozenTree();
+    let scans = 0;
+    m.beforeScan = () => {
+      if (++scans === 2) writeFileSync(held(), "another");
+    };
+    const report = await withHaltLock(dir, m.deps(), (lock) => resumeJobs({ ...input(), lock }));
+    expect(report.failed.map((f) => f.why)).toEqual([expect.stringContaining("took over"), expect.stringContaining("took over")]);
+    expect(recorded()).toEqual([200, 210]);
+  });
+
+  it("sends nothing, and removes no record, when the lock is taken over during the lookup before a signal", async () => {
+    tree();
+    let taken = false;
+    m.beforeLookup = (pid) => {
+      if (pid !== 200 || taken) return;
+      taken = true;
+      writeFileSync(held(), "another");
+    };
+    const deps = m.deps();
+    const seen: [number, number[]][] = [];
+    const sleep = async (ms: number): Promise<void> => {
+      seen.push([m.signals.length, recorded()]);
+      rmSync(held(), { force: true });
+      await deps.sleep(ms);
+    };
+    await freezeJobs({ ...input(), deps: { ...deps, sleep } });
+    expect(seen[0]).toEqual([0, [200]]);
+    expect(stops()).toEqual([200, 210]);
+  });
+
+  it("goes on without the lock when it cannot be made", async () => {
+    tree();
+    const why: string[] = [];
+    const tryLock = (): never => {
+      throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    };
+    await freezeJobs({ ...input(), deps: { ...m.deps(), tryLock }, notes: { unlocked: (w) => void why.push(w) } });
+    expect(stops()).toEqual([200, 210]);
+    expect(why[0]).toContain("ENOSPC");
   });
 
   it("does not hold the lock between passes", async () => {
@@ -389,5 +452,48 @@ describe("a fetch over ssh", () => {
     expect(stops()).toEqual([200, 210]);
     expect(m.now - from).toBeGreaterThanOrEqual(30_000);
     expect(report.frozen).toHaveLength(1);
+  });
+});
+
+describe("what could not be continued is never dropped", () => {
+  const refuse = (pgid: number): never => {
+    throw Object.assign(new Error(`kill EPERM ${pgid}`), { code: "EPERM" });
+  };
+
+  it("lists a job being rolled back as not frozen, not as left running", async () => {
+    m.job("a", "s: tests", 150, 200);
+    m.beforeSignal = (pid, signal) => {
+      if (signal === "SIGCONT") refuse(pid);
+      if (pid === -200) m.add({ pid: 230, ppid: 200, pgid: 230, command: "docker run x" });
+    };
+    const report = await freeze();
+    expect(report.left).toEqual([]);
+    expect(report.unfrozen).toEqual([expect.objectContaining({ label: "s: tests", pgid: 200, why: expect.stringContaining("could not be continued") })]);
+  });
+
+  it("names what stays stopped when the halt is lifted part way", async () => {
+    tree();
+    m.beforeSignal = (pid, signal) => {
+      if (signal === "SIGCONT") refuse(pid);
+      if (pid === -200) removeHalt(dir);
+    };
+    await expect(freeze()).resolves.toMatchObject({ lifted: true, stuck: [{ label: "s: tests", pgid: 200, why: "kill EPERM -200" }] });
+  });
+});
+
+describe("the holder's child", () => {
+  it("is written before its start is read, so a front end killed meanwhile keeps its slot", () => {
+    const lease = scriptedLease(join(dir, "..", "holders-lease"));
+    const during: unknown[] = [];
+    let starts = [1234];
+    const opts = lease.opts({ processStart: () => (during.push(leaseStatus(opts).live[0]), starts.shift()) });
+    const got = tryAcquireLease(opts, { command: "npm test", cwd: "/" })!;
+    got.setChildPid(4321, 4321);
+    expect(during[0]).toMatchObject({ childPid: 4321, pgid: 4321 });
+    expect(during[0]).not.toHaveProperty("childStart");
+    got.setChildPid(4322, 4322);
+    expect(during[1]).not.toHaveProperty("childStart");
+    expect(leaseStatus(opts).live[0]).not.toHaveProperty("childStart");
+    got.release();
   });
 });

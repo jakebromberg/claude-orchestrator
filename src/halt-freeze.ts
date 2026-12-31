@@ -48,6 +48,18 @@ export interface HaltProcessDeps {
   pid: number;
   /** Undefined on a platform without uids, which skips the ownership check. */
   uid: number | undefined;
+  /** Whether a process exists (default `pidAlive`). */
+  alive?: (pid: number) => boolean;
+  /** Default `tryLockOnce`. */
+  tryLock?: typeof tryLockOnce;
+}
+
+/** What a halt or a resume says about its lock. */
+export interface HaltLockNotes {
+  /** Another run has held the lock for a while, and this one is waiting. */
+  waiting?: () => void;
+  /** The lock cannot be made, so this run goes on without it. */
+  unlocked?: (why: string) => void;
 }
 
 export interface HaltJobsInput {
@@ -56,6 +68,7 @@ export interface HaltJobsInput {
   /** The live heavy holders, read afresh on each pass. */
   holders: () => HolderInfo[];
   deps: HaltProcessDeps;
+  notes?: HaltLockNotes;
   /** The halt lock the caller holds; a signal is not sent once it has been taken over. */
   lock?: FileLock;
 }
@@ -72,6 +85,8 @@ export interface FreezeReport {
   suspended: { label: string; pgid: number; by: string }[];
   /** The halt was lifted while this ran; what it had stopped was continued. */
   lifted?: true;
+  /** After a lifted halt, the groups that could not be continued. */
+  stuck?: ResumeReport["failed"];
 }
 
 export interface ResumeReport {
