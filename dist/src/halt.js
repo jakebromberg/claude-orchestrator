@@ -11,6 +11,11 @@ export const HALT_FILE = "halt.json";
 /** A halt older than this is reported by the watchdog, once per period of this length. */
 export const HALT_REMIND_MS = 2 * 60 * 60_000;
 const UNREADABLE = "the halt record cannot be read; `heavy-queue resume` clears it";
+/** Terminal escape sequences (a CSI, an OSC up to its terminator, or `ESC` and one character), then any run of control characters. */
+const ESCAPES = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|.)/g;
+const CONTROLS = /[\x00-\x1f\x7f-\x9f]+/g;
+/** The reason as one printable line. Applied where the record is written and where it is parsed, so no reader has to. */
+const cleanReason = (reason) => reason.replace(ESCAPES, "").replace(CONTROLS, " ").trim();
 /** The stats of `path`, or `undefined` when they cannot be had for any reason. */
 function statsOf(path) {
     try {
@@ -23,7 +28,7 @@ function statsOf(path) {
 function parseHalt(text) {
     try {
         const rec = JSON.parse(text);
-        return typeof rec?.reason === "string" && typeof rec.at === "string" && !Number.isNaN(Date.parse(rec.at)) ? rec : undefined;
+        return typeof rec?.reason === "string" && typeof rec.at === "string" && !Number.isNaN(Date.parse(rec.at)) ? { ...rec, reason: cleanReason(rec.reason) } : undefined;
     }
     catch {
         return undefined;
@@ -59,7 +64,7 @@ export function readHalt(dir) {
  */
 export function writeHalt(dir, reason, nowMs) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const halt = { reason, at: new Date(nowMs).toISOString() };
+    const halt = { reason: cleanReason(reason), at: new Date(nowMs).toISOString() };
     try {
         if (!writeLeaseRecord(dir, HALT_FILE, JSON.stringify(halt), { exclusive: true }))
             throw new Error(`${dir} is not a directory this user owns`);
