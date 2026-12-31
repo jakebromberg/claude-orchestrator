@@ -212,7 +212,7 @@ const RULE_TEXT_MAX = 512;
 function isAgent(command: string): boolean {
   if (isClaudeCommand(command)) return true;
   const { name, args } = programOf(command);
-  const run = name === "node" ? programOf(args.find((w) => !w.startsWith("-")) ?? "").name : name;
+  const run = name === "node" ? programOf(args.find((w) => w !== "" && !w.startsWith("-")) ?? "").name : name;
   return AGENTS.has(run);
 }
 
