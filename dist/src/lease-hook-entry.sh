@@ -48,4 +48,5 @@ else
 fi
 [ -f "$cli" ] || { printf 'claude-orchestrator-lease hook: %s is missing; print the settings entries again and install them\n' "$cli" >&2; exit 0; }
 sp=$PPID
-printf '%s' "$input" | CO_LEASE_SESSION_PID=$sp exec node "$cli" hook
+if [ "$mode" = antigravity ]; then set -- --antigravity; else set --; fi
+printf '%s' "$input" | CO_LEASE_SESSION_PID=$sp exec node "$cli" hook "$@"
