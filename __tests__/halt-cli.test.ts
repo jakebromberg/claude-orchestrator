@@ -316,6 +316,28 @@ describe("a halt or resume and the lock", () => {
     expect(err.filter((l) => l.includes("waiting for another"))).toHaveLength(1);
   });
 
+  it("says it is waiting once, however often it waits", async () => {
+    mkdirSync(lease.dir, { recursive: true, mode: 0o700 });
+    const take = () => tryLockOnce(join(lease.dir, HALT_LOCK), { staleAfterMs: HALT_LOCK_STALE_MS })!;
+    let lock = take();
+    let waited = 0;
+    let waits = 0;
+    const sleep = async (ms: number): Promise<void> => {
+      lease.clock.ms += ms;
+      if ((waited += ms) < 3_000) return;
+      waited = 0;
+      waits++;
+      lock.release();
+    };
+    // Taken again between the writing of the halt and the first freeze pass.
+    const out = (text: string): void => {
+      if (text.includes("lease: halted")) lock = take();
+    };
+    await runHeavyQueue(["halt", "--reason", "x"], deps({ processes: new FakeMachine().deps(), leaseOptions: () => lease.opts({ sleep }), out }));
+    expect(waits).toBe(2);
+    expect(err.filter((l) => l.includes("waiting for another"))).toHaveLength(1);
+  });
+
   it("exits 1 and names a group left stopped by a halt lifted while freezing", async () => {
     const m = new FakeMachine();
     lease.alive.add(150);

@@ -980,16 +980,23 @@ function createHolder(opts: LeaseOptions, cls: LeaseClass, meta: HolderMeta, com
     setChildPid(pid, pgid) {
       if (released || !isPid(pid)) return;
       rec.childPid = pid;
-      if (pgid !== undefined && isPid(pgid)) {
-        rec.pgid = pgid;
-        rec.childStart = positive(opts.processStart?.(pid));
-      }
-      try {
-        // Only a file still there is replaced; a reap between this check and the rename is not detected.
-        if (unlessGone(() => statSync(file))) write();
-      } catch {
-        // The previous record still names this holder.
-      }
+      if (pgid !== undefined && isPid(pgid)) rec.pgid = pgid;
+      delete rec.childStart;
+      const rewrite = (): void => {
+        try {
+          // Only a file still there is replaced; a reap between this check and the rename is not detected.
+          if (unlessGone(() => statSync(file))) write();
+        } catch {
+          // The previous record still names this holder.
+        }
+      };
+      rewrite();
+      if (pgid === undefined || !isPid(pgid)) return;
+      // Reading the start can take seconds, so the child is on the holder first: a front end killed meanwhile keeps its slot.
+      const childStart = positive(opts.processStart?.(pid));
+      if (childStart === undefined) return;
+      rec.childStart = childStart;
+      rewrite();
     },
     setExpiresAt(expiresAt) {
       if (released || rec.expiresAt === undefined || !unlessGone(() => statSync(file))) return;
