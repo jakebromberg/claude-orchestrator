@@ -243,6 +243,7 @@ describe("watchdog", () => {
       ["idle", [900, 50, 900, "S", "clang -c a.c"], []],
       ["stopped", [900, 50, 900, "T", "clang -c a.c"], [900]],
       ["not a compiler", [900, 50, 900, "R", "node server.js --name tsc"], [900]],
+      ["only naming a compiler", [900, 50, 900, "R", "grep tsc build.log"], [900]],
     ])("says nothing of one that is %s", (_name, row, busy) => {
       halt();
       rows = [[50, 1, 50, "S", "zsh"], row];
