@@ -23,7 +23,7 @@ function clock(now, timeZone) {
     return now.toLocaleTimeString("en-US", { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short", ...(timeZone && { timeZone }) });
 }
 /** Control characters (a newline in a `--shell` command, an escape sequence) become spaces, so a cell stays on one line and writes no raw bytes. */
-const oneLine = (text) => text.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
+export const oneLine = (text) => text.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
 /**
  * The program's name in a `ps command=` line: the text before the first argument (whitespace followed by `-` or `/`), then its last path piece.
  * A heuristic: a program path with spaces keeps them, and a bare argument that is not a flag or a path stays in the name.

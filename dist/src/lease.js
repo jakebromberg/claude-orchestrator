@@ -362,7 +362,8 @@ function recordSuspension(dir, record) {
  * under 20 s old, never one resumed under `RESUMED_MIN_RUN_MS` ago, and more holders than the step allows is not a trigger. `leader` is the group leader's command, for the record.
  */
 export function suspendNewest(opts, handle, pgid, leader, stop) {
-    if (!handle.setSuspended)
+    // The owner's halt stops the jobs itself; a stop of the lease's during one would make a group the lease's.
+    if (!handle.setSuspended || readHalt(opts.dir))
         return false;
     // The owner's record is read before the mutex, beside the step snapshot: it settles the tick, and the lease never writes over it.
     const held = suspensionOf(opts.dir, pgid);
@@ -456,6 +457,9 @@ export function resumeOldest(opts, handle, pgid, cont) {
         handle.setSuspended(false, (opts.now ?? Date.now)());
         return "cleared";
     }
+    // During a halt the lease continues nothing.
+    if (readHalt(opts.dir))
+        return undefined;
     const snap = snapshot(opts, HEAVY);
     const lock = tryLockOnce(join(opts.dir, ".mutex"), { staleAfterMs: MUTEX_STALE_MS, now: opts.now });
     if (!lock)
@@ -773,7 +777,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                 sweepDeadTemps(join(opts.dir, d), opts.isAlive ?? pidAlive);
             // The oldest suspended holder whose front end is gone (ESRCH; a stopped one is alive and is left alone) and that no other acquire holds a claim on; its group is continued after the mutex.
             const claimMs = (opts.now ?? Date.now)();
-            if (cls === HEAVY)
+            if (cls === HEAVY && !readHalt(opts.dir))
                 orphan = live.filter((h) => h.suspended && h.pgid !== undefined && !claimHolds(h, claimMs) && !(opts.isAlive ?? pidAlive)(h.pid)).sort(byAge)[0];
             // Claimed under the mutex, so a concurrent acquire does not pick the same group while the claim holds; the mark stays until the leader lookup gives an answer.
             if (orphan) {
