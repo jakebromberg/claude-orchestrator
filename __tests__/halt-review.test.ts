@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { tryLockOnce } from "../src/file-lock.js";
 import { removeHalt, writeHalt } from "../src/halt.js";
 import { freezeJobs, HALT_LOCK, HALT_LOCK_STALE_MS, resumeJobs, withHaltLock, type FreezeReport, type ResumeReport } from "../src/halt-freeze.js";
+import { programOf } from "../src/left-running.js";
 import { leaseStatus, tryAcquireLease } from "../src/lease.js";
 import { processStart, procStart, ps } from "../src/ps.js";
 import { parseSuspensionArgs, readSuspensions, writeSuspension, type SuspensionRecord } from "../src/suspensions.js";
@@ -412,6 +413,8 @@ describe("what is left running", () => {
     ["podman build", "podman"],
     ["/Applications/Xcode beta.app/Contents/Developer/usr/bin/xcodebuild test", "xcodebuild"],
     ["/usr/bin/xcodebuild test TEST_HOST=/d/App.app/Contents/MacOS/App", "xcodebuild"],
+    ["/opt/sbin/docker cp box:/d/App.app/Contents/x .", "docker"],
+    ["/Applications/Docker.app/Contents/MacOS/docker cp box:/d/App.app/Contents/x .", "docker"],
     // Folders with spaces on the way to the executable, inside an app bundle and before it.
     ["/Volumes/My Disk/Xcode beta.app/Contents/Developer/usr/bin/xcodebuild test", "xcodebuild"],
     ["/Applications/Xcode.app/Contents/Developer/My Tools/Other.app/Contents/Developer/usr/bin/xcodebuild test", "xcodebuild"],
@@ -433,6 +436,12 @@ describe("what is left running", () => {
     const report = await freeze();
     expect(m.signals).toEqual([]);
     expect(report.left).toEqual([expect.objectContaining({ why })]);
+  });
+
+  it("reads a very long argument in linear time", () => {
+    const start = performance.now();
+    expect(programOf(`/opt/x/foo ${"a".repeat(100_000)}`).name).toBe("foo");
+    expect(performance.now() - start).toBeLessThan(1_000);
   });
 
   it.each(["grep -r docker src", "echo ssh xcodebuild", "git log --grep push", "git commit -m push", "gh pr view 1", "node merge.js git push", "/bin/sh -c git push origin main"])("freezes %s", async (command) => {
