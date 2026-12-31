@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { leaseSuspension, readSuspensions, removeLeaseSuspension, removeSuspension, suspensionFile, suspensionOf, writeSuspension, type SuspensionRecord } from "../src/suspensions.js";
+import { leaseSuspension, readSuspensions, removeLeaseSuspension, removeSuspension, replaceSuspension, suspensionFile, suspensionOf, writeSuspension, type SuspensionRecord } from "../src/suspensions.js";
 import { failFsCall } from "./helpers/lease.js";
 
 const REC: SuspensionRecord = { pgid: 4242, by: "jake", reason: "demo", at: "2026-10-16T12:00:00.000Z", remindAt: "2026-10-16T14:00:00.000Z", leader: "sleep 100" };
@@ -107,5 +107,25 @@ describe("suspension records", () => {
     expect(removeLeaseSuspension(dir, 4244)).toBe(false);
     expect(removeLeaseSuspension(dir, 4242)).toBe(true);
     expect(readSuspensions(dir).map((r) => r.pgid)).toEqual([4243]);
+  });
+});
+
+describe("a halt's fields (#390)", () => {
+  const record = { pgid: 77, by: "halt", reason: "x", at: new Date(0).toISOString(), remindAt: new Date(0).toISOString(), leader: null, job: "a", label: "s: tests", members: [{ pid: 77, start: 1000 }] };
+  let at: string;
+  beforeEach(() => void (at = mkdtempSync(join(tmpdir(), "halt-record-"))));
+  afterEach(() => rmSync(at, { recursive: true, force: true }));
+
+  it("are read back, and replaced by a later write", () => {
+    writeSuspension(at, record);
+    expect(suspensionOf(at, 77)).toEqual(record);
+    replaceSuspension(at, { ...record, members: [{ pid: 78, start: 2000 }] });
+    expect(suspensionOf(at, 77)!.members).toEqual([{ pid: 78, start: 2000 }]);
+  });
+
+  it.each([[{ members: "x" }], [{ members: [{ pid: "x", start: 1 }] }], [{ job: 4 }]])("are dropped when mistyped: %j", (bad) => {
+    writeSuspension(at, { ...record, ...(bad as object) });
+    expect(suspensionOf(at, 77)).toBeDefined();
+    expect(suspensionOf(at, 77)).not.toHaveProperty(Object.keys(bad)[0]!);
   });
 });

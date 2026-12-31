@@ -120,3 +120,30 @@ export function ancestry<R extends Pick<ProcRow, "pid" | "ppid">>(rows: R[], pid
   }
   return { chain, complete: true };
 }
+
+/** `ps` arguments for the table a halt reads: `PS_TABLE_ARGS`'s columns with the absolute start time in place of the elapsed time and memory. */
+export const PS_START_ARGS = ["-axo", "pid=,ppid=,pgid=,uid=,stat=,lstart=,command="];
+/** The environment `PS_START_ARGS` must run under: `lstart` is written in the locale's language and the local zone otherwise. */
+export const PS_START_ENV = { LC_ALL: "C", TZ: "UTC" };
+
+/** One row of `PS_START_ARGS` output. */
+export interface StartRow {
+  pid: number;
+  ppid: number;
+  pgid: number;
+  uid: number;
+  stat: string;
+  /** Epoch ms the process started, to the second. */
+  startMs: number;
+  command: string;
+}
+
+/** The rows of `PS_START_ARGS` output; a line that is not a row is skipped. */
+export function parseStartTable(_text: string): StartRow[] {
+  throw new Error("not implemented");
+}
+
+/** The rows of `roots` and of everything descended from them through `rows`, parents before children, each once. */
+export function descendants<R extends Pick<ProcRow, "pid" | "ppid">>(_rows: R[], _roots: Iterable<number>): R[] {
+  throw new Error("not implemented");
+}

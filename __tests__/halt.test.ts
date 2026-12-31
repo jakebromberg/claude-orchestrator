@@ -6,7 +6,9 @@ import { HALT_FILE, readHalt, removeHalt, writeHalt } from "../src/halt.js";
 import { backfillable, BLOCKED_REASONS } from "../src/lease-blocked.js";
 import { formatNoSlot } from "../src/lease-messages.js";
 import { computeQueueStats, REASON_NAMES, type StatEvent } from "../src/lease-stats.js";
-import { acquireLease, acquireSessionLease, haltQueue, leaseStatus, resumeQueue, tryAcquireLease, type HolderMeta, type LeaseOptions } from "../src/lease.js";
+import { acquireLease, acquireSessionLease, haltQueue, leaseStatus, resumeOldest, resumeQueue, suspendNewest, tryAcquireLease, type HolderMeta, type LeaseOptions } from "../src/lease.js";
+import { writeSuspension } from "../src/suspensions.js";
+import { scriptedHeadroomSampler, scriptedPressureSampler } from "../src/testing.js";
 import { plantHolder, scriptedLease, unwritableLeaseDir, type ScriptedLease } from "./helpers/lease.js";
 
 /** The owner's halt switch (#389). */
@@ -295,5 +297,53 @@ describe("the statistics", () => {
     expect(stats.timeouts).toEqual({ total: 0, maxWait: 0, stopped: 0, diskFull: 0, simulator: 0 });
     expect(stats.hours.waited).toBeCloseTo(60_000 / 3_600_000);
     expect(stats.reasons.byReason.find((r) => r.reason === "halted")).toMatchObject({ jobs: 1 });
+  });
+});
+
+describe("the governor during a halt (#390)", () => {
+  const record = { pgid: 5000, by: "lease", reason: "CPU 99% busy", at: new Date(0).toISOString(), remindAt: new Date(0).toISOString(), leader: "sleep 100" };
+
+  it("continues nothing until the halt is lifted", async () => {
+    const got = await acquireLease(opts(), meta({ suspendable: true }));
+    if (!("leased" in got)) throw new Error("not admitted");
+    got.setSuspended!(true);
+    writeSuspension(dir, record);
+    await halt();
+    const sent: number[] = [];
+    const cont = (g: number) => (sent.push(g), true);
+    // Everything else it needs to resume holds: CPU rules off, plenty of memory, and nothing else running.
+    const calm = () => opts({ cpuRules: false, headroom: scriptedHeadroomSampler({ level: "normal", step: 4, signals: { level: "normal", freePct: 60 } }) });
+    expect(resumeOldest(calm(), got, 5000, cont)).toBeUndefined();
+    expect(sent).toEqual([]);
+    resumeQueue(opts());
+    expect(resumeOldest(calm(), got, 5000, cont)).toBe("resumed");
+    expect(sent).toEqual([5000]);
+  });
+
+  it("stops nothing", async () => {
+    const first = await acquireLease(opts(), meta());
+    lease.clock.ms += 1_000;
+    const newest = await acquireLease(opts(), meta({ suspendable: true }));
+    if (!("leased" in first) || !("leased" in newest)) throw new Error("not admitted");
+    lease.clock.ms += 30_000;
+    await halt();
+    const sent: number[] = [];
+    const tick = () => suspendNewest(opts({ level: scriptedPressureSampler("critical"), cpuTimes: undefined }), newest, 5000, "x", (g) => (sent.push(g), true));
+    expect(tick()).toBe(false);
+    resumeQueue(opts());
+    expect(tick()).toBe(true);
+  });
+
+  it("does not continue a dead owner's group", async () => {
+    plantHolder(lease, "dead", { pid: 4242, pgid: 5000, childPid: process.pid, suspended: true });
+    writeSuspension(dir, record);
+    await halt();
+    const asked: number[] = [];
+    tryAcquireLease(opts({ processCommand: (g) => (asked.push(g), "other") }), meta());
+    expect(asked).toEqual([]);
+    expect(JSON.parse(readFileSync(join(dir, "holders", "dead.json"), "utf-8"))).not.toHaveProperty("claimedAt");
+    resumeQueue(opts());
+    tryAcquireLease(opts({ processCommand: (g) => (asked.push(g), "other") }), meta());
+    expect(asked).toEqual([5000]);
   });
 });

@@ -7,7 +7,9 @@ import { parseHeavyQueueArgs, runHeavyQueue } from "../src/cli-heavy-queue.js";
 import { readHalt, writeHalt } from "../src/halt.js";
 import { renderQueue } from "../src/heavy-queue-watch.js";
 import { cliLeaseDeps, type LeaseCliDeps, type StatusView } from "../src/lease-run.js";
-import { scriptedLease, unwritableLeaseDir, type ScriptedLease } from "./helpers/lease.js";
+import { suspensionOf } from "../src/suspensions.js";
+import { CALLER, FakeMachine } from "./helpers/fake-machine.js";
+import { plantHolder, plantTicket, scriptedLease, unwritableLeaseDir, type ScriptedLease } from "./helpers/lease.js";
 
 /** `heavy-queue halt` and `resume`, and what `run`, `status` and `watch` say during a halt (#389). */
 class FakeChild extends EventEmitter {
@@ -38,6 +40,8 @@ const deps = (over: Partial<LeaseCliDeps> = {}): LeaseCliDeps => ({
   ancestors: () => [],
   spawn: () => (spawned++, child),
   governor: undefined,
+  // Absent unless a test gives one, so no test can reach a real process.
+  processes: undefined,
   env: {},
   cwd: tmp,
   out: (t) => out.push(t),
@@ -95,6 +99,74 @@ describe("halt and resume", () => {
     expect(await run("halt", "--reason", "x")).toBe(1);
     expect(err.join("\n")).toContain("could not halt");
     expect(printed()).toBe("");
+  });
+});
+
+describe("halt and resume with running jobs (#390)", () => {
+  let m: FakeMachine;
+  const machineDeps = (): LeaseCliDeps => deps({ processes: m.deps() });
+  const on = (...argv: string[]): Promise<number> => runHeavyQueue(argv, machineDeps());
+
+  beforeEach(() => {
+    m = new FakeMachine();
+    m.now = lease.clock.ms;
+    m.add({ pid: 150, ppid: CALLER.shell, pgid: 150, command: "node cli-heavy-queue.js run" }, { pid: 200, ppid: 150, pgid: 200, command: "/bin/sh -c make" }, { pid: 300, ppid: 1, pgid: 300, command: "xcodebuild test" });
+    lease.alive.add(150);
+    plantHolder(lease, "a", { pid: 150, childPid: 200, pgid: 200, command: "s: tests", startedAt: lease.clock.ms - 65_000 });
+  });
+
+  it("freezes on halt, says what it froze, and continues it on resume", async () => {
+    expect(await on("halt", "--reason", "video call")).toBe(0);
+    expect(printed()).toContain("frozen: s: tests (running 1:05, 1 process group)");
+    expect(m.stopped()).toEqual([200]);
+    out = [];
+    plantTicket(lease, "w", 1);
+    lease.clock.ms += 90_000;
+    m.now = lease.clock.ms;
+    expect(await on("resume")).toBe(0);
+    expect(m.stopped()).toEqual([]);
+    expect(printed()).toContain("continued: s: tests (frozen 1:30)");
+    expect(printed()).toContain("1 waiting in the queue");
+    expect(printed()).toContain("rerun it before suspecting the code");
+    expect(readHalt(lease.dir)).toBeUndefined();
+  });
+
+  it("names a job it leaves running, with the front end's pid", async () => {
+    m.proc(200).command = "docker build .";
+    expect(await on("halt", "--reason", "x")).toBe(0);
+    expect(printed()).toContain("left running: s: tests (docker, running 1:05, front end pid 150); cancel it if it must not run");
+    expect(m.signals).toEqual([]);
+  });
+
+  it("exits 1 and names a group it could not freeze", async () => {
+    m.beforeSignal = () => {
+      throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    };
+    expect(await on("halt", "--reason", "x")).toBe(1);
+    expect(printed()).toContain("not frozen: s: tests, process group 200: kill EPERM");
+    expect(readHalt(lease.dir)).toBeDefined();
+  });
+
+  it("keeps the halt when a group cannot be continued, and a second resume finishes", async () => {
+    await on("halt", "--reason", "x");
+    m.beforeSignal = () => {
+      throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+    };
+    expect(await on("resume")).toBe(1);
+    expect(readHalt(lease.dir)).toBeDefined();
+    expect(suspensionOf(lease.dir, 200)).toBeDefined();
+    expect(err.join("\n")).toContain("still halted");
+    m.beforeSignal = () => {};
+    expect(await on("resume")).toBe(0);
+    expect(readHalt(lease.dir)).toBeUndefined();
+    expect(m.stopped()).toEqual([]);
+  });
+
+  it("continues what a halt froze even when the halt record is gone", async () => {
+    await on("halt", "--reason", "x");
+    rmSync(join(lease.dir, "halt.json"));
+    expect(await on("resume")).toBe(0);
+    expect(m.stopped()).toEqual([]);
   });
 });
 
