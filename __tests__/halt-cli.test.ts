@@ -120,9 +120,9 @@ describe("halt and resume with running jobs (#390)", () => {
     expect(printed()).toContain("frozen: s: tests (running 1:05, 1 process group)");
     expect(m.stopped()).toEqual([200]);
     out = [];
-    plantTicket(lease, "w", 1);
     lease.clock.ms += 90_000;
     m.now = lease.clock.ms;
+    plantTicket(lease, "w", 1);
     expect(await on("resume")).toBe(0);
     expect(m.stopped()).toEqual([]);
     expect(printed()).toContain("continued: s: tests (frozen 1:30)");
@@ -160,6 +160,18 @@ describe("halt and resume with running jobs (#390)", () => {
     expect(await on("resume")).toBe(0);
     expect(readHalt(lease.dir)).toBeUndefined();
     expect(m.stopped()).toEqual([]);
+  });
+
+  it.each([
+    ["halt", ["halt", "--reason", "x"], "could not freeze"],
+    ["resume", ["resume"], "could not resume"],
+  ])("%s exits 1 and stays halted when the process table cannot be read", async (_verb, argv, says) => {
+    await on("halt", "--reason", "x");
+    const blind = deps({ processes: { ...m.deps(), ps: () => { throw new Error("ps timed out"); } } });
+    expect(await runHeavyQueue(argv, blind)).toBe(1);
+    expect(err.join("\n")).toContain(says);
+    expect(readHalt(lease.dir)).toBeDefined();
+    expect(suspensionOf(lease.dir, 200)).toBeDefined();
   });
 
   it("continues what a halt froze even when the halt record is gone", async () => {

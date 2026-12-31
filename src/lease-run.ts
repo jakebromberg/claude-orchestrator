@@ -17,7 +17,7 @@ import { StatsCache, summarizeQueue, type QueueSummary } from "./lease-stats.js"
 import { weightFor } from "./lease-weights.js";
 import { acquireLease, defaultLeaseOptions, leaseStatus, PROCESS_COMMAND_TIMEOUT_MS, resumeOldest, SUSPEND_MIN_RUN_MS, suspendNewest, type HolderInfo, type LeaseOptions, type LeasePriority, type LeaseStatus } from "./lease.js";
 import { formatAdmitted, formatHalted, formatRefusal, refusalExitCode, seconds, throttledProgress } from "./lease-messages.js";
-import { psAncestors, runsTool, signalGroup, XCODE_TOOLS } from "./ps.js";
+import { ps, PS_START_ARGS, PS_START_ENV, psAncestors, runsTool, signalGroup, XCODE_TOOLS } from "./ps.js";
 import { sampleUnowned, type UnownedMemory } from "./unowned-memory.js";
 import { removeLeaseSuspension } from "./suspensions.js";
 
@@ -29,6 +29,8 @@ const NICE = "/usr/bin/nice";
 const NICE_INCREMENT = "10";
 const EX_CONFIG = 78;
 const GOVERN_MS = 2_000;
+/** A halt runs on a loaded machine, so its `ps` gets longer than the lease's own. */
+const HALT_PS_TIMEOUT_MS = 10_000;
 /** Commands whose work runs outside their own process group, so SIGSTOP would pause only the client (heavy-queue's `UNSUSPENDABLE`). */
 const NEVER_SUSPEND = [...XCODE_TOOLS, "docker", "podman", "ssh"];
 
@@ -395,6 +397,12 @@ export function cliLeaseDeps(err: (line: string) => void, base: { env?: NodeJS.P
     queueSummary: (opts, status) => summaries.get(opts, status),
     unowned: (opts, sessionPids, leasedRoots) => sampleUnowned({ dir: opts.dir, now: opts.now }, sessionPids, leasedRoots),
     ancestors: () => psAncestors(process.ppid, ANCESTOR_DEPTH),
+    processes: {
+      ps: () => ps(PS_START_ARGS, { timeoutMs: HALT_PS_TIMEOUT_MS, env: PS_START_ENV }),
+      kill: (pid, signal) => void process.kill(pid, signal),
+      pid: process.pid,
+      uid: process.getuid?.(),
+    },
     governor: { every: (fn, ms) => { const t = setInterval(fn, ms); t.unref(); return () => clearInterval(t); } },
     spawn: (file, fileArgs, opts) => spawn(file, fileArgs, { stdio: "inherit", env: opts.env, detached: opts.detached }),
     env,

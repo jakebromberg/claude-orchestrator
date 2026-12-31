@@ -40,6 +40,7 @@ export class FakeMachine {
   now = STARTED + 3_600_000;
   /** Runs before a signal is applied; a throw is the signal call failing. */
   beforeSignal: (pid: number, signal: string) => void = () => {};
+  beforeScan: () => void = () => {};
   afterScan: () => void = () => {};
 
   add(...procs: FakeProc[]): void {
@@ -67,6 +68,7 @@ export class FakeMachine {
   deps(): HaltProcessDeps {
     return {
       ps: () => {
+        this.beforeScan();
         const text = this.procs.map((p) => `${p.pid} ${p.ppid} ${p.pgid} ${p.uid ?? 501} ${p.stat ?? "S"} ${lstart(p.start ?? STARTED)}     ${p.command}`).join("\n");
         this.afterScan();
         return text;
