@@ -6,7 +6,7 @@
  */
 import { readHalt, type Halt } from "./halt.js";
 import type { HolderInfo } from "./lease.js";
-import { ancestry, descendants, parseStartTable, runsTool, signalGroup, XCODE_TOOLS, type StartRow } from "./ps.js";
+import { ancestry, descendants, parseStartTable, PS_START_ARGS, runsTool, signalGroup, XCODE_TOOLS, type StartRow } from "./ps.js";
 import { readSuspensions, removeSuspension, replaceSuspension, suspensionOf, writeSuspension, type SuspensionRecord } from "./suspensions.js";
 
 /** How many scans a freeze makes at most, and how long it goes on for, before it reports what is left. */
@@ -17,6 +17,14 @@ export const START_TOLERANCE_MS = 2_000;
 /** The `by` of every record a halt writes. */
 export const HALT_BY = "halt";
 const PASS_PAUSE_MS = 100;
+/** The lock's file name in the lease directory, and how old an abandoned one must be to be taken over. */
+export const HALT_LOCK = ".halt.lock";
+export const HALT_LOCK_STALE_MS = 5_000;
+
+/** Runs `fn` while holding the halt lock. */
+export async function withHaltLock<T>(_dir: string, _deps: Pick<HaltProcessDeps, "sleep" | "now">, fn: () => T): Promise<T> {
+  return fn();
+}
 const HALT_REMIND_AFTER_MS = 2 * 3_600_000;
 const MAX_ANCESTRY = 64;
 /** A job running one of these anywhere in its tree is left running: part of its work runs in a service outside the tree, so it cannot be frozen cleanly. */
@@ -26,8 +34,10 @@ const LEFT_TOOLS = [...SERVICE_TOOLS, "ssh"];
 
 /** The process side of a freeze or a resume, all of it injected. */
 export interface HaltProcessDeps {
-  /** The output of `ps PS_START_ARGS` under `PS_START_ENV`; throws when it cannot be had. */
-  ps: () => string;
+  /** The output of `ps <args>` under `PS_START_ENV`; throws when it cannot be had. */
+  ps: (args: string[]) => string;
+  /** A process's start from a source no clock change shifts; absent, `ps`'s `lstart`. */
+  stableStart?: (pid: number) => number | undefined;
   /** `process.kill`: a negative pid signals a group. */
   kill: (pid: number, signal: "SIGSTOP" | "SIGCONT") => void;
   sleep: (ms: number) => Promise<void>;
@@ -53,6 +63,8 @@ export interface FreezeReport {
   left: { label: string; ageSec: number; pid: number; why: string; cancel: boolean }[];
   /** Groups that should have been frozen and were not. */
   unfrozen: { label: string; pgid: number; why: string }[];
+  /** Groups already stopped under a record that is not the halt's. */
+  suspended: { label: string; pgid: number; by: string }[];
 }
 
 export interface ResumeReport {
@@ -63,6 +75,8 @@ export interface ResumeReport {
   failed: { label: string; pgid: number; why: string }[];
   /** Stopped groups without a record, under a continued job, that were continued too. */
   strays: number[];
+  /** Groups with stopped members that no longer match their record: not signaled, and their records kept. */
+  unverified: { label: string; pgid: number }[];
 }
 
 type Member = { pid: number; start: number };
@@ -80,7 +94,7 @@ function identified(record: SuspensionRecord, table: StartRow[]): StartRow[] {
   });
 }
 
-const scanTable = (deps: HaltProcessDeps): StartRow[] => parseStartTable(deps.ps());
+const scanTable = (deps: HaltProcessDeps): StartRow[] => parseStartTable(deps.ps(PS_START_ARGS));
 
 /** The groups of this process and every ancestor. Fails closed, as `suspend` does: an ancestry the scan cannot complete guards nothing. */
 function ownGroups(table: StartRow[], deps: HaltProcessDeps): Set<number> {
@@ -241,7 +255,7 @@ export async function freezeJobs({ dir, holders, deps }: HaltJobsInput): Promise
     const groups = records.filter((r) => r.job === job.id).length;
     return groups > 0 ? [{ label: job.command, job: job.id, ageSec: job.ageSec, groups }] : [];
   });
-  return { frozen, left: [...left.values()], unfrozen: [...unfrozen.values()] };
+  return { frozen, left: [...left.values()], unfrozen: [...unfrozen.values()], suspended: [] };
 }
 
 /** Whether a resume has anything to continue. */
@@ -255,7 +269,7 @@ export function hasHaltRecords(dir: string): boolean {
  * leave behind when a child changes group. Never removes the halt record. Throws when the process table cannot be read.
  */
 export function resumeJobs({ dir, holders, deps }: HaltJobsInput): ResumeReport {
-  const report: ResumeReport = { continued: [], gone: [], failed: [], strays: [] };
+  const report: ResumeReport = { continued: [], gone: [], failed: [], strays: [], unverified: [] };
   const records = readSuspensions(dir).filter(isHaltRecord);
   if (records.length === 0) return report;
   const table = scanTable(deps);

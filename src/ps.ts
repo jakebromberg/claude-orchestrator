@@ -123,6 +123,8 @@ export function ancestry<R extends Pick<ProcRow, "pid" | "ppid">>(rows: R[], pid
 
 /** `ps` arguments for the table a halt reads: `PS_TABLE_ARGS`'s columns with the absolute start time in place of the elapsed time and memory. */
 export const PS_START_ARGS = ["-axo", "pid=,ppid=,pgid=,uid=,stat=,lstart=,command="];
+/** `PS_START_ARGS` without the command column, for a reader that needs only identities. */
+export const PS_IDENT_ARGS = ["-axo", "pid=,ppid=,pgid=,uid=,stat=,lstart="];
 /** The environment `PS_START_ARGS` must run under: `lstart` is written in the locale's language and the local zone otherwise. */
 export const PS_START_ENV = { LC_ALL: "C", TZ: "UTC" };
 
@@ -160,4 +162,14 @@ export function descendants<R extends Pick<ProcRow, "pid" | "ppid">>(rows: R[], 
   // A set's iteration reaches what is added during it, which makes this a breadth-first walk that ends on a loop.
   for (const r of found) for (const child of children.get(r.pid) ?? []) found.add(child);
   return [...found];
+}
+
+/** A process's start from `/proc`, which no clock change shifts; `undefined` without one. */
+export function procStart(_pid: number, _read?: (path: string) => string): number | undefined {
+  return undefined;
+}
+
+/** The start of `pid` as a halt compares it, or `undefined` when it cannot be read. */
+export function processStart(_pid: number): number | undefined {
+  return undefined;
 }

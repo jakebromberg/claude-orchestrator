@@ -40,8 +40,13 @@ export class FakeMachine {
   now = STARTED + 3_600_000;
   /** Runs before a signal is applied; a throw is the signal call failing. */
   beforeSignal: (pid: number, signal: string) => void = () => {};
+  /** Run around each scan of the whole table, not around a lookup of one pid. */
   beforeScan: () => void = () => {};
   afterScan: () => void = () => {};
+  /** A start source that no clock change shifts, as `/proc` is on Linux. */
+  stableStart?: (pid: number) => number | undefined;
+  /** The `ps` arguments of every call. */
+  scans: string[][] = [];
 
   add(...procs: FakeProc[]): void {
     this.procs.push(...procs);
@@ -62,17 +67,23 @@ export class FakeMachine {
   /** A heavy-queue job: its front end (pid `front`, in the session's group) and its child leading group `child`. */
   job(id: string, label: string, front: number, child: number, command = "/bin/sh -c npm test"): void {
     this.add({ pid: front, ppid: CALLER.shell, pgid: front, command: "node cli-heavy-queue.js run" }, { pid: child, ppid: front, pgid: child, command });
-    this.holders.push({ id, pid: front, childPid: child, pgid: child, command: label, cwd: "/", startedAt: this.now - 90_000, level: "normal", ageSec: 90 });
+    this.holders.push({ id, pid: front, childPid: child, pgid: child, childStart: STARTED, command: label, cwd: "/", startedAt: this.now - 90_000, level: "normal", ageSec: 90 });
   }
 
   deps(): HaltProcessDeps {
     return {
-      ps: () => {
-        this.beforeScan();
-        const text = this.procs.map((p) => `${p.pid} ${p.ppid} ${p.pgid} ${p.uid ?? 501} ${p.stat ?? "S"} ${lstart(p.start ?? STARTED)}     ${p.command}`).join("\n");
-        this.afterScan();
+      ps: (args) => {
+        this.scans.push(args);
+        const only = args.includes("-p") ? Number(args[args.indexOf("-p") + 1]) : undefined;
+        const commands = args.some((a) => a.includes("command="));
+        if (only === undefined) this.beforeScan();
+        const rows = this.procs.filter((p) => only === undefined || p.pid === only);
+        if (rows.length === 0) throw new Error("ps: no such process");
+        const text = rows.map((p) => `${p.pid} ${p.ppid} ${p.pgid} ${p.uid ?? 501} ${p.stat ?? "S"} ${lstart(p.start ?? STARTED)}${commands ? `     ${p.command}` : ""}`).join("\n");
+        if (only === undefined) this.afterScan();
         return text;
       },
+      ...(this.stableStart && { stableStart: this.stableStart }),
       kill: (pid, signal) => {
         this.beforeSignal(pid, signal);
         const hit = this.procs.filter((p) => (pid < 0 ? p.pgid === -pid : p.pid === pid));

@@ -39,7 +39,7 @@ describe("freeze", () => {
     expect(stops()).toEqual([200, 210, 220]);
     expect(recorded()).toEqual([200, 210, 220]);
     expect(m.stopped()).toEqual([200, 205, 210, 220]);
-    expect(report).toEqual({ frozen: [{ label: "s: tests", job: "a", ageSec: 90, groups: 3 }], left: [], unfrozen: [] });
+    expect(report).toEqual({ frozen: [{ label: "s: tests", job: "a", ageSec: 90, groups: 3 }], left: [], unfrozen: [], suspended: [] });
   });
 
   it("writes each record, with its members and their start times, before its signal", async () => {
@@ -116,7 +116,7 @@ describe("freeze", () => {
     expect(m.signals).toEqual([]);
   });
 
-  it("stops freezing when the halt is lifted part way", async () => {
+  it("stops freezing when the halt is lifted part way, and continues what it stopped", async () => {
     tree();
     m.beforeSignal = (pid) => {
       if (pid !== -200) return;
@@ -125,6 +125,8 @@ describe("freeze", () => {
     };
     await freeze();
     expect(stops()).not.toContain(230);
+    expect(m.stopped()).toEqual([]);
+    expect(recorded()).toEqual([]);
   });
 
   it("freezes again what a second halt finds running, and re-records nothing else", async () => {
