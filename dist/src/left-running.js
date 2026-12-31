@@ -6,21 +6,25 @@
 import { onlyCompiles } from "./xcodebuild.js";
 /** Programs whose work runs in a service outside the job's tree, so freezing the client does not stop it. */
 const SERVICE_TOOLS = new Set(["xcodebuild", "simctl", "docker", "docker-compose", "podman", "podman-compose"]);
-/** The executable's directory (an app bundle's may hold spaces), its basename, and the rest of the command line. */
-const PROGRAM = /^(?:\/(?:(?! [-/]).)*\.app\/Contents\/)?(?:[^ ]*\/)?([^ /]+)(?: +(.*))?$/;
+/**
+ * The executable's directory (an app bundle's may hold spaces), its basename, and the rest of the command line. The
+ * directory never runs past a space that follows a file in a `bin` or `Contents/MacOS` folder: that file is the
+ * executable, and a later `.app/Contents/` path is one of its arguments.
+ */
+const PROGRAM = /^(?:\/(?:(?! [-/])(?!(?<=\/(?:s?bin|Contents\/MacOS)\/[^ /]+) ).)*\.app\/Contents\/)?(?:[^ ]*\/)?([^ /]+)(?: +(.*))?$/;
 /** `ssh ... git-upload-pack '<repo>'`: the far end of a fetch, which changes nothing there. */
 const FETCH = /\sgit-upload-pack\s+('[^']*'|[^\s;&|]+)\s*$/;
 /** Options of `git`, `gh` and `xcrun` whose value is the next word. */
 const TAKES_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "-R", "--repo", "-sdk", "--sdk", "--toolchain"]);
 /** The words of `args` that are neither options, their values, nor paths: a command's subcommands. */
 function subcommands(args) {
-    return args.filter((word, i) => !word.startsWith("-") && !TAKES_VALUE.has(args[i - 1] ?? "") && !word.includes("/"));
+    return args.filter((word, i) => word !== "" && !word.startsWith("-") && !TAKES_VALUE.has(args[i - 1] ?? "") && !word.includes("/"));
 }
-/** A process's program (the basename of its executable) and argument words. `xcrun` is read as the tool it runs. */
+/** A process's program (the basename of its executable) and argument words, an empty argument (two spaces in `ps`) as `""`. `xcrun` is read as the tool it runs. */
 export function programOf(command) {
     const found = PROGRAM.exec(command);
     const name = found?.[1] ?? "";
-    const args = found?.[2]?.split(/\s+/) ?? [];
+    const args = found?.[2]?.split(/\s/) ?? [];
     const at = name === "xcrun" ? args.findIndex((word, i) => !word.startsWith("-") && !TAKES_VALUE.has(args[i - 1] ?? "")) : -1;
     return at < 0 ? { name, args } : programOf(args.slice(at).join(" "));
 }

@@ -1,4 +1,4 @@
-/** A process's program (the basename of its executable) and argument words. `xcrun` is read as the tool it runs. */
+/** A process's program (the basename of its executable) and argument words, an empty argument (two spaces in `ps`) as `""`. `xcrun` is read as the tool it runs. */
 export declare function programOf(command: string): {
     name: string;
     args: string[];
