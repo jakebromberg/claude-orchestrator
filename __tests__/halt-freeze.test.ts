@@ -440,6 +440,7 @@ describe("what a freeze rule may never touch", () => {
     ["claude", [{ command: "/u/bin/claude -p file-watch" }]],
     ["agy", [{ command: "agy --resume file-watch" }]],
     ["codex run by node", [{ command: "node /opt/bin/codex file-watch" }]],
+    ["codex run by node after an empty argument", [{ command: "node --title  /opt/bin/codex file-watch" }]],
     ["an agent's child", [{ pid: 299, pgid: 299, command: "claude" }, { ppid: 299, command: "file-watch" }]],
     ["tmux", [{ command: "tmux: server file-watch" }]],
     ["screen", [{ command: "SCREEN -S file-watch" }]],

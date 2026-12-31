@@ -411,7 +411,16 @@ describe("what is left running", () => {
     // Its arguments would read as an `xcodebuild` that only compiles.
     ["podman build", "podman"],
     ["/Applications/Xcode beta.app/Contents/Developer/usr/bin/xcodebuild test", "xcodebuild"],
+    ["/usr/bin/xcodebuild test TEST_HOST=/d/App.app/Contents/MacOS/App", "xcodebuild"],
+    // Folders with spaces on the way to the executable, inside an app bundle and before it.
+    ["/Volumes/My Disk/Xcode beta.app/Contents/Developer/usr/bin/xcodebuild test", "xcodebuild"],
+    ["/Applications/Xcode.app/Contents/Developer/My Tools/Other.app/Contents/Developer/usr/bin/xcodebuild test", "xcodebuild"],
     ["git push origin main", "git push"],
+    // An empty argument, which `ps` shows as two spaces.
+    ["git -C  push", "git push"],
+    ["git -C /r  push", "git push"],
+    ["gh -R  pr merge 1", "gh pr merge"],
+    ["gh pr  merge 1", "gh pr merge"],
     ["/usr/bin/git -C /r -c a=b push", "git push"],
     ["git-receive-pack '/r'", "git-receive-pack"],
     ["gh pr merge 1 --rebase", "gh pr merge"],
@@ -477,6 +486,15 @@ describe("an xcodebuild under a job (#396)", () => {
     ["install DSTROOT=/d", "left"],
     ["installsrc SRCROOT=/d", "left"],
     ["-scheme App installhdrs", "left"],
+    // `ps` shows an empty value as two spaces, and the word after it is still an action.
+    ["-scheme App -testPlan  test", "left"],
+    ["-configuration  test", "left"],
+    ["-xcconfig  test-without-building", "left"],
+    ["-scheme App -testPlan  build", "frozen"],
+    // A later `.app/Contents/` path is an argument, not the program.
+    ["test TEST_HOST=/d/App.app/Contents/MacOS/App", "left"],
+    ["install DSTROOT=/d/App.app/Contents/x", "left"],
+    ["build TEST_HOST=/d/App.app/Contents/MacOS/App", "frozen"],
     // Options that are not a build.
     ["-exportArchive -archivePath /d/a.xcarchive -exportPath /d", "left"],
     ["-exportNotarizedApp -archivePath /d/a.xcarchive", "left"],
@@ -504,6 +522,12 @@ describe("an xcodebuild under a job (#396)", () => {
     under("xcrun -sdk iphonesimulator xcodebuild -scheme App build");
     await freeze();
     expect(stops()).toEqual([200]);
+  });
+
+  it("keeps an empty value when it is run through xcrun", async () => {
+    under("xcrun xcodebuild -scheme App -testPlan  test");
+    const report = await freeze();
+    expect(report.left.map((l) => l.why)).toEqual(["xcodebuild"]);
   });
 
   it("does not freeze a job that also runs simctl", async () => {
