@@ -24,6 +24,9 @@
  * (3) A heavy segment that the machine's light rules (`light.json`, `lease-weights.ts`) cover whole takes no slot. In doubt (an uncovered segment, a
  * simulator run, a directory change the hook cannot follow, a bad file) the command stays heavy.
  *
+ * While the owner's halt is in force (`halt.ts`) no heavy command waits here: it is rerouted to the queue at once, background calls included, and a
+ * halt that begins during a wait ends it at the next poll. Light rules do not apply during a halt, in either hook.
+ *
  * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorHookCommand`, same two rules):
  * `xcodebuild` with a `test` or `test-without-building` action and a destination that names an iOS simulator (or a bare `id=`, taken as
  * one) or `-sdk iphonesimulator`, a repo's iOS test wrapper script (`scripts/ios-unit-tests.sh`), or `simctl boot`; a `platform=macOS` destination is not one.

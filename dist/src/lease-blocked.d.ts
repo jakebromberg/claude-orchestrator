@@ -4,7 +4,7 @@
  * a poll back, and keeps the per-ticket bookkeeping that turns polls into events. Imports only types from `lease.ts`.
  */
 /** The conditions that can hold a ticketed waiter's poll back, in the fixed order a reason list is written. */
-export declare const BLOCKED_REASONS: readonly ["memory", "slots", "cpu", "spacing", "suspended", "behindGated", "ahead", "exclusive", "step0"];
+export declare const BLOCKED_REASONS: readonly ["memory", "slots", "cpu", "spacing", "suspended", "behindGated", "ahead", "exclusive", "step0", "halted"];
 export type BlockedReason = (typeof BLOCKED_REASONS)[number];
 /** Which of a gated ticket's gates failed at one poll. */
 export interface GateFailures {
@@ -33,6 +33,8 @@ export interface BlockInputs {
     /** Set only for a gated waiter. */
     gate?: GateFailures;
     behindGated: boolean;
+    /** The owner's halt held the poll (`attempt()`'s `halted`). */
+    halted?: boolean;
     step: number;
     /** Weight mode: the figures below are bytes, and `exclusive` applies. Count mode leaves the byte fields out of the event. */
     weighed: boolean;

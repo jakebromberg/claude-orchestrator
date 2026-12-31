@@ -20,6 +20,7 @@ import { sweepDeadTemps, writeFileAtomic } from "./atomic-write.js";
 import { isWithinWindow, tryLockOnce } from "./file-lock.js";
 import { headroomCapacity, heavyBudget, MAX_STEP, RAMP_MS, sessionHeadroomCapacity, simulatorCapacity } from "./headroom.js";
 import { defaultHeadroomSampler, levelView } from "./headroom-sampler.js";
+import { haltView, readHalt, removeHalt, writeHalt } from "./halt.js";
 import { ensureOwnSubdir, isOwnDir, readLeaseRecord, readOwnFile } from "./lease-dir.js";
 import { BlockedTracker, describeBlock, describeJoin } from "./lease-blocked.js";
 import { leaseEventSink } from "./lease-events.js";
@@ -723,6 +724,14 @@ function weigh(opts, cls, { step, capacity = 0, signals }, live) {
     return { usable, budget, of, report, free };
 }
 /**
+ * The halt that holds a new admission in `cls`, or `undefined`. Sessions are not affected. Neither is a command that runs
+ * under a live heavy holder: a job left running during a halt would otherwise deadlock on its own nested command.
+ */
+function haltFor(opts, cls) {
+    const halt = cls === SESSIONS ? undefined : readHalt(opts.dir);
+    return halt && !heavyHolderOf(opts, opts.inheritedHolderId) ? halt : undefined;
+}
+/**
  * One admission attempt for a holder class: sample the step, then weigh and write holders under the mutex. Weights are bytes when the class
  * has a `budget` and the reading carries the machine's memory (the unmatched weight, a fixed `unmatchedBytes` capped at `usable`, stands in for a missing one),
  * else every weight is 1 and the budget is the capacity, which is the count rule. Admission is FIFO: a waiter (`ticketId` set) is
@@ -730,7 +739,8 @@ function weigh(opts, cls, { step, capacity = 0, signals }, live) {
  * is live or ahead and the step is above 0 (a command heavier than the budget runs alone, and a head-of-line waiter blocks
  * lighter ones behind it), and a refused one writes or refreshes its ticket. Without a `ticketId` (`tryAcquireLease`) it is admitted
  * only when it fits and no ticket counts as ahead, and writes none. Caller code (`warn`, `onEvent`) runs only after the mutex is released,
- * so a slow callback cannot outlive its staleness window. `from` carries what the two acquires of a simulator command share: the id of the holder written, its `parent`, and whether its ticket `holdsHeavy`.
+ * so a slow callback cannot outlive its staleness window. While `haltFor` returns a halt nothing is admitted, the no-wedge case included, and only a
+ * borrow of a live holder passes; a refused waiter still writes its ticket. `from` carries what the two acquires of a simulator command share: the id of the holder written, its `parent`, and whether its ticket `holdsHeavy`.
  */
 function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
     const snap = snapshot(opts, cls);
@@ -828,8 +838,9 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                 const behindGated = gated && others.some((t) => t.gated);
                 // No-wedge: with nothing live, the oldest gated ticket is admitted past its gates, except at step 0 (capacity 0 already refuses there; the clause keeps the rule true if a policy ever gives step 0 a slot).
                 const gate = gated ? gateFailures(opts, live, nowMs) : undefined;
+                const halted = haltFor(opts, cls);
                 const ready = gate === undefined || !(gate.cpu || gate.spacing || gate.suspended) || (live.length === 0 && snap.step > 0);
-                if (ready && !behindGated && fits && slotsFree && (ticketId !== undefined || ahead.length === 0)) {
+                if (!halted && ready && !behindGated && fits && slotsFree && (ticketId !== undefined || ahead.length === 0)) {
                     if (gated)
                         writeMark(opts.dir, "lastAdmit", nowMs);
                     r = { kind: "admitted", handle: createHolder(opts, cls, meta, command, admission, from?.holderId, from?.parent) };
@@ -851,6 +862,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                                 const liveWeight = live.reduce((sum, x) => sum + weightOf(x), 0);
                                 const head = [...others].sort(byAdmission)[0];
                                 const detail = describeBlock({
+                                    halted: halted !== undefined,
                                     fits,
                                     slotsFree,
                                     ready,
@@ -873,7 +885,7 @@ function attempt(opts, cls, meta, waitedMs, ticketId, blocked, from) {
                             }
                         }
                     }
-                    r = { kind: "full", ...snap };
+                    r = { kind: "full", ...snap, ...(halted && { halted }) };
                 }
             }
         }
@@ -950,7 +962,7 @@ export function tryAcquireLease(opts, meta) {
         emit(opts, HEAVY, { type: "timeout", refused: "disk-full", waitedMs: 0, ...jobFields(HEAVY, { label: meta.jobLabel, priority: meta.priority }) });
         return null;
     }
-    return r.kind === "error" && r.level !== "critical" ? failOpen(opts, HEAVY, r.level, r.capacity, 0, "io-error", r.error) : null;
+    return r.kind === "error" && r.level !== "critical" && !haltFor(opts, HEAVY) ? failOpen(opts, HEAVY, r.level, r.capacity, 0, "io-error", r.error) : null;
 }
 /** Live holders of `cls`, or none when the directory cannot be read. */
 function liveOf(opts, cls) {
@@ -1166,19 +1178,25 @@ async function pollForLease(opts, cls, meta, wait, ticketId, from) {
             return r.handle;
         if (r.kind === "full" && from.yieldWhen?.())
             return { refused: "stopped", waitedMs, level: r.level, live: 0 };
+        // A busy poll says nothing about the halt for this waiter (it may borrow a holder), so it never ends the wait; it never fails open during a halt either.
+        const halted = r.kind === "full" ? r.halted : haltFor(opts, cls);
+        if (halted && wait.stopOnHalt && r.kind !== "busy") {
+            emit(opts, cls, { type: "timeout", refused: "halted", waitedMs, ...job, ...blocked.summary(waitedMs), ...blocked.joinedField() });
+            return { refused: "halted", waitedMs, level: r.level, live: 0, reason: halted.reason };
+        }
         busySince = r.kind === "busy" ? (busySince ?? now()) : undefined;
         const code = r.kind === "error" ? diskFullCode(r.error) : undefined;
         if (code !== undefined) {
             emit(opts, cls, { type: "timeout", refused: "disk-full", waitedMs, ...job, ...blocked.summary(waitedMs), ...blocked.joinedField() });
             return { refused: "disk-full", waitedMs, level: r.level, live: 0, code };
         }
-        if (r.level !== "critical") {
+        if (r.level !== "critical" && !halted) {
             if (r.kind === "error")
                 return failOpen(opts, cls, r.level, r.capacity, waitedMs, "io-error", r.error);
             if (busySince !== undefined && now() - busySince >= FAIL_OPEN_MS)
                 return failOpen(opts, cls, r.level, r.capacity, waitedMs, "mutex-busy");
         }
-        const status = r.kind === "error" ? { level: r.level, capacity: r.capacity, step: r.step, signals: r.signals, live: [] } : statusOf(opts, cls, r);
+        const status = { ...(r.kind === "error" ? { level: r.level, capacity: r.capacity, step: r.step, signals: r.signals, live: [] } : statusOf(opts, cls, r)), ...(halted && { halted: haltView(halted, now()) }) };
         const refuse = (refused, level, live) => {
             emit(opts, cls, { type: "timeout", refused, waitedMs, ...(refused === "stopped" && { level }), ...job, ...blocked.summary(waitedMs), ...blocked.joinedField() });
             return { refused, waitedMs, level, live };
@@ -1224,10 +1242,47 @@ export function releaseHolder(opts, id) {
     };
     return [HEAVY, SIMULATOR].map(remove).some(Boolean);
 }
+/** How often, and how many times at most, `haltQueue` tries the lease mutex: 5 s in all, under the 10 s after which a mutex is stale. */
+const HALT_BARRIER_MS = 50;
+const HALT_BARRIER_TRIES = 100;
+/**
+ * Halts the heavy queue until `resumeQueue`. A second halt keeps the first record (`already`) and emits nothing. The record is written first and
+ * the lease mutex then taken once, so that an admission that had not seen the record has finished when this returns: a caller that lists
+ * the live holders afterwards misses none. A mutex that stays busy or cannot be taken does not fail the halt. Throws when the record cannot be written.
+ */
+export async function haltQueue(opts, reason) {
+    const { now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = opts;
+    const written = writeHalt(opts.dir, reason, now());
+    if (!written.already)
+        guarded(opts, opts.onEvent, { type: "halt", reason });
+    try {
+        for (let i = 0; i < HALT_BARRIER_TRIES; i++) {
+            const lock = tryLockOnce(join(opts.dir, ".mutex"), { staleAfterMs: MUTEX_STALE_MS, now: opts.now });
+            if (lock) {
+                lock.release();
+                break;
+            }
+            await sleep(HALT_BARRIER_MS);
+        }
+    }
+    catch {
+        // The halt is written; only the wait for an admission in flight is skipped.
+    }
+    return written;
+}
+/** Lifts the halt and returns it, or `undefined` when there was none. Throws when the record cannot be removed. */
+export function resumeQueue(opts) {
+    const halt = removeHalt(opts.dir);
+    if (halt)
+        guarded(opts, opts.onEvent, { type: "halt-resume", haltedMs: Math.max(0, (opts.now ?? Date.now)() - Date.parse(halt.at)) });
+    return halt;
+}
 /** Read-only: creates nothing, reaps nothing. Reports no live holders when the directory cannot be read. */
 export function leaseStatus(opts) {
     const snap = snapshot(opts, HEAVY);
+    const halt = readHalt(opts.dir);
     return {
+        ...(halt && { halted: haltView(halt, (opts.now ?? Date.now)()) }),
         ...statusOf(opts, HEAVY, snap),
         ...waitingOf(opts, HEAVY),
         sessions: { capacity: SESSIONS.capacity(snap.step, SESSIONS.ceiling(opts)), live: liveOf(opts, SESSIONS) },
