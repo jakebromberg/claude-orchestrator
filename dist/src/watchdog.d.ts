@@ -1,3 +1,4 @@
+import { type Halt } from "./halt.js";
 import { type ProcRow } from "./ps.js";
 import { type SuspensionRecord } from "./suspensions.js";
 /** A stopped group with no suspension record is reported this long after it was first seen stopped. */
@@ -51,6 +52,8 @@ export interface Context {
         since: number;
         rssBytes: number | undefined;
     }>;
+    /** The owner's halt of the heavy queue, when one is in force. */
+    halt: Halt | undefined;
 }
 export type Rule = (c: Context) => Finding[];
 /** The rules, in report order. A rule reads the context and returns findings; the reporters never change. */

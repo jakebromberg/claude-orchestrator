@@ -1,5 +1,6 @@
 import { type FreeBudget } from "./headroom.js";
 import { type HeadroomSampler } from "./headroom-sampler.js";
+import { type Halt, type HaltView } from "./halt.js";
 import { ensureOwnSubdir, isOwnDir } from "./lease-dir.js";
 import { type BlockedDetail, type BlockedReason, type BlockedSummary, type QueueDepth } from "./lease-blocked.js";
 import { type MemorySignals, type PressureLevel, type PressurePolicy, type PressureSampler } from "./memory-pressure.js";
@@ -84,10 +85,10 @@ export type LeaseEvent = ({
     id: string;
     reason: ReapReason;
 }
-/** `level` is the confirmed level of a `stopped` refusal. */
+/** `level` is the confirmed level of a `stopped` refusal. `halted` is a wait ended by `LeaseWait.stopOnHalt`, not a timeout. */
  | ({
     type: "timeout";
-    refused: "max-wait" | "stopped" | "disk-full";
+    refused: "max-wait" | "stopped" | "disk-full" | "halted";
     waitedMs: number;
     level?: PressureLevel;
     priority?: LeasePriority;
@@ -108,6 +109,14 @@ export type LeaseEvent = ({
     id: string;
     pgid: number;
     reason: string;
+}
+/** The owner's halt of the whole queue, and its end (`resume` is taken by the SIGCONT above). Neither carries a `class`. */
+ | {
+    type: "halt";
+    reason: string;
+} | {
+    type: "halt-resume";
+    haltedMs: number;
 }) & {
     /** The holder class the event is about; absent in a record an older writer wrote, which means `heavy`. */
     class?: "heavy" | "sessions" | "simulator";
@@ -259,6 +268,8 @@ export interface LeaseStatus {
         live: HolderInfo[];
         waiting?: WaitingTicket[];
     };
+    /** Set only while the owner's halt is in force (by `leaseStatus`, and on the status a waiter's `onWait` gets). */
+    halted?: HaltView;
 }
 /** A waiting ticket as `leaseStatus` reports it. */
 export type WaitingTicket = {
@@ -312,7 +323,7 @@ export interface LeaseHandle {
     }): void;
 }
 export interface LeaseRefusal {
-    refused: "max-wait" | "stopped" | "disk-full";
+    refused: "max-wait" | "stopped" | "disk-full" | "halted";
     waitedMs: number;
     level: PressureLevel;
     /** The live holders of the class that refused. */
@@ -321,6 +332,8 @@ export interface LeaseRefusal {
     slot?: "simulator";
     /** The out-of-space error code of a `disk-full` refusal. */
     code?: string;
+    /** The owner's reason, on a `halted` refusal. */
+    reason?: string;
 }
 /**
  * The CPU busy share, under the mutex: 1 minus the idle share of the ticks since the reading in `cpu.json`. A reading
@@ -391,6 +404,8 @@ type LeaseWait = {
     stopWhen?(s: LeaseStatus): boolean;
     /** Aborting it ends the wait with a `stopped` refusal at the next poll, and gives back, at once and synchronously, the simulator slot a simulator command holds while it waits for its heavy slot. */
     signal?: AbortSignal;
+    /** Ends the wait with a `halted` refusal at the first poll that finds the owner's halt, for a caller that cannot sit it out (the hook). Absent, the wait goes on through a halt. */
+    stopOnHalt?: boolean;
 };
 /**
  * Releases a detached holder by id from any process; idempotent. Returns whether a holder file was removed, and emits
@@ -401,6 +416,17 @@ type LeaseWait = {
  * another user's) is not read, so neither can reach a file outside `holders/` or `simulator/`.
  */
 export declare function releaseHolder(opts: LeaseOptions, id: string): boolean;
+/**
+ * Halts the heavy queue until `resumeQueue`. A second halt keeps the first record (`already`) and emits nothing. The record is written first and
+ * the lease mutex then taken once, so that an admission that had not seen the record has finished when this returns: a caller that lists
+ * the live holders afterwards misses none. A mutex that stays busy or cannot be taken does not fail the halt. Throws when the record cannot be written.
+ */
+export declare function haltQueue(opts: LeaseOptions, reason: string): Promise<{
+    halt: Halt;
+    already: boolean;
+}>;
+/** Lifts the halt and returns it, or `undefined` when there was none. Throws when the record cannot be removed. */
+export declare function resumeQueue(opts: LeaseOptions): Halt | undefined;
 /** Read-only: creates nothing, reaps nothing. Reports no live holders when the directory cannot be read. */
 export declare function leaseStatus(opts: LeaseOptions): LeaseStatus;
 /**

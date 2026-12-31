@@ -100,6 +100,8 @@ export interface StatusView {
     stats?: QueueSummary;
     /** Set instead of `stats` when the summary could not be read. */
     statsError?: true;
+    /** Set only while the owner's halt is in force. */
+    halted?: LeaseStatus["halted"];
 }
 /** Reads the lease into the shape `status` prints; throws what `leaseOptions` or `leaseStatus` throws. */
 export declare function statusView(d: Pick<LeaseCliDeps, "leaseStatus" | "unowned" | "queueSummary">, opts: LeaseOptions): StatusView;

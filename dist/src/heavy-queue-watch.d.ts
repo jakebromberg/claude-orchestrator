@@ -41,6 +41,8 @@ export interface WatchDeps {
     onStop(fn: () => void): () => void;
     timeZone?: string;
 }
+/** `m:ss` under an hour, `h:mm:ss` from an hour. */
+export declare function age(sec: number): string;
 /** Draws one frame of the queue, or the read error in place of the tables. */
 export declare function renderQueue(view: StatusView | Error, o: RenderOptions): string;
 /** Redraws the queue every `intervalSec` until `onStop` fires, then restores the screen and resolves 0. A terminal frame is cut one column short of the width (so the last column never wraps) and to the rows; a plain frame is whole. */

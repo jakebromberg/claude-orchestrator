@@ -19,6 +19,7 @@ export const REASON_NAMES = {
     ahead: "jobs ahead in line",
     exclusive: "an exclusive job",
     step0: "critical memory",
+    halted: "halted by the owner",
 };
 const SEC = 1000;
 const MIN = 60 * SEC;
@@ -198,6 +199,13 @@ export function computeQueueStats(events, current, sinceMs, nowMs, log = { logFr
                 tally(ownerOf(e.label, e.priority)).heldMs += overlap(at - e.heldMs, at);
                 break;
             case "timeout":
+                // A wait the halt ended moved to the queue, which is no timeout.
+                if (e.refused === "halted") {
+                    if (e.class !== "simulator")
+                        addReasons(e);
+                    addWait(at, e.waitedMs, ownerOf(e.label, e.priority), true);
+                    break;
+                }
                 timeouts.total++;
                 if (e.refused === "max-wait")
                     timeouts.maxWait++;

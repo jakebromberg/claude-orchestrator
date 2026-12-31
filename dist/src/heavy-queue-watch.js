@@ -13,7 +13,7 @@ export const MIN_WATCH_INTERVAL_SEC = 0.1;
 export const MAX_WATCH_INTERVAL_SEC = Math.floor(2_147_483_647 / 1000);
 const gb = (bytes) => `${(bytes / GB).toFixed(1)} GB`;
 /** `m:ss` under an hour, `h:mm:ss` from an hour. */
-function age(sec) {
+export function age(sec) {
     const s = Math.max(0, Math.floor(sec));
     const pad = (n) => String(n).padStart(2, "0");
     const [h, m, r] = [Math.floor(s / 3600), Math.floor((s % 3600) / 60), s % 60];
@@ -42,7 +42,7 @@ export function renderQueue(view, o) {
     const time = clock(o.now, o.timeZone);
     const notes = (o.notes ?? []).map((n) => `! ${oneLine(n)}`);
     const body = view instanceof Error ? ["", `status unavailable: ${oneLine(view.message)}`] : frameLines(view);
-    const head = `heavy queue  ${time}${view instanceof Error ? "" : headline(view)}`;
+    const head = `heavy queue  ${time}${view instanceof Error ? "" : halt(view) + headline(view)}`;
     const summary = view instanceof Error ? undefined : summaryLine(view, o.timeZone);
     let lines = [head, ...notes, ...(summary === undefined ? [] : [summary]), ...body];
     if (o.height !== undefined && lines.length > o.height) {
@@ -64,6 +64,8 @@ function summaryLine(v, timeZone) {
     const ratio = s.waitedToHeld === null ? "–" : s.waitedToHeld.toFixed(2);
     return `last 24 h  ${s.started} started  ${s.over60s} waited >60 s  wait median ${dur(s.medianWaitSec)} p90 ${dur(s.p90WaitSec)} max ${dur(s.maxWaitSec)}  waited ${s.waitedHours.toFixed(1)} h / held ${s.heldHours.toFixed(1)} h (${ratio})  ${count(s.suspensions, "suspension")}  ${count(s.timeouts, "timeout")}  (as of ${asOf})`;
 }
+/** The owner's halt, ahead of the headline so a narrow screen never cuts it off. */
+const halt = (v) => (v.halted ? `  HALTED ${age(v.halted.ageSec)} (${oneLine(v.halted.reason)})` : "");
 function headline(v) {
     const w = v.weights;
     const memory = w ? `  memory ${gb(w.used)} / ${gb(w.budget)} budget${w.free ? ` (free ${gb(w.free.freeBytes)}, reserve ${gb(w.free.reserve)})` : ""}` : "";

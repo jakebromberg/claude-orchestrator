@@ -24,6 +24,9 @@
  * (3) A heavy segment that the machine's light rules (`light.json`, `lease-weights.ts`) cover whole takes no slot. In doubt (an uncovered segment, a
  * simulator run, a directory change the hook cannot follow, a bad file) the command stays heavy.
  *
+ * While the owner's halt is in force (`halt.ts`) no heavy command waits here: it is rerouted to the queue at once, background calls included, and a
+ * halt that begins during a wait ends it at the next poll. Light rules do not apply during a halt, in either hook.
+ *
  * A heavy command that runs tests or apps on an iOS simulator also takes the simulator slot (`isSimulatorHookCommand`, same two rules):
  * `xcodebuild` with a `test` or `test-without-building` action and a destination that names an iOS simulator (or a bare `id=`, taken as
  * one) or `-sdk iphonesimulator`, a repo's iOS test wrapper script (`scripts/ios-unit-tests.sh`), or `simctl boot`; a `platform=macOS` destination is not one.
@@ -33,10 +36,12 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeFileAtomic } from "./atomic-write.js";
+import { readHalt } from "./halt.js";
 import { readRegularFile } from "./lease-dir.js";
 import { acquireLease, defaultLeaseOptions, DETACHED_TTL_MAX_MS, isPid, leaseStatus, releaseHolder } from "./lease.js";
-import { formatAdmitted, formatRefusal } from "./lease-messages.js";
+import { formatAdmitted, formatHalted, formatRefusal } from "./lease-messages.js";
 import { leadingCd, loadLightRules, repoMatcher, weightFor } from "./lease-weights.js";
+import { leaseDirectory } from "./memory-pressure.js";
 import { shellQuote } from "./shell-quote.js";
 /**
  * Package-manager options before the subcommand: valued options take a separate argument, and any other option stands
@@ -841,8 +846,20 @@ export function isHeavyHookCall(stdin, env, heavyQueuePath = defaultHeavyQueuePa
 }
 /** The directory the call runs in. */
 const inputCwd = (input) => (typeof input.cwd === "string" ? input.cwd : process.cwd());
-/** Whether `command`, run in `cwd`, belongs in a slot: the matcher with this machine's extra patterns, light rules and heavy-queue exemption. */
-const isHeavyHere = (command, cwd, env, heavyQueuePath) => isHeavyCommand(command, extraPatterns(env), () => isHeavyQueueShim(heavyQueuePath), lightSegments(command, cwd, env));
+/** The owner's halt, as this call's lease directory records it; `undefined` when there is none or no directory can be named. */
+function haltReason(env) {
+    try {
+        return readHalt(leaseDirectory(env))?.reason;
+    }
+    catch {
+        return undefined;
+    }
+}
+/** Whether `command`, run in `cwd`, belongs in a slot: the matcher with this machine's extra patterns, light rules (none during a halt) and heavy-queue exemption. */
+const isHeavyHere = (command, cwd, env, heavyQueuePath) => {
+    const light = lightSegments(command, cwd, env);
+    return isHeavyCommand(command, extraPatterns(env), () => isHeavyQueueShim(heavyQueuePath), (segment) => light(segment) && haltReason(env) === undefined);
+};
 const isHeavyInput = (input, env, heavyQueuePath) => {
     const command = input.tool_input?.command;
     return (input.hook_event_name === "PreToolUse" &&
@@ -861,6 +878,10 @@ const DENY_BACKGROUND = "lease: run heavy commands in the foreground so the leas
 const positive = (n) => typeof n === "number" && Number.isFinite(n) && n > 0;
 const decision = (fields) => `${JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", ...fields } })}\n`;
 const REROUTE_REASON = "lease: no slot freed in 450s, so the command was moved to the heavy-queue; it runs in the background and its exit code is unchanged";
+/** What a model is told about a halt: whose it is, what happens to the command (`then`), and not to get around it. */
+const haltNotice = (reason, then) => `lease: ${formatHalted(reason).replace("the owner halted heavy work", "the owner has halted heavy work on this machine")}. ${then} Do not resume or bypass the halt.`;
+const haltReroute = (reason) => haltNotice(reason, "The command was moved to the heavy-queue, where it waits in the queue until they resume; it runs in the background and its exit code is unchanged.");
+const haltDeny = (reason) => haltNotice(reason, "heavy-queue is not installed to hold the command, so rerun it after they resume; this is not a test failure.");
 const LABEL_MAX = 60;
 /**
  * Whether a reroute can hand a command to `file`: an executable regular file that is the front-end shim, the same test
@@ -891,12 +912,12 @@ const queueCommand = (heavyQueue, source, command) => `${pathWord(heavyQueue)} r
  * hook's `updatedInput` replaces the input object) and the command wrapped and set to run in the background, since
  * the queue's wait has no cap and can pass the foreground limit.
  */
-function rerouteDecision(heavyQueue, input, command) {
+function rerouteDecision(heavyQueue, input, command, reason = REROUTE_REASON) {
     return decision({
         permissionDecision: "allow",
-        permissionDecisionReason: REROUTE_REASON,
+        permissionDecisionReason: reason,
         // `permissionDecisionReason` of an allow reaches only the debug log; the model needs to know why its command changed.
-        additionalContext: REROUTE_REASON,
+        additionalContext: reason,
         updatedInput: { ...input, command: queueCommand(heavyQueue, "lease-hook", command), run_in_background: true },
     });
 }
@@ -907,6 +928,12 @@ function rerouteDecision(heavyQueue, input, command) {
 function callTimeoutMs(input, env) {
     const fromEnv = Number(env.BASH_DEFAULT_TIMEOUT_MS);
     return Math.min(MAX_CALL_TIMEOUT_MS, [input.tool_input?.timeout, fromEnv].find(positive) ?? DEFAULT_CALL_TIMEOUT_MS);
+}
+/** Sends a command that the halt holds to the queue, or denies it when there is no queue to send it to. */
+function haltedDecision(heavyQueue, input, command, reason) {
+    return canRunQueue(heavyQueue)
+        ? rerouteDecision(heavyQueue, input, command, haltReroute(reason))
+        : decision({ permissionDecision: "deny", permissionDecisionReason: haltDeny(reason) });
 }
 /** Dispatches one hook event; `runHook` swallows whatever this throws. */
 async function handleEvent(stdin, io) {
@@ -932,20 +959,24 @@ async function handleEvent(stdin, io) {
         return;
     // A hook with no session PID or no usable options stays inert, background calls included. A lease directory that
     // fails only at acquire (unwritable, a symlink) still denies them, while a foreground call there fails open.
-    if (input.tool_input?.run_in_background === true)
-        return io.out(decision({ permissionDecision: "deny", permissionDecisionReason: DENY_BACKGROUND }));
+    const command = String(input.tool_input.command);
+    const heavyQueue = io.heavyQueuePath ?? defaultHeavyQueuePath();
+    if (input.tool_input?.run_in_background === true) {
+        const halted = haltReason(env);
+        return io.out(halted === undefined ? decision({ permissionDecision: "deny", permissionDecisionReason: DENY_BACKGROUND }) : haltedDecision(heavyQueue, input.tool_input, command, halted));
+    }
     const now = opts.now ?? Date.now;
     const timeoutMs = callTimeoutMs(input, env);
     // `expiresAt` is a getter so it counts from admission, not from the start of a wait that can last 450 s.
     const detached = { id, sessionPid, get expiresAt() { return now() + timeoutMs + GRACE_MS; } };
-    const command = String(input.tool_input.command);
     const weight = weightFor(command, cwd, env, () => { });
-    const simulator = isSimulatorHookCommand(command, () => isHeavyQueueShim(io.heavyQueuePath ?? defaultHeavyQueuePath()));
-    const got = await acquireLease(opts, { command, cwd, detached, ...(weight !== undefined && { weight }), ...(simulator && { simulator: true }) }, { maxWaitMs: WAIT_MS });
+    const simulator = isSimulatorHookCommand(command, () => isHeavyQueueShim(heavyQueue));
+    const got = await acquireLease(opts, { command, cwd, detached, ...(weight !== undefined && { weight }), ...(simulator && { simulator: true }) }, { maxWaitMs: WAIT_MS, stopOnHalt: true });
     if (!("leased" in got)) {
-        // Only a plain wait that ran out is rerouted; a full disk and any other refusal keep the deny, and so does a missing heavy-queue.
-        const heavyQueue = io.heavyQueuePath ?? defaultHeavyQueuePath();
-        if (got.refused === "max-wait" && canRunQueue(heavyQueue))
+        // Only a halt, or a plain wait that ran out, is rerouted; a full disk and any other refusal keep the deny, and so does a missing heavy-queue.
+        if (got.refused === "halted")
+            io.out(haltedDecision(heavyQueue, input.tool_input, command, got.reason));
+        else if (got.refused === "max-wait" && canRunQueue(heavyQueue))
             io.out(rerouteDecision(heavyQueue, input.tool_input, command));
         else
             io.out(decision({ permissionDecision: "deny", permissionDecisionReason: formatRefusal(got, leaseStatus(opts)) }));
@@ -957,6 +988,7 @@ async function handleEvent(stdin, io) {
  * Antigravity's `PreToolUse`: denies a heavy command, with the `heavy-queue run` command to use instead, and prints nothing for any other
  * call. It takes no slot itself, so it needs no Post event. It never answers `allow`, which a rewrite would need and which
  * Antigravity documents as allowing the call automatically, so the user's own permission rules always decide. The answer holds only `decision` and `reason`: the parser is strict about other keys.
+ * During the owner's halt the reason says so, and a heavy command is denied even with no heavy-queue to name, so it does not run.
  */
 function handleAntigravityEvent(stdin, io) {
     const { env } = io;
@@ -967,9 +999,14 @@ function handleAntigravityEvent(stdin, io) {
     if (input.hookEventName !== "PreToolUse" || input.toolCall?.name !== "run_command" || typeof command !== "string")
         return;
     const heavyQueue = io.heavyQueuePath ?? defaultHeavyQueuePath();
-    if (!canRunQueue(heavyQueue) || !isHeavyHere(command, inputCwd(input), env, heavyQueue))
+    const halted = haltReason(env);
+    const queued = canRunQueue(heavyQueue);
+    if ((!queued && halted === undefined) || !isHeavyHere(command, inputCwd(input), env, heavyQueue))
         return;
-    const reason = `lease: builds and tests on this machine go through the heavy queue, which may wait before it starts. This is not a failure; run this instead:\n${queueCommand(heavyQueue, "antigravity", command)}`;
+    const notice = halted === undefined
+        ? "lease: builds and tests on this machine go through the heavy queue, which may wait before it starts. This is not a failure; run this instead:"
+        : haltNotice(halted, "This is not a failure; run this instead, and it waits in the queue until they resume.");
+    const reason = !queued ? haltDeny(halted) : `${notice}\n${queueCommand(heavyQueue, "antigravity", command)}`;
     io.out(`${JSON.stringify({ decision: "deny", reason })}\n`);
 }
 /** The `hook` subcommand's arguments after `hook` (`--antigravity` selects that tool's input, answer and settings entry). Always returns 0 for live hook invocations; `--write-entry-script` propagates build errors. */
