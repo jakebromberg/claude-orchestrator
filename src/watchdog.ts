@@ -73,7 +73,7 @@ export interface Context {
   /** During a halt, the CPU share of each process (`pcpu`); empty otherwise. */
   cpu: Map<number, number>;
   /** During a halt, the processes under which a job was left running: those of every holder the halt froze nothing of. */
-  leftRoots: number[];
+  leftRoots: LeftRoot[];
 }
 
 export type Rule = (c: Context) => Finding[];
@@ -171,7 +171,12 @@ function buildTool(command: string): string | undefined {
 // Reported, never signaled: the owner halted heavy work, and this work is not the queue's to stop.
 const busyWhileHalted: Rule = (c) => {
   if (!c.halt) return [];
-  const excused = new Set(descendants(c.procs, c.leftRoots).map((p) => p.pid));
+  const excused = new Set(c.leftRoots.flatMap(({ pid, since }) =>
+    descendants(c.procs, [pid])
+      // A hook holder's root is its whole agent session: only what started after the hook's command was admitted is that command's.
+      .filter((p) => since === undefined || !(c.now - p.elapsedMs < since - HOOK_START_MARGIN_MS))
+      .map((p) => p.pid),
+  ));
   const busy = c.procs.flatMap((p) => {
     const pct = c.cpu.get(p.pid) ?? 0;
     const tool = pct >= BUSY_CPU_PCT && !p.stat.startsWith("T") && !excused.has(p.pid) ? buildTool(p.command) : undefined;
@@ -255,8 +260,17 @@ function readCpu(text: string): Map<number, number> {
   }));
 }
 
-/** The root of each holder a halt froze nothing of: its child, or without one its own process. `holders/` is read directly, since this module does not import `lease.ts`. */
-function leftRootsOf(dir: string, records: SuspensionRecord[]): number[] {
+/** Where a holder's builds hang from; `since` limits them to what started after that time. */
+interface LeftRoot {
+  pid: number;
+  since?: number;
+}
+
+/** `etime` is whole seconds and the holder is written just before its command starts, so a start may read a little early. */
+const HOOK_START_MARGIN_MS = 5_000;
+
+/** The root of each holder a halt froze nothing of: its child, or without one its own process (a hook holder's is its session). `holders/` is read directly, since this module does not import `lease.ts`. */
+function leftRootsOf(dir: string, records: SuspensionRecord[]): LeftRoot[] {
   const frozen = new Set(records.filter(isHaltRecord).map((r) => r.job));
   const holders = join(dir, "holders");
   try {
@@ -265,7 +279,8 @@ function leftRootsOf(dir: string, records: SuspensionRecord[]): number[] {
       try {
         const h = JSON.parse(readLeaseRecord(holders, n)?.text ?? "null");
         const root = h?.childPid ?? h?.pid;
-        return h && !frozen.has(h.id) && isPid(root) ? [root as number] : [];
+        const since = h?.expiresAt !== undefined && typeof h.startedAt === "number" ? h.startedAt : undefined;
+        return h && !frozen.has(h.id) && isPid(root) ? [{ pid: root as number, since }] : [];
       } catch {
         return [];
       }

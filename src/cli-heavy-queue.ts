@@ -19,7 +19,7 @@
 
 import { cliLeaseDeps, runLeased, runStatus, statusView, type LeaseArgs, type LeaseCliDeps } from "./lease-run.js";
 import { age, oneLine, MAX_WATCH_INTERVAL_SEC, MIN_WATCH_INTERVAL_SEC, runWatch, type WatchArgs, type WatchDeps } from "./heavy-queue-watch.js";
-import { haltQueue, resumeQueue, type LeaseOptions } from "./lease.js";
+import { haltQueue, resumeQueue, type HolderInfo, type LeaseOptions } from "./lease.js";
 import { haltView, readHalt, type Halt } from "./halt.js";
 import { backupRunning, sampleLoad, SETTLE_SEC, type LoadReport } from "./halt-load.js";
 import { readHaltRules } from "./halt-rules.js";
@@ -223,7 +223,11 @@ function lockNotes(d: LeaseCliDeps): HaltLockNotes {
 
 /** What a freeze or a resume works on, or `undefined` without the process side. */
 function jobsInput(d: LeaseCliDeps, opts: LeaseOptions, notes: HaltLockNotes): HaltJobsInput | undefined {
-  return d.processes && { dir: opts.dir, notes, holders: () => d.leaseStatus(opts).live, deps: { ...d.processes, ...timers(opts) } };
+  const others = (): HolderInfo[] => {
+    const { simulator, sessions } = d.leaseStatus(opts);
+    return [...(simulator?.live ?? []), ...(sessions?.live ?? [])];
+  };
+  return d.processes && { dir: opts.dir, notes, holders: () => d.leaseStatus(opts).live, others, deps: { ...d.processes, ...timers(opts) } };
 }
 
 const loadLines = ({ sampleSec, idlePct, top }: LoadReport): string[] => [
@@ -274,22 +278,22 @@ async function halt(args: Extract<HaltArgs, { kind: "halt" }>, d: LeaseCliDeps, 
   const input = jobsInput(d, opts, notes);
   const rules = readHaltRules(opts.dir);
   let report: FreezeReport = { frozen: [], left: [], unfrozen: [], suspended: [] };
-  let failed = false;
+  let error: string | undefined;
   if (input) {
     try {
       report = await freezeJobs({ ...input, rules });
-      for (const l of [...freezeLines(report), ...rules.problems.map(line)]) say(l);
+      for (const l of [...freezeLines(report), ...[...rules.problems, ...(report.problems ?? [])].map(line)]) say(l);
     } catch (err) {
-      d.err(`lease: halted, but could not freeze the running jobs: ${(err as Error).message}`);
-      failed = true;
+      error = (err as Error).message;
+      d.err(`lease: halted, but could not freeze the running jobs: ${error}`);
     }
   }
   const load = input && (await settledLoad(d, opts, input, args.settleSec ?? SETTLE_SEC, say));
   if (load) for (const l of loadLines(load)) say(l);
   const timeMachine = backup(d);
   if (timeMachine) say(line("a Time Machine backup is running"));
-  if (args.json) d.out(`${JSON.stringify({ halted: { reason: halt.reason, at: halt.at, already }, ...report, problems: rules.problems, timeMachine, ...(load && { load }) }, null, 2)}\n`);
-  return failed || report.unfrozen.length > 0 || report.stuck ? 1 : 0;
+  if (args.json) d.out(`${JSON.stringify({ halted: { reason: halt.reason, at: halt.at, already }, ...report, problems: [...rules.problems, ...(report.problems ?? [])], ...(error !== undefined && { error }), timeMachine, ...(load && { load }) }, null, 2)}\n`);
+  return error !== undefined || report.unfrozen.length > 0 || report.stuck ? 1 : 0;
 }
 
 const haltedLine = (halt: Halt, already: boolean, opts: LeaseOptions): string =>
