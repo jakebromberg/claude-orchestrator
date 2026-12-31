@@ -147,6 +147,32 @@ describe("one halt or resume at a time", () => {
     expect(stops()).toEqual([200, 210]);
   });
 
+  it("does not continue a group that changed between the scan and the signal", async () => {
+    await frozenTree();
+    m.afterScan = () => void (m.proc(210).start = STARTED + 60_000);
+    const report = resume();
+    expect(conts()).not.toContain(210);
+    expect(report.failed).toEqual([expect.objectContaining({ pgid: 210, why: expect.stringContaining("changed") })]);
+  });
+
+  it("sends nothing in a pass whose lock was taken over", async () => {
+    tree();
+    let scans = 0;
+    m.afterScan = () => {
+      if (++scans === 1) writeFileSync(held(), "another");
+    };
+    const deps = m.deps();
+    const sent: number[] = [];
+    const sleep = async (ms: number): Promise<void> => {
+      sent.push(m.signals.length);
+      rmSync(held(), { force: true });
+      await deps.sleep(ms);
+    };
+    await freezeJobs({ ...input(), deps: { ...deps, sleep } });
+    expect(sent[0]).toBe(0);
+    expect(stops()).toEqual([200, 210]);
+  });
+
   it("takes over a lock whose holder died, after a few seconds at most", async () => {
     expect(HALT_LOCK_STALE_MS).toBeLessThanOrEqual(5_000);
     writeFileSync(held(), "999999-dead");
