@@ -74,6 +74,8 @@ export interface HaltJobsInput {
   notes?: HaltLockNotes;
   /** The owner's rules; absent, none. Read by a freeze only. */
   rules?: HaltRules;
+  /** Live holders of the other classes (simulator, engine sessions), whose trees a freeze rule never touches either. */
+  others?: () => HolderInfo[];
   /** The halt lock the caller holds; a signal is not sent once it has been taken over. */
   lock?: FileLock;
 }
@@ -88,6 +90,8 @@ export interface FreezeReport {
   unfrozen: { label: string; pgid: number; why: string }[];
   /** Groups already stopped under a record that is not the halt's. */
   suspended: { label: string; pgid: number; by: string }[];
+  /** Freeze patterns ignored for matching too much. */
+  problems?: string[];
   /** The halt was lifted while this ran; what it had stopped was continued. */
   lifted?: true;
   /** After a lifted halt, the groups that could not be continued. */
