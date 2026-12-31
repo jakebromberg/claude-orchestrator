@@ -134,7 +134,7 @@ describe("halt and resume with running jobs (#390)", () => {
     expect(m.stopped()).toEqual([]);
     expect(printed()).toContain("continued: s: tests (frozen 1:30)");
     expect(printed()).toContain("1 waiting in the queue");
-    expect(printed()).toContain("rerun it before suspecting the code");
+    expect(printed()).toContain("a build, gate or test among them may fail because clocks ran on while it was frozen; rerun it before suspecting the code");
     expect(readHalt(lease.dir)).toBeUndefined();
   });
 

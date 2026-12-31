@@ -431,6 +431,100 @@ describe("what is left running", () => {
   });
 });
 
+describe("an xcodebuild under a job (#396)", () => {
+  const XCODEBUILD = "/Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild";
+  const under = (command: string): void => {
+    m.job("a", "s: tests", 150, 200);
+    m.add({ pid: 210, ppid: 200, pgid: 200, command });
+  };
+
+  it.each<[string, "frozen" | "left"]>([
+    // Compiling only, the default action included.
+    ["", "frozen"],
+    ["build -jobs 4", "frozen"],
+    ["-project App.xcodeproj -scheme App -destination generic/platform=iOS Simulator -derivedDataPath /d build -jobs 4", "frozen"],
+    ["-workspace My App.xcworkspace -scheme My App -destination platform=iOS Simulator,name=iPhone 16 Pro build", "frozen"],
+    ["clean build-for-testing", "frozen"],
+    ["-scheme App analyze", "frozen"],
+    ["-scheme App archive -archivePath /d/App.xcarchive", "frozen"],
+    ["clean", "frozen"],
+    ["docbuild -scheme App", "frozen"],
+    // A value is not an action.
+    ["-scheme test build", "frozen"],
+    ["-scheme App -target build", "frozen"],
+    ["-target install -configuration Debug", "frozen"],
+    ["-only-testing test build-for-testing", "frozen"],
+    ["-only-testing:AppTests/My Suite build-for-testing", "frozen"],
+    ["-resultBundlePath test -testPlan install build", "frozen"],
+    // Settings are not actions.
+    ["build CODE_SIGN_IDENTITY=Apple Development OTHER=test", "frozen"],
+    ["CODE_SIGNING_ALLOWED=NO ARCHS[sdk=iphonesimulator*]=arm64", "frozen"],
+    ["-IDEBuildOperationMaxNumberOfConcurrentCompileTasks=4 -skipMacroValidation -quiet build", "frozen"],
+    // Printing information only.
+    ["-list -json", "frozen"],
+    ["-showBuildSettings -scheme App", "frozen"],
+    ["-showsdks", "frozen"],
+    ["-version", "frozen"],
+    ["-sdk iphoneos -version ProductBuildVersion", "frozen"],
+    // Tests and installs.
+    ["test", "left"],
+    ["-scheme App -destination platform=iOS Simulator,name=iPhone 16 test", "left"],
+    ["build test", "left"],
+    ["-xctestrun /d/App.xctestrun test-without-building", "left"],
+    ["-scheme My test build", "left"],
+    ["install DSTROOT=/d", "left"],
+    ["installsrc SRCROOT=/d", "left"],
+    ["-scheme App installhdrs", "left"],
+    // Options that are not a build.
+    ["-exportArchive -archivePath /d/a.xcarchive -exportPath /d", "left"],
+    ["-exportNotarizedApp -archivePath /d/a.xcarchive", "left"],
+    ["-exportLocalizations -project App.xcodeproj", "left"],
+    ["-importLocalizations -localizationPath /d/fr.xliff", "left"],
+    ["-downloadPlatform iOS", "left"],
+    ["-downloadAllPlatforms", "left"],
+    ["-downloadComponent MetalToolchain", "left"],
+    ["-runFirstLaunch", "left"],
+    ["-create-xcframework -output /d/A.xcframework", "left"],
+    // What cannot be classified.
+    ["frobnicate", "left"],
+    ["-scheme App build frobnicate", "left"],
+    ["-frobnicate build", "left"],
+    ["-quiet Simulator", "left"],
+  ])("with arguments '%s' is %s", async (args, outcome) => {
+    under(`${XCODEBUILD} ${args}`.trim());
+    const report = await freeze();
+    expect(stops()).toEqual(outcome === "frozen" ? [200] : []);
+    expect(report.left.map((l) => [l.why, l.cancel])).toEqual(outcome === "frozen" ? [] : [["xcodebuild", true]]);
+  });
+
+  it("is read the same way through xcrun", async () => {
+    under("xcrun -sdk iphonesimulator xcodebuild -scheme App build");
+    await freeze();
+    expect(stops()).toEqual([200]);
+  });
+
+  it("does not freeze a job that also runs simctl", async () => {
+    under(`${XCODEBUILD} build`);
+    m.add({ pid: 215, ppid: 200, pgid: 200, command: "xcrun simctl boot x" });
+    const report = await freeze();
+    expect(m.signals).toEqual([]);
+    expect(report.left.map((l) => l.why)).toEqual(["simctl"]);
+  });
+
+  it("continues what it froze of a script whose build is followed by tests", async () => {
+    under(`${XCODEBUILD} build`);
+    m.beforeSignal = (pid, signal) => {
+      if (signal === "SIGSTOP" && pid === -200) m.add({ pid: 230, ppid: 200, pgid: 230, command: `${XCODEBUILD} test` });
+    };
+    const report = await freeze();
+    expect(stops()).toContain(200);
+    expect(m.stopped()).toEqual([]);
+    expect(recorded()).toEqual([]);
+    expect(report.frozen).toEqual([]);
+    expect(report.left.map((l) => l.why)).toEqual(["xcodebuild"]);
+  });
+});
+
 describe("a fetch over ssh", () => {
   const FETCH = "ssh -o SendEnv=GIT_PROTOCOL git@host git-upload-pack 'o/r.git'";
   const fetching = (): void => {
