@@ -12,7 +12,7 @@ import { tryLockOnce, type FileLock } from "./file-lock.js";
 import { readHalt, type Halt } from "./halt.js";
 import { leftRunning } from "./left-running.js";
 import type { HolderInfo } from "./lease.js";
-import { ancestry, descendants, parseStartTable, PS_IDENT_ARGS, PS_START_ARGS, signalGroup, type StartRow } from "./ps.js";
+import { ancestry, descendants, isPid, parseStartTable, pidAlive, PS_IDENT_ARGS, PS_START_ARGS, signalGroup, type StartRow } from "./ps.js";
 import { isHaltRecord, readSuspensions, removeSuspension, replaceSuspension, suspensionOf, writeSuspension, type SuspensionRecord } from "./suspensions.js";
 
 /** How many scans a freeze makes at most while groups are still changing, and how long it goes on for, before it reports what is left. */
@@ -22,11 +22,14 @@ export const FREEZE_MAX_MS = 30_000;
 export const START_TOLERANCE_MS = 2_000;
 /** The `by` of every record a halt writes. */
 export const HALT_BY = "halt";
-/** The lock's file name in the lease directory, and how old an abandoned one must be to be taken over. */
+/** The lock's file name in the lease directory. */
 export const HALT_LOCK = ".halt.lock";
-export const HALT_LOCK_STALE_MS = 5_000;
-/** How long a halt or a resume waits for another one before it gives up. */
-const HALT_LOCK_WAIT_MS = 30_000;
+/** How long a lock whose owner is alive must go without a refresh to be taken over; a dead owner's is taken at once. */
+export const HALT_LOCK_STALE_MS = 60_000;
+/** How long a halt or a resume waits for another one before it gives up: past `HALT_LOCK_STALE_MS`, so a wedged owner does not stop it. */
+const HALT_LOCK_WAIT_MS = 90_000;
+/** How long it waits before it says it is waiting. */
+const HALT_LOCK_NOTE_MS = 2_000;
 const HALT_LOCK_RETRY_MS = 100;
 const PASS_PAUSE_MS = 100;
 /** The pause while a job's fetch is waited for. */
@@ -111,10 +114,10 @@ const isStopped = (r: Row): boolean => r.stat.startsWith("T");
 /** Neither stopped nor a zombie, so a `SIGSTOP` has something left to do. */
 const isRunning = (r: Row): boolean => !isStopped(r) && !isZombie(r);
 
-const scanTable = (deps: HaltProcessDeps, args: string[]): Row[] => parseStartTable(deps.ps(args)).map((r) => ({ ...r, start: deps.stableStart ? (deps.stableStart(r.pid) ?? NaN) : r.startMs }));
+const scanTable = (deps: Pick<HaltProcessDeps, "ps" | "stableStart">, args: string[]): Row[] => parseStartTable(deps.ps(args)).map((r) => ({ ...r, start: deps.stableStart ? (deps.stableStart(r.pid) ?? NaN) : r.startMs }));
 
 /** The row of one process, or `undefined` when it cannot be had. */
-function lookUp(deps: HaltProcessDeps, pid: number): Row | undefined {
+function lookUp(deps: Pick<HaltProcessDeps, "ps" | "stableStart">, pid: number): Row | undefined {
   try {
     return scanTable(deps, ["-o", PS_IDENT_ARGS.at(-1)!, "-p", String(pid)]).find((r) => r.pid === pid);
   } catch {
@@ -165,28 +168,65 @@ function refusal(pgid: number, members: Row[], own: Set<number>, frontEnd: numbe
   return members.some((m) => m.pid === frontEnd) ? "it holds the job's front end" : undefined;
 }
 
+/** What the halt lock needs; without `ps` an owner's start time is neither written nor checked. */
+export type HaltLockDeps = Pick<HaltProcessDeps, "sleep" | "now"> & Partial<Pick<HaltProcessDeps, "ps" | "pid" | "stableStart" | "alive" | "tryLock">>;
+
+/** The lock's tag, `<pid>-<start>`, and the reading of another's: its owner is gone when the pid is dead or has been reused. */
+function lockOwner(deps: HaltLockDeps): { tag: string; ownerGone: (token: string) => boolean } {
+  const { ps, stableStart, alive = pidAlive, pid = process.pid } = deps;
+  const startOf = (of: number): number | undefined => (ps ? lookUp({ ps, stableStart }, of)?.start : undefined);
+  return {
+    tag: `${pid}-${startOf(pid) ?? ""}`,
+    ownerGone: (token) => {
+      const parts = token.split("-");
+      const owner = Number(parts[0]);
+      if (parts.length !== 3 || !isPid(owner)) return false;
+      if (!alive(owner)) return true;
+      const then = parts[1] ? Number(parts[1]) : NaN;
+      const now = Number.isFinite(then) ? startOf(owner) : undefined;
+      // A start that cannot be read now leaves a live pid its lock.
+      return now !== undefined && Number.isFinite(now) && !sameStart(now, then);
+    },
+  };
+}
+
 /**
- * Takes the lock that serializes halt and resume, waiting while another run holds it. A holder that died is taken over
- * after `HALT_LOCK_STALE_MS`. Throws when the lock cannot be made, or stays held.
+ * Takes the lock that serializes halt and resume, waiting while another run holds it. A dead owner's lock is taken over at
+ * once, a live one's after `HALT_LOCK_STALE_MS` without a refresh. `undefined` when the lock cannot be made at all (a full
+ * disk, say), which `notes.unlocked` is told: the caller goes on without it, since refusing would leave jobs stopped.
+ * Throws when another run keeps holding it.
  */
-export async function acquireHaltLock(dir: string, { sleep, now }: Pick<HaltProcessDeps, "sleep" | "now">): Promise<FileLock> {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const deadline = now() + HALT_LOCK_WAIT_MS;
+export async function acquireHaltLock(dir: string, deps: HaltLockDeps, notes: HaltLockNotes = {}): Promise<FileLock | undefined> {
+  const { sleep, now, tryLock = tryLockOnce } = deps;
+  const from = now();
+  let options: ReturnType<typeof lockOwner> | undefined;
+  let noted = false;
   for (;;) {
-    const lock = tryLockOnce(join(dir, HALT_LOCK), { staleAfterMs: HALT_LOCK_STALE_MS });
-    if (lock) return lock;
-    if (now() >= deadline) throw new Error("another halt or resume is still running");
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      options ??= lockOwner(deps);
+      const lock = tryLock(join(dir, HALT_LOCK), { staleAfterMs: HALT_LOCK_STALE_MS, ...options });
+      if (lock) return lock;
+    } catch (err) {
+      notes.unlocked?.((err as Error).message);
+      return undefined;
+    }
+    if (now() >= from + HALT_LOCK_WAIT_MS) throw new Error("another halt or resume is still running");
+    if (!noted && now() >= from + HALT_LOCK_NOTE_MS) {
+      noted = true;
+      notes.waiting?.();
+    }
     await sleep(HALT_LOCK_RETRY_MS);
   }
 }
 
-/** Runs `fn` while holding the halt lock. */
-export async function withHaltLock<T>(dir: string, deps: Pick<HaltProcessDeps, "sleep" | "now">, fn: (lock: FileLock) => T): Promise<T> {
-  const lock = await acquireHaltLock(dir, deps);
+/** Runs `fn` while holding the halt lock, or with none when it cannot be made (`acquireHaltLock`). */
+export async function withHaltLock<T>(dir: string, deps: HaltLockDeps, fn: (lock: FileLock | undefined) => T, notes?: HaltLockNotes): Promise<T> {
+  const lock = await acquireHaltLock(dir, deps, notes);
   try {
     return fn(lock);
   } finally {
-    lock.release();
+    lock?.release();
   }
 }
 
@@ -197,6 +237,8 @@ interface Released {
   failed: ResumeReport["failed"];
   strays: number[];
 }
+
+const TOOK_OVER = "another halt or resume took over";
 
 const labelOf = (record: SuspensionRecord): string => record.label ?? `process group ${record.pgid}`;
 
@@ -214,8 +256,10 @@ function release({ dir, holders, deps, lock }: HaltJobsInput, records: Suspensio
   const done: SuspensionRecord[] = [];
   const roots: number[] = [];
   const send = (pgid: number, members: Member[]): boolean => {
-    if (lock && !lock.refresh()) throw new Error("another halt or resume took over");
-    if (!stillIn(deps, pgid, members)) throw new Error("it changed while it was being continued; run resume again");
+    // The lookup is the slow part, so the lock is read after it, right before the signal.
+    const there = stillIn(deps, pgid, members);
+    if (lock && !lock.refresh()) throw new Error(TOOK_OVER);
+    if (!there) throw new Error("it changed while it was being continued; run resume again");
     return signalGroup(pgid, "SIGCONT", deps.kill);
   };
   for (const { record, found } of records.map((record) => ({ record, found: identified(record, table) })).sort((a, b) => depthOf(b.found) - depthOf(a.found))) {
@@ -255,6 +299,8 @@ function release({ dir, holders, deps, lock }: HaltJobsInput, records: Suspensio
         out.failed.push({ label: `process group ${r.pgid}`, pgid: r.pgid, why: (err as Error).message });
       }
     }
+    // A run that took the lock over may have written these records anew.
+    if (walked && lock && !lock.refresh()) throw new Error(TOOK_OVER);
   } catch (err) {
     walked = false;
     for (const record of done) out.failed.push({ label: labelOf(record), pgid: record.pgid, why: `continued, but could not look for what it left stopped: ${(err as Error).message}` });
@@ -279,6 +325,9 @@ interface Group {
  * nothing to do. Throws when the signal is refused, keeping the record only if a member is already stopped.
  */
 function freezeGroup({ input: { dir, deps, lock }, halt, table, pgid, members, job, label }: Group): "sent" | "changed" | "done" {
+  const holding = (): boolean => !lock || lock.refresh();
+  // Without the lock, the record is no longer this run's to write.
+  if (!holding()) return "changed";
   const held = suspensionOf(dir, pgid);
   const live = members.filter((m) => !isZombie(m));
   const list: Member[] = live.map((m) => ({ pid: m.pid, start: m.start }));
@@ -299,10 +348,11 @@ function freezeGroup({ input: { dir, deps, lock }, halt, table, pgid, members, j
   if (held) replaceSuspension(dir, record);
   else writeSuspension(dir, record);
   const drop = (): void => {
-    if (!members.some(isStopped)) removeSuspension(dir, pgid);
+    if (holding() && !members.some(isStopped)) removeSuspension(dir, pgid);
   };
   try {
-    if (readHalt(dir) && (!lock || lock.refresh()) && stillIn(deps, pgid, list) && signalGroup(pgid, "SIGSTOP", deps.kill)) return "sent";
+    // The lookup is the slow part, so the halt and the lock are read after it, right before the signal.
+    if (stillIn(deps, pgid, list) && readHalt(dir) && holding() && signalGroup(pgid, "SIGSTOP", deps.kill)) return "sent";
   } catch (err) {
     drop();
     throw err;
@@ -340,17 +390,19 @@ export async function freezeJobs(input: HaltJobsInput): Promise<FreezeReport> {
   let jobs: Seen[] = [];
   let table: Row[] = [];
   let lifted = false;
+  const stuck: ResumeReport["failed"] = [];
   const deadline = deps.now() + FREEZE_MAX_MS;
   const leave = (job: HolderInfo, why: string, cancel = false): void => void left.set(job.id, { label: job.command, ageSec: job.ageSec, pid: job.pid, why, cancel });
   const miss = (job: HolderInfo, pgid: number, why: string): void => void unfrozen.set(`${job.id}:${pgid}`, { label: job.command, pgid, why });
 
   const liftedNow = (held: HaltJobsInput): void => {
     lifted = true;
-    release(held, readSuspensions(dir).filter((r) => isHaltRecord(r) && mine.has(r.pgid)));
+    const { failed, unverified } = release(held, readSuspensions(dir).filter((r) => isHaltRecord(r) && mine.has(r.pgid)));
+    stuck.push(...failed, ...unverified.map((r) => ({ label: labelOf(r), pgid: r.pgid, why: "it no longer matches its record" })));
   };
 
   /** One pass under the lock: whether another is needed, and whether a fetch is being waited for. */
-  const pass = (lock: FileLock, force: boolean): { again: boolean; waiting: boolean } => {
+  const pass = (lock: FileLock | undefined, force: boolean): { again: boolean; waiting: boolean } => {
     const held = { ...input, lock };
     const stopHere = { again: false, waiting: false };
     const halt = readHalt(dir);
@@ -454,7 +506,7 @@ export async function freezeJobs(input: HaltJobsInput): Promise<FreezeReport> {
   let overtime = 0;
   for (;;) {
     const force = deps.now() >= deadline;
-    const { again, waiting } = await withHaltLock(dir, deps, (lock) => pass(lock, force));
+    const { again, waiting } = await withHaltLock(dir, deps, (lock) => pass(lock, force), input.notes);
     if (lifted || (!again && !waiting)) break;
     if (!waiting) busy++;
     // Past the time bound, one pass to freeze what was waited for and one to see that it stopped.
@@ -471,19 +523,21 @@ export async function freezeJobs(input: HaltJobsInput): Promise<FreezeReport> {
     await deps.sleep(waiting ? FETCH_PAUSE_MS : PASS_PAUSE_MS);
   }
 
-  if (lifted) return { frozen: [], left: [], unfrozen: [], suspended: [], lifted: true };
+  if (lifted) return { frozen: [], left: [], unfrozen: [], suspended: [], lifted: true, ...(stuck.length > 0 && { stuck }) };
   const records = jobs.length === 0 ? [] : readSuspensions(dir).filter((r) => isHaltRecord(r) && identified(r, table).length > 0);
   const frozen: FreezeReport["frozen"] = [];
   const missed = new Set([...unfrozen.keys()].map((key) => key.slice(0, key.lastIndexOf(":"))));
   for (const { job, groups } of jobs) {
-    if (left.has(job.id)) {
-      for (const key of [...unfrozen.keys()]) if (key.startsWith(`${job.id}:`)) unfrozen.delete(key);
+    const theirs = [...suspended.keys()].filter((key) => key.startsWith(`${job.id}:`));
+    // What should have been done and was not outranks every other list, a job left running included.
+    if (missed.has(job.id)) {
+      left.delete(job.id);
+      for (const key of theirs) suspended.delete(key);
       continue;
     }
+    if (left.has(job.id)) continue;
     const count = records.filter((r) => r.job === job.id || groups.includes(r.pgid)).length;
-    const theirs = [...suspended.keys()].filter((key) => key.startsWith(`${job.id}:`));
-    if (missed.has(job.id)) for (const key of theirs) suspended.delete(key);
-    else if (count > 0) {
+    if (count > 0) {
       frozen.push({ label: job.command, job: job.id, ageSec: job.ageSec, groups: count });
       for (const key of theirs) suspended.delete(key);
     } else if (theirs.length === 0) leave(job, "no running process");

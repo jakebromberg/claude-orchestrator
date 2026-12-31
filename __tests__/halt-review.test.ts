@@ -234,6 +234,17 @@ describe("one halt or resume at a time", () => {
     expect(stops()).toEqual([200, 210]);
   });
 
+  it("continues nothing when the lock is taken over during the lookup before a signal", async () => {
+    await frozenTree();
+    const report = await withHaltLock(dir, m.deps(), (lock) => {
+      m.beforeLookup = () => void writeFileSync(held(), "another");
+      return resumeJobs({ ...input(), lock });
+    });
+    expect(conts()).toEqual([]);
+    expect(report.failed.map((f) => f.why)).toContainEqual(expect.stringContaining("took over"));
+    expect(recorded()).toEqual([200, 210]);
+  });
+
   it("goes on without the lock when it cannot be made", async () => {
     tree();
     const why: string[] = [];
@@ -490,10 +501,10 @@ describe("the holder's child", () => {
     const got = tryAcquireLease(opts, { command: "npm test", cwd: "/" })!;
     got.setChildPid(4321, 4321);
     expect(during[0]).toMatchObject({ childPid: 4321, pgid: 4321 });
-    expect(during[0]).not.toHaveProperty("childStart");
+    expect((during[0] as { childStart?: number }).childStart).toBeUndefined();
     got.setChildPid(4322, 4322);
-    expect(during[1]).not.toHaveProperty("childStart");
-    expect(leaseStatus(opts).live[0]).not.toHaveProperty("childStart");
+    expect((during[1] as { childStart?: number }).childStart).toBeUndefined();
+    expect(leaseStatus(opts).live[0]!.childStart).toBeUndefined();
     got.release();
   });
 });

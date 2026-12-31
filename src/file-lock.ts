@@ -13,7 +13,7 @@
  *
  * Mutual exclusion holds while every holder releases within `staleAfterMs` and
  * the clock does not step by more than that either way. A holder that overruns
- * counts as dead, and its lock may be reaped and taken while it still runs. Its
+ * counts as dead, as does one `ownerGone` names, and its lock may be reaped and taken while it still runs. Its
  * late `release()` leaves the new holder's lock alone, and a reaper removes only
  * the file it judged stale, except in two remaining races:
  * - the lock is reaped and re-created between a late release's token check and
@@ -36,6 +36,10 @@ export interface TryLockOptions {
    * because live locks then read as stale.
    */
   now?: () => number;
+  /** The start of the new lock's token, for a caller that records its owner (default this process's pid). */
+  tag?: string;
+  /** Whether the owner a lock's token names is gone, which makes the lock stale however fresh it is. */
+  ownerGone?: (token: string) => boolean;
 }
 
 export interface FileLock {
@@ -49,8 +53,8 @@ export interface FileLock {
  * One `O_EXCL` create; on `EEXIST`, reaps a stale lock and retries once. Returns
  * `null` while another holder has it. Throws on any other I/O error.
  */
-export function tryLockOnce(lockFile: string, { staleAfterMs, now = Date.now }: TryLockOptions): FileLock | null {
-  const token = `${process.pid}-${randomBytes(8).toString("hex")}`;
+export function tryLockOnce(lockFile: string, { staleAfterMs, now = Date.now, tag = String(process.pid), ownerGone }: TryLockOptions): FileLock | null {
+  const token = `${tag}-${randomBytes(8).toString("hex")}`;
   const lock: FileLock = {
     refresh() {
       try {
@@ -71,7 +75,7 @@ export function tryLockOnce(lockFile: string, { staleAfterMs, now = Date.now }: 
     },
   };
   if (create(lockFile, token)) return lock;
-  if (!reapIfStale(lockFile, staleAfterMs, now)) return null;
+  if (!reapIfStale(lockFile, { staleAfterMs, now, ownerGone })) return null;
   return create(lockFile, token) ? lock : null;
 }
 
@@ -98,27 +102,40 @@ function create(lockFile: string, token: string): boolean {
 /** The mutex's freshness rule: `mtimeMs` (floored to whole milliseconds) is within `windowMs` of `now`, before or after. */
 export const isWithinWindow = (mtimeMs: number, now: number, windowMs: number): boolean => Math.abs(now - Math.floor(mtimeMs)) <= windowMs;
 
+type Staleness = Required<Pick<TryLockOptions, "staleAfterMs" | "now">> & Pick<TryLockOptions, "ownerGone">;
+
+/** Whether the lock's token names an owner `ownerGone` says is gone; a lock that cannot be read names none. */
+function isOrphaned(lockFile: string, ownerGone: (token: string) => boolean): boolean {
+  try {
+    const token = readOwnFile(lockFile)?.text;
+    return token !== undefined && ownerGone(token);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * The lock file's own `lstat` (a symlink is not followed) when it is stale,
  * `false` while it is fresh, and `undefined` when it is gone (`ENOENT`); any
  * other error throws. The mtime is floored to the clock's whole milliseconds.
  */
-function staleStats(lockFile: string, staleAfterMs: number, now: () => number): Stats | false | undefined {
+function staleStats(lockFile: string, { staleAfterMs, now, ownerGone }: Staleness): Stats | false | undefined {
   const stats = lstatSync(lockFile, { throwIfNoEntry: false });
   if (!stats) return undefined;
-  return isWithinWindow(stats.mtimeMs, now(), staleAfterMs) ? false : stats;
+  if (!isWithinWindow(stats.mtimeMs, now(), staleAfterMs)) return stats;
+  return ownerGone && isOrphaned(lockFile, ownerGone) ? stats : false;
 }
 
 /** True when the lock is gone (reaped by us, or released) and a create is worth retrying. */
-function reapIfStale(lockFile: string, staleAfterMs: number, now: () => number): boolean {
-  if (staleStats(lockFile, staleAfterMs, now) === false) return false;
+function reapIfStale(lockFile: string, staleness: Staleness): boolean {
+  if (staleStats(lockFile, staleness) === false) return false;
   // Reapers take turns through a lock of their own (this same mutex, one level
   // down, so a reaper that dies mid-reap is reaped in turn). No reaper can then
   // remove a lock that another reaper has just reaped and re-created.
-  const turn = tryLockOnce(`${lockFile}.reap`, { staleAfterMs, now });
+  const turn = tryLockOnce(`${lockFile}.reap`, staleness);
   if (!turn) return false;
   try {
-    const stale = staleStats(lockFile, staleAfterMs, now);
+    const stale = staleStats(lockFile, staleness);
     if (!stale) return stale === undefined;
     // A reaper that stalled past `staleAfterMs` since that check has lost its
     // turn, and the lock may now be another holder's: remove only the same file.
