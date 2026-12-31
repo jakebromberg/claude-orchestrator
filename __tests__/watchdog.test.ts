@@ -293,7 +293,7 @@ describe("watchdog", () => {
       frozen(400);
       rows = [[50, 1, 50, "S", "zsh"], [300, 1, 300, "T", "make"]];
       checkAt(1);
-      expect(findings()).toEqual([expect.stringMatching(/300, 400.*heavy-queue resume/)]);
+      expect(findings()).toEqual([expect.stringMatching(/300, 400.*heavy-queue resume.*not matching.*claude-orchestrator-lease resume N/)]);
     });
   });
 
