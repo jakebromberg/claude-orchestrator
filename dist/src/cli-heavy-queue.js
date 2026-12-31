@@ -20,7 +20,7 @@ import { cliLeaseDeps, runLeased, runStatus, statusView } from "./lease-run.js";
 import { age, oneLine, MAX_WATCH_INTERVAL_SEC, MIN_WATCH_INTERVAL_SEC, runWatch } from "./heavy-queue-watch.js";
 import { haltQueue, resumeQueue } from "./lease.js";
 import { haltView, readHalt } from "./halt.js";
-import { freezeJobs, hasHaltRecords, resumeJobs } from "./halt-freeze.js";
+import { acquireHaltLock, freezeJobs, hasHaltRecords, resumeJobs, withHaltLock } from "./halt-freeze.js";
 import { computeQueueStats, currentQueue, formatQueueStats, readEventWindow } from "./lease-stats.js";
 import { isEntryPoint } from "./entry-point.js";
 const EX_USAGE = 2;
@@ -165,25 +165,36 @@ function runStats(args, d) {
 const count = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 /** One report line; a label or message never adds a line or writes raw bytes. */
 const line = (text) => `lease: ${oneLine(text)}\n`;
-const freezeLines = ({ frozen, left, unfrozen }) => [
+const freezeLines = ({ frozen, left, unfrozen, suspended, lifted }) => [
     ...frozen.map((f) => line(`frozen: ${f.label} (running ${age(f.ageSec)}, ${count(f.groups, "process group")})`)),
     ...left.map((l) => line(`left running: ${l.label} (${l.why}, running ${age(l.ageSec)}, front end pid ${l.pid})${l.cancel ? "; cancel it if it must not run" : ""}`)),
     ...unfrozen.map((u) => line(`not frozen: ${u.label}, process group ${u.pgid}: ${u.why}`)),
-    ...(frozen.length + left.length + unfrozen.length === 0 ? [line("no running job to freeze")] : []),
+    ...suspended.map((s) => line(`already suspended: ${s.label}, process group ${s.pgid}, by ${s.by}`)),
+    ...(lifted ? [line("the halt was lifted while freezing; what had been stopped was continued")] : frozen.length + left.length + unfrozen.length + suspended.length === 0 ? [line("no running job to freeze")] : []),
 ];
 const resumeLines = ({ continued, gone, strays }) => [
     ...continued.map((c) => line(`continued: ${c.label} (frozen ${age(c.frozenSec)})`)),
     ...gone.map((g) => line(`gone: ${g.label} (${count(g.groups, "process group")} no longer running)`)),
     ...strays.map((pgid) => line(`also continued stopped process group ${pgid}, which had no record`)),
 ];
+/** The clock and sleep of `opts`, as the halt lock takes them. */
+const timers = (opts) => ({ now: opts.now ?? Date.now, sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))) });
 /** What a freeze or a resume works on, or `undefined` without the process side. */
 function jobsInput(d, opts) {
-    const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
-    return d.processes && { dir: opts.dir, holders: () => d.leaseStatus(opts).live, deps: { ...d.processes, now: opts.now ?? Date.now, sleep } };
+    return d.processes && { dir: opts.dir, holders: () => d.leaseStatus(opts).live, deps: { ...d.processes, ...timers(opts) } };
 }
 /** Halts the queue, then freezes the running jobs; 1 when the record cannot be written or something that should be frozen is not. */
 async function halt(reason, d, opts) {
-    const { halt, already } = await haltQueue(opts, reason);
+    // Under the halt lock, so that a resume in progress finishes first and does not lift this halt. Without the lock the halt is still written.
+    const lock = await acquireHaltLock(opts.dir, timers(opts)).catch(() => undefined);
+    let written;
+    try {
+        written = await haltQueue(opts, reason);
+    }
+    finally {
+        lock?.release();
+    }
+    const { halt, already } = written;
     const { ageSec } = haltView(halt, (opts.now ?? Date.now)());
     d.out(already ? `lease: already halted ${age(ageSec)} ago; keeping that halt (${halt.reason})\n` : `lease: halted (${halt.reason}); no heavy or simulator job starts until \`heavy-queue resume\`\n`);
     const input = jobsInput(d, opts);
@@ -200,30 +211,39 @@ async function halt(reason, d, opts) {
         return 1;
     }
 }
-/** Continues what the halt froze, then lifts it; 1, leaving the halt in place, when something could not be continued. */
-function resume(d, opts) {
-    const input = jobsInput(d, opts);
-    const frozen = input !== undefined && hasHaltRecords(opts.dir);
-    const report = frozen ? resumeJobs(input) : undefined;
-    if (report)
-        for (const l of resumeLines(report))
-            d.out(l);
-    if (report && report.failed.length > 0) {
-        for (const f of report.failed)
-            d.err(`lease: could not continue ${oneLine(f.label)}, process group ${f.pgid}: ${f.why}`);
-        d.err(readHalt(opts.dir) ? "lease: still halted; run `heavy-queue resume` again" : "lease: run `heavy-queue resume` again");
-        return 1;
-    }
-    const halt = resumeQueue(opts);
-    if (halt)
-        d.out(`lease: resumed; the queue admits again (was halted ${age(haltView(halt, (opts.now ?? Date.now)()).ageSec)}: ${halt.reason})\n`);
-    else if (!report)
-        d.out("lease: not halted; nothing to resume\n");
-    if (halt || report)
-        d.out(line(`${d.leaseStatus(opts).waiting?.length ?? 0} waiting in the queue`));
-    if (report && report.continued.length > 0)
-        d.out(line("a gate or test among them may fail because clocks ran on while it was frozen; rerun it before suspecting the code"));
-    return 0;
+/**
+ * Continues what the halt froze, then lifts it, all under the halt lock. 1 when something could not be continued, which
+ * leaves the halt in place, or when a group no longer matches its record, which does not: only its owner can say what it is.
+ */
+async function resume(d, opts) {
+    return withHaltLock(opts.dir, timers(opts), (lock) => {
+        const input = jobsInput(d, opts);
+        const report = input !== undefined && hasHaltRecords(opts.dir) ? resumeJobs({ ...input, lock }) : undefined;
+        if (report)
+            for (const l of resumeLines(report))
+                d.out(l);
+        for (const u of report?.unverified ?? []) {
+            d.err(`lease: not continued: ${oneLine(u.label)}, process group ${u.pgid} has stopped processes that do not match its record; check it with \`ps -g ${u.pgid}\`, then \`claude-orchestrator-lease resume ${u.pgid}\``);
+        }
+        if (report && report.failed.length > 0) {
+            for (const f of report.failed)
+                d.err(`lease: could not continue ${oneLine(f.label)}, process group ${f.pgid}: ${f.why}`);
+            d.err(readHalt(opts.dir) ? "lease: still halted; run `heavy-queue resume` again" : "lease: run `heavy-queue resume` again");
+            return 1;
+        }
+        const halt = resumeQueue(opts);
+        if (halt)
+            d.out(`lease: resumed; the queue admits again (was halted ${age(haltView(halt, (opts.now ?? Date.now)()).ageSec)}: ${halt.reason})\n`);
+        else if (!report)
+            d.out("lease: not halted; nothing to resume\n");
+        if (halt || report)
+            d.out(line(`${d.leaseStatus(opts).waiting?.length ?? 0} waiting in the queue`));
+        if (report && report.continued.length > 0) {
+            d.out(line("a gate or test among them may fail because clocks ran on while it was frozen; rerun it before suspecting the code"));
+            d.out(line("a fetch among them may have lost its connection while frozen; run it again"));
+        }
+        return report && report.unverified.length > 0 ? 1 : 0;
+    });
 }
 /** `halt` and `resume`; 0 when there is nothing to change, 78 on a misconfigured lease, 1 when the command could not finish. */
 async function runHalt(args, d) {
@@ -236,7 +256,7 @@ async function runHalt(args, d) {
         return EX_CONFIG;
     }
     try {
-        return args.kind === "halt" ? await halt(args.reason, d, opts) : resume(d, opts);
+        return args.kind === "halt" ? await halt(args.reason, d, opts) : await resume(d, opts);
     }
     catch (err) {
         d.err(`lease: could not ${args.kind}: ${err.message}`);
