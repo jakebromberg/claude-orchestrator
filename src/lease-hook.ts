@@ -44,6 +44,7 @@ import { formatAdmitted, formatHalted, formatRefusal } from "./lease-messages.js
 import { leadingCd, loadLightRules, repoMatcher, weightFor } from "./lease-weights.js";
 import { leaseDirectory } from "./memory-pressure.js";
 import { shellQuote } from "./shell-quote.js";
+import { hasTestAction } from "./xcodebuild.js";
 
 /**
  * Package-manager options before the subcommand: valued options take a separate argument, and any other option stands
@@ -740,19 +741,6 @@ function destinationNamesSimulator(args: string): boolean {
     if (/platform=macOS/i.test(value)) continue;
     // A value that is a shell variable cannot be read, so it counts as a simulator (the rule errs toward a match).
     if (/OS[\s\\]+Simulator/i.test(value) || value.startsWith("id=") || value.startsWith("$")) return true;
-  }
-  return false;
-}
-
-/** The options of `xcodebuild` that take a value in the next word, which is never the action even when it reads `test`. */
-const VALUED_OPTIONS = new Set(["-scheme", "-project", "-workspace", "-configuration", "-target", "-testPlan", "-sdk", "-arch", "-toolchain", "-xcconfig", "-derivedDataPath", "-resultBundlePath", "-xctestrun", "-destination", "-destination-timeout", "-clonedSourcePackagesDirPath", "-jobs", "-testLanguage", "-testRegion"]);
-
-/** Whether a word of `args` that no option takes as its value is `test` or `test-without-building`. */
-function hasTestAction(args: readonly string[]): boolean {
-  for (let i = 0; i < args.length; i++) {
-    const word = args[i]!;
-    if (VALUED_OPTIONS.has(word)) i++;
-    else if (word === "test" || word === "test-without-building") return true;
   }
   return false;
 }

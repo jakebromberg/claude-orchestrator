@@ -328,7 +328,7 @@ async function resume(d: LeaseCliDeps, opts: LeaseOptions): Promise<number> {
     else if (!report) d.out("lease: not halted; nothing to resume\n");
     if (halt || report) d.out(line(`${d.leaseStatus(opts).waiting?.length ?? 0} waiting in the queue`));
     if (report && report.continued.length > 0) {
-      d.out(line("a gate or test among them may fail because clocks ran on while it was frozen; rerun it before suspecting the code"));
+      d.out(line("a build, gate or test among them may fail because clocks ran on while it was frozen; rerun it before suspecting the code"));
       d.out(line("a fetch among them may have lost its connection while frozen; run it again"));
     }
     return report && report.unverified.length > 0 ? 1 : 0;
