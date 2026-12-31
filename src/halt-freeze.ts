@@ -12,9 +12,9 @@ import { tryLockOnce, type FileLock } from "./file-lock.js";
 import type { HaltRules } from "./halt-rules.js";
 import { readHalt, type Halt } from "./halt.js";
 import { programName } from "./heavy-queue-watch.js";
-import { leftRunning } from "./left-running.js";
+import { leftRunning, programOf } from "./left-running.js";
 import type { HolderInfo } from "./lease.js";
-import { ancestry, descendants, isPid, parseStartTable, pidAlive, PS_IDENT_ARGS, PS_START_ARGS, signalGroup, type StartRow } from "./ps.js";
+import { ancestry, descendants, isClaudeCommand, isPid, parseStartTable, pidAlive, PS_IDENT_ARGS, PS_START_ARGS, signalGroup, type StartRow } from "./ps.js";
 import { HALT_BY, isHaltRecord, readSuspensions, removeSuspension, replaceSuspension, suspensionOf, writeSuspension, type SuspensionRecord } from "./suspensions.js";
 
 /** How many scans a freeze makes at most while groups are still changing, and how long it goes on for, before it reports what is left. */
@@ -197,15 +197,50 @@ function lockOwner(deps: HaltLockDeps): { tag: string; ownerGone: (token: string
 }
 
 const SHELL = /^-?(\S*\/)?(sh|bash|zsh|fish|dash|ksh|tcsh|csh|nu|pwsh)(\s|$)/;
-const TERMINAL = /(^|\/)(Terminal|iTerm2?|ghostty|alacritty|kitty|WezTerm|wezterm-gui|Warp|tmux|screen|xterm|gnome-terminal-server|konsole|sshd|login)(:|\s|$|\.app\/)/;
+const TERMINAL = /(^|\/)(Terminal|iTerm2?|iTermServer[^\s/]*|ghostty|alacritty|kitty|WezTerm|wezterm-gui|Warp|tmux|screen|SCREEN|zellij|xterm|gnome-terminal-server|konsole|sshd|login)(:|\s|$|\.app\/)/;
 /** A lease front end, waiting or running: frozen, it would lose its place or its heartbeat. */
 const LEASE_FRONT_END = /cli-(heavy-queue|lease)\.js|claude-orchestrator-(heavy-queue|lease)\b/;
+const WATCHDOG = /cli-watchdog\.js|claude-orchestrator-watchdog\b/;
+/** Agent CLIs other than `claude` (`isClaudeCommand`). */
+const AGENTS = new Set(["agy", "codex"]);
+/** A freeze pattern that names more process groups than this is too broad to be meant. */
+const RULE_MAX_GROUPS = 10;
+/** How much of a label or command line a user's pattern is matched against, which bounds what a slow pattern can cost. */
+const RULE_TEXT_MAX = 512;
 
-/** Why a group a freeze rule names must not be frozen beyond `refusal`'s reasons: what it holds besides the named process. */
-function ruleRefusal(members: Row[], frontEnds: Set<number>): string | undefined {
-  if (members.some((m) => SHELL.test(m.command))) return "its group has a shell";
-  if (members.some((m) => TERMINAL.test(m.command.split(/\s+-/)[0]!))) return "its group has a terminal";
-  return members.some((m) => frontEnds.has(m.pid) || LEASE_FRONT_END.test(m.command)) ? "its group has a lease front end" : undefined;
+/** Whether `command` is an agent's CLI, run directly or by `node`. */
+function isAgent(command: string): boolean {
+  if (isClaudeCommand(command)) return true;
+  const { name, args } = programOf(command);
+  const run = name === "node" ? programOf(args.find((w) => !w.startsWith("-")) ?? "").name : name;
+  return AGENTS.has(run);
+}
+
+/**
+ * Why a group a freeze rule names must not be frozen beyond `refusal`'s reasons: what it holds besides the named process.
+ * `held` is every process of a live lease holder's tree, `agents` every agent CLI and its descendants.
+ */
+function ruleRefusal(members: Row[], held: Set<number>, agents: Set<number>): string | undefined {
+  const has = (test: (m: Row) => boolean): boolean => members.some(test);
+  if (has((m) => held.has(m.pid))) return "its group has a process of a lease holder";
+  if (has((m) => LEASE_FRONT_END.test(m.command))) return "its group has a lease front end";
+  if (has((m) => agents.has(m.pid))) return "its group has a process of an agent session";
+  if (has((m) => SHELL.test(m.command))) return "its group has a shell";
+  if (has((m) => TERMINAL.test(m.command.split(/\s+-/)[0]!))) return "its group has a terminal";
+  if (has((m) => programOf(m.command).name === "ssh")) return "its group has ssh";
+  if (has((m) => WATCHDOG.test(m.command))) return "its group has the watchdog";
+  return has((m) => m.ppid === 1 && m.command.startsWith("/System/")) ? "its group has a macOS system process" : undefined;
+}
+
+/** Which of the owner's patterns match a text, each text matched once, against its first `RULE_TEXT_MAX` characters. */
+function matcher(patterns: RegExp[]): (text: string) => Set<RegExp> {
+  const cache = new Map<string, Set<RegExp>>();
+  return (text) => {
+    const cut = text.slice(0, RULE_TEXT_MAX);
+    let found = cache.get(cut);
+    if (!found) cache.set(cut, (found = new Set(patterns.filter((p) => p.test(cut)))));
+    return found;
+  };
 }
 
 /**
@@ -394,8 +429,7 @@ interface Seen {
  * left to stop or the bound is reached. A job `leftRunning` names is left running, and what was already frozen of it is
  * continued; one only fetching over ssh is waited for, and frozen when the fetch ends or at the time bound. A group with a
  * suspension record that is not the halt's is left to its owner. The owner's `leave` rules leave a job running the same way,
- * and a `freeze` rule's process, outside every job, has its group frozen unless it holds a shell, a terminal or a lease front
- * end. If the halt is lifted part way, what this run stopped is continued. Throws when this command's ancestry or the table cannot be read.
+ * and a `freeze` rule's process has its group frozen unless `ruleRefusal` names something in it that must not be. If the halt is lifted part way, what this run stopped is continued. Throws when this command's ancestry or the table cannot be read.
  */
 export async function freezeJobs(input: HaltJobsInput): Promise<FreezeReport> {
   const { dir, holders, deps } = input;
@@ -415,7 +449,19 @@ export async function freezeJobs(input: HaltJobsInput): Promise<FreezeReport> {
   const ruled = new Map<number, string>();
   const freezeRules = input.rules?.freeze ?? [];
   const leaveRules = input.rules?.leave ?? [];
-  const matches = (patterns: RegExp[], text: string): boolean => patterns.some((p) => p.test(text));
+  const matching = matcher([...leaveRules, ...freezeRules]);
+  const matches = (patterns: RegExp[], text: string): boolean => {
+    const found = matching(text);
+    return patterns.some((p) => found.has(p));
+  };
+  /** Freeze patterns found too broad, with what to say of them; ignored for the rest of the run. */
+  const broad = new Map<RegExp, string>();
+  /** Matches what is there now before the lock is taken, so that a slow pattern does not hold it. */
+  const matchAhead = (): void => {
+    if (leaveRules.length + freezeRules.length === 0) return;
+    for (const job of holders()) matching(job.command);
+    for (const r of scanTable(deps, PS_START_ARGS)) matching(r.command);
+  };
   const deadline = deps.now() + FREEZE_MAX_MS;
   const leave = (job: HolderInfo, why: string, cancel = false): void => void left.set(job.id, { label: job.command, ageSec: job.ageSec, pid: job.pid, why, cancel });
   const miss = (job: HolderInfo, pgid: number, why: string): void => void unfrozen.set(`${job.id}:${pgid}`, { label: job.command, pgid, why });
@@ -532,17 +578,23 @@ export async function freezeJobs(input: HaltJobsInput): Promise<FreezeReport> {
       }
     }
     if (freezeRules.length > 0) {
-      const frontEnds = new Set(live.map((j) => j.pid));
-      const named = table.filter(
-        (r) =>
-          r.pid > 1 && r.pgid > 1 && !isZombie(r) && !inJobs.has(r.pid) && !frontEnds.has(r.pid) && !LEASE_FRONT_END.test(r.command) &&
-          (deps.uid === undefined || r.uid === deps.uid) && matches(freezeRules, r.command) && !matches(leaveRules, r.command),
-      );
+      const all = [...live, ...(input.others?.() ?? [])];
+      // Every process under a live holder, a hook holder's whole session among them.
+      const roots = all.flatMap((h) => [h.pid, h.childPid ?? h.pid, ...(inGroup.get(h.pgid ?? 0) ?? []).map((r) => r.pid)]);
+      const theirs = new Set([...inJobs, ...descendants(table, roots).map((r) => r.pid)]);
+      const agents = new Set(descendants(table, table.filter((r) => isAgent(r.command)).map((r) => r.pid)).map((r) => r.pid));
+      const candidates = table.filter((r) => r.pid > 1 && r.pgid > 1 && !isZombie(r) && (deps.uid === undefined || r.uid === deps.uid));
+      for (const pattern of freezeRules) {
+        const groups = new Set(candidates.filter((r) => matching(r.command).has(pattern)).map((r) => r.pgid)).size;
+        if (groups > RULE_MAX_GROUPS && !broad.has(pattern)) broad.set(pattern, `ignoring the freeze pattern /${pattern.source}/: it matches ${groups} process groups, more than ${RULE_MAX_GROUPS}`);
+      }
+      const rules = freezeRules.filter((p) => !broad.has(p));
+      const named = candidates.filter((r) => !theirs.has(r.pid) && !LEASE_FRONT_END.test(r.command) && matches(rules, r.command) && !matches(leaveRules, r.command));
       for (const pgid of new Set(named.map((r) => r.pgid))) {
         const lead = named.find((r) => r.pgid === pgid)!;
         const members = inGroup.get(pgid)!;
         const label = `${programName(lead.command)} (freeze rule)`;
-        const refused = refusal(pgid, members, own, undefined, deps.uid) ?? ruleRefusal(members, frontEnds);
+        const refused = refusal(pgid, members, own, undefined, deps.uid) ?? ruleRefusal(members, theirs, agents);
         const record = suspensionOf(dir, pgid);
         if (refused) left.set(`rule:${pgid}`, { label, ageSec: Math.max(0, Math.floor((deps.now() - lead.startMs) / 1000)), pid: lead.pid, why: refused, cancel: false });
         else if (!record || isHaltRecord(record)) {
@@ -557,11 +609,11 @@ export async function freezeJobs(input: HaltJobsInput): Promise<FreezeReport> {
     }
     return { again, waiting };
   };
-
   let busy = 0;
   let overtime = 0;
   for (;;) {
     const force = deps.now() >= deadline;
+    matchAhead();
     const { again, waiting } = await withHaltLock(dir, deps, (lock) => pass(lock, force), input.notes);
     if (lifted || (!again && !waiting)) break;
     if (!waiting) busy++;
@@ -605,7 +657,7 @@ export async function freezeJobs(input: HaltJobsInput): Promise<FreezeReport> {
     const since = Math.min(...identified(r, table).map((m) => m.startMs));
     frozen.push({ label: r.label ?? `process group ${r.pgid}`, ageSec: Math.max(0, Math.floor((deps.now() - since) / 1000)), groups: 1 });
   }
-  return { frozen, left: [...left.values()], unfrozen: [...unfrozen.values()], suspended: [...suspended.values()] };
+  return { frozen, left: [...left.values()], unfrozen: [...unfrozen.values()], suspended: [...suspended.values()], ...(broad.size > 0 && { problems: [...broad.values()] }) };
 }
 
 /** Whether a resume has anything to continue. */

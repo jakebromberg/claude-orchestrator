@@ -39,9 +39,11 @@ export function readHaltRules(dir: string): HaltRules {
     }
     for (const entry of entries) {
       try {
-        // An empty pattern matches everything, which no one means.
+        // A pattern that matches the empty string matches everything, which no one means.
         if (typeof entry !== "string" || entry === "") throw new Error("not a non-empty string");
-        rules[list].push(new RegExp(entry));
+        const pattern = new RegExp(entry);
+        if (pattern.test("")) throw new Error("it matches the empty string");
+        rules[list].push(pattern);
       } catch (err) {
         ignore(`${JSON.stringify(entry)} of "${list}" (${(err as Error).message})`);
       }
