@@ -1148,3 +1148,11 @@ export function settingsEntries(cliLeasePath: string = defaultCliLeasePath()): {
   const entry = (mode: "pre" | "post", timeout?: number): [HookEntry] => [{ matcher: "Bash", hooks: [{ type: "command", command: cmd(mode), ...(timeout && { timeout }) }] }];
   return { hooks: { PreToolUse: entry("pre", 500), PostToolUse: entry("post"), PostToolUseFailure: entry("post") } };
 }
+
+/** An Antigravity `hooks.json` file: named hooks, each with its events. */
+export type AntigravityEntries = Record<"heavy-queue", { PreToolUse: [{ matcher: "run_command"; hooks: [{ type: "command"; command: string; timeout: number }] }] }>;
+
+/** The `~/.gemini/config/hooks.json` entry for the user to install. */
+export function antigravityEntries(_cliLeasePath: string = defaultCliLeasePath()): AntigravityEntries {
+  return { "heavy-queue": { PreToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "", timeout: 0 }] }] } };
+}
