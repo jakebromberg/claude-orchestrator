@@ -15,7 +15,8 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { leaseDirectory } from "./memory-pressure.js";
 import { checkoutOf, isGitWorktree, runPrint, stableNode } from "./watchdog-install.js";
-import { runWatchdog, scanProcessTable } from "./watchdog.js";
+import { ps } from "./ps.js";
+import { runWatchdog, SCAN_TIMEOUT_MS, scanProcessTable } from "./watchdog.js";
 import { isEntryPoint } from "./entry-point.js";
 const EX_CONFIG = 78;
 function main(argv) {
@@ -33,7 +34,7 @@ function main(argv) {
     const printed = runPrint(argv, { dir, node: () => stableNode(process.execPath, process.env.PATH, realpathSync), checkout, isWorktree: isGitWorktree, out, err });
     if (printed !== undefined)
         return printed;
-    return runWatchdog(argv, { dir, scan: scanProcessTable, now: Date.now, out, err });
+    return runWatchdog(argv, { dir, scan: scanProcessTable, cpu: () => ps(["-axo", "pid=,pcpu="], { timeoutMs: SCAN_TIMEOUT_MS, env: { LC_ALL: "C" } }), now: Date.now, out, err });
 }
 if (isEntryPoint(import.meta.url, import.meta.main))
     process.exitCode = main(process.argv.slice(2));

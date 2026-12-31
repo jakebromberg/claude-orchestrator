@@ -20,13 +20,15 @@ import { cliLeaseDeps, runLeased, runStatus, statusView } from "./lease-run.js";
 import { age, oneLine, MAX_WATCH_INTERVAL_SEC, MIN_WATCH_INTERVAL_SEC, runWatch } from "./heavy-queue-watch.js";
 import { haltQueue, resumeQueue } from "./lease.js";
 import { haltView, readHalt } from "./halt.js";
+import { backupRunning, sampleLoad, SETTLE_SEC } from "./halt-load.js";
+import { readHaltRules } from "./halt-rules.js";
 import { acquireHaltLock, freezeJobs, hasHaltRecords, resumeJobs, withHaltLock } from "./halt-freeze.js";
 import { computeQueueStats, currentQueue, formatQueueStats, readEventWindow } from "./lease-stats.js";
 import { isEntryPoint } from "./entry-point.js";
 const EX_USAGE = 2;
 const USAGE = `usage: heavy-queue run --label "<session>: <what>" [--priority normal|high] [--no-suspend] (-- <cmd> [args...] | --shell '<command line>')
        heavy-queue status
-       heavy-queue halt --reason <why>
+       heavy-queue halt --reason <why> [--settle <seconds>] [--json]
        heavy-queue resume
        heavy-queue watch [--interval <sec>]
        heavy-queue stats [--since <duration>] [--json]`;
@@ -37,6 +39,25 @@ const DAY_MS = 24 * 60 * MINUTE_MS;
 const DURATION_UNITS = { m: MINUTE_MS, h: 60 * MINUTE_MS, d: DAY_MS };
 const MIN_STATS_SINCE_MS = MINUTE_MS;
 const MAX_STATS_SINCE_MS = 90 * DAY_MS;
+const MAX_SETTLE_SEC = 3600;
+/** `halt`'s options, each at most once and in any order. */
+function parseHaltArgs(rest) {
+    let reason;
+    let settleSec;
+    let json = false;
+    for (let i = 0; i < rest.length;) {
+        const [flag, value] = [rest[i], rest[i + 1]];
+        if (flag === "--json" && !json)
+            [json, i] = [true, i + 1];
+        else if (flag === "--reason" && reason === undefined && value !== undefined && value.trim() !== "")
+            [reason, i] = [value, i + 2];
+        else if (flag === "--settle" && settleSec === undefined && value !== undefined && /^\d+$/.test(value) && Number(value) <= MAX_SETTLE_SEC)
+            [settleSec, i] = [Number(value), i + 2];
+        else
+            return undefined;
+    }
+    return reason === undefined ? undefined : { kind: "halt", reason, ...(settleSec !== undefined && { settleSec }), ...(json && { json: true }) };
+}
 /** `<n>m`, `<n>h` or `<n>d` (whole, unsigned) as milliseconds, from 1 minute to 90 days; `undefined` for anything else. */
 function parseDuration(text) {
     const m = /^(\d+)([mhd])$/.exec(text);
@@ -64,14 +85,14 @@ function parseStatsArgs(rest) {
     return args;
 }
 /**
- * Parses heavy-queue's arguments (`run [--label L] [--priority normal|high] [--no-suspend] (--shell C | -- argv...)`, `status`, `halt --reason R`, `resume`, `watch [--interval S]`); `undefined` is a usage error.
+ * Parses heavy-queue's arguments (`run [--label L] [--priority normal|high] [--no-suspend] (--shell C | -- argv...)`, `status`, `halt --reason R [--settle S] [--json]`, `resume`, `watch [--interval S]`); `undefined` is a usage error.
  * The options come in any order before the command, each at most once. `--priority normal` parses to the same result as no `--priority`.
  */
 export function parseHeavyQueueArgs(argv) {
     if (argv[0] === "status")
         return { kind: "status" };
     if (argv[0] === "halt")
-        return argv.length === 3 && argv[1] === "--reason" && argv[2].trim() !== "" ? { kind: "halt", reason: argv[2] } : undefined;
+        return parseHaltArgs(argv.slice(1));
     if (argv[0] === "resume")
         return argv.length === 1 ? { kind: "resume" } : undefined;
     if (argv[0] === "stats")
@@ -201,35 +222,81 @@ function lockNotes(d) {
 function jobsInput(d, opts, notes) {
     return d.processes && { dir: opts.dir, notes, holders: () => d.leaseStatus(opts).live, deps: { ...d.processes, ...timers(opts) } };
 }
-/** Halts the queue, then freezes the running jobs; 1 when the record cannot be written or something that should be frozen is not. */
-async function halt(reason, d, opts) {
+const loadLines = ({ sampleSec, idlePct, top }) => [
+    line(`${idlePct === undefined ? "" : `${idlePct}% CPU idle; `}busiest over ${sampleSec} s:${top.length === 0 ? " nothing" : ""}`),
+    ...top.map((p) => line(`  ${p.cpuPct}% ${p.command} (pid ${p.pid})`)),
+];
+/** Whether a Time Machine backup is running; any failure to ask reads as no. */
+function backup(d) {
+    try {
+        return backupRunning(d.processes?.tmutil?.() ?? "");
+    }
+    catch {
+        return false;
+    }
+}
+/** Waits `settleSec`, then measures the load; `undefined` at 0, without the means to measure, or when the measuring fails. */
+async function settledLoad(d, opts, input, settleSec, say) {
+    const cpu = d.processes?.cpu;
+    if (settleSec === 0 || !cpu)
+        return undefined;
+    say(line(`waiting ${settleSec} s for the load to settle (--settle 0 skips this)`));
+    await input.deps.sleep(settleSec * 1000);
+    try {
+        return await sampleLoad({ cpu, cpuTimes: opts.cpuTimes, sleep: input.deps.sleep, pid: input.deps.pid });
+    }
+    catch (err) {
+        d.err(`lease: could not measure the load: ${err.message}`);
+        return undefined;
+    }
+}
+/**
+ * Halts the queue, freezes the running jobs and says what it did, then what still uses the machine once the load has settled. With
+ * `--json` it prints one document at the end. 1 when the record cannot be written or something that should be frozen is not.
+ */
+async function halt(args, d, opts) {
     // Under the halt lock, so that a resume in progress finishes first and does not lift this halt. Without the lock the halt is still written.
     const notes = lockNotes(d);
     const lock = await acquireHaltLock(opts.dir, { ...d.processes, ...timers(opts) }, notes).catch(() => undefined);
     let written;
     try {
-        written = await haltQueue(opts, reason);
+        written = await haltQueue(opts, args.reason);
     }
     finally {
         lock?.release();
     }
     const { halt, already } = written;
-    const { ageSec } = haltView(halt, (opts.now ?? Date.now)());
-    d.out(already ? `lease: already halted ${age(ageSec)} ago; keeping that halt (${halt.reason})\n` : `lease: halted (${halt.reason}); no heavy or simulator job starts until \`heavy-queue resume\`\n`);
+    const say = args.json ? () => { } : d.out;
+    say(haltedLine(halt, already, opts));
     const input = jobsInput(d, opts, notes);
-    if (!input)
-        return 0;
-    try {
-        const report = await freezeJobs(input);
-        for (const l of freezeLines(report))
-            d.out(l);
-        return report.unfrozen.length > 0 || report.stuck ? 1 : 0;
+    const rules = readHaltRules(opts.dir);
+    let report = { frozen: [], left: [], unfrozen: [], suspended: [] };
+    let failed = false;
+    if (input) {
+        try {
+            report = await freezeJobs({ ...input, rules });
+            for (const l of [...freezeLines(report), ...rules.problems.map(line)])
+                say(l);
+        }
+        catch (err) {
+            d.err(`lease: halted, but could not freeze the running jobs: ${err.message}`);
+            failed = true;
+        }
     }
-    catch (err) {
-        d.err(`lease: halted, but could not freeze the running jobs: ${err.message}`);
-        return 1;
-    }
+    const load = input && (await settledLoad(d, opts, input, args.settleSec ?? SETTLE_SEC, say));
+    if (load)
+        for (const l of loadLines(load))
+            say(l);
+    const timeMachine = backup(d);
+    if (timeMachine)
+        say(line("a Time Machine backup is running"));
+    if (args.json)
+        d.out(`${JSON.stringify({ halted: { reason: halt.reason, at: halt.at, already }, ...report, problems: rules.problems, timeMachine, ...(load && { load }) }, null, 2)}\n`);
+    return failed || report.unfrozen.length > 0 || report.stuck ? 1 : 0;
 }
+const haltedLine = (halt, already, opts) => already
+    ? `lease: already halted ${age(haltView(halt, (opts.now ?? Date.now)()).ageSec)} ago; keeping that halt (${halt.reason})\n`
+    : `lease: halted (${halt.reason}); no heavy or simulator job starts until \`heavy-queue resume\`\n`;
 /**
  * Continues what the halt froze, then lifts it, all under the halt lock. 1 when something could not be continued, which
  * leaves the halt in place, or when a group no longer matches its record, which does not: only its owner can say what it is.
@@ -280,7 +347,7 @@ async function runHalt(args, d) {
         return EX_CONFIG;
     }
     try {
-        return args.kind === "halt" ? await halt(args.reason, d, opts) : await resume(d, opts);
+        return args.kind === "halt" ? await halt(args, d, opts) : await resume(d, opts);
     }
     catch (err) {
         d.err(`lease: could not ${args.kind}: ${err.message}`);
