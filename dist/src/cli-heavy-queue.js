@@ -165,12 +165,13 @@ function runStats(args, d) {
 const count = (n, one) => `${n} ${one}${n === 1 ? "" : "s"}`;
 /** One report line; a label or message never adds a line or writes raw bytes. */
 const line = (text) => `lease: ${oneLine(text)}\n`;
-const freezeLines = ({ frozen, left, unfrozen, suspended, lifted }) => [
+const freezeLines = ({ frozen, left, unfrozen, suspended, lifted, stuck = [] }) => [
     ...frozen.map((f) => line(`frozen: ${f.label} (running ${age(f.ageSec)}, ${count(f.groups, "process group")})`)),
     ...left.map((l) => line(`left running: ${l.label} (${l.why}, running ${age(l.ageSec)}, front end pid ${l.pid})${l.cancel ? "; cancel it if it must not run" : ""}`)),
     ...unfrozen.map((u) => line(`not frozen: ${u.label}, process group ${u.pgid}: ${u.why}`)),
     ...suspended.map((s) => line(`already suspended: ${s.label}, process group ${s.pgid}, by ${s.by}`)),
-    ...(lifted ? [line("the halt was lifted while freezing; what had been stopped was continued")] : frozen.length + left.length + unfrozen.length + suspended.length === 0 ? [line("no running job to freeze")] : []),
+    ...stuck.map((s) => line(`still stopped: ${s.label}, process group ${s.pgid}: ${s.why}`)),
+    ...(lifted ? [line(`the halt was lifted while freezing; ${stuck.length === 0 ? "what had been stopped was continued" : "not all that had been stopped could be continued: run `heavy-queue resume`"}`)] : frozen.length + left.length + unfrozen.length + suspended.length === 0 ? [line("no running job to freeze")] : []),
 ];
 const resumeLines = ({ continued, gone, strays }) => [
     ...continued.map((c) => line(`continued: ${c.label} (frozen ${age(c.frozenSec)})`)),
@@ -179,14 +180,32 @@ const resumeLines = ({ continued, gone, strays }) => [
 ];
 /** The clock and sleep of `opts`, as the halt lock takes them. */
 const timers = (opts) => ({ now: opts.now ?? Date.now, sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))) });
+/** What `halt` and `resume` say about their lock, each once per command. */
+function lockNotes(d) {
+    let waiting = false;
+    let unlocked = false;
+    return {
+        waiting: () => {
+            if (!waiting)
+                d.err("lease: waiting for another halt or resume to finish");
+            waiting = true;
+        },
+        unlocked: (why) => {
+            if (!unlocked)
+                d.err(`lease: cannot make the halt lock (${why}); going on without it`);
+            unlocked = true;
+        },
+    };
+}
 /** What a freeze or a resume works on, or `undefined` without the process side. */
-function jobsInput(d, opts) {
-    return d.processes && { dir: opts.dir, holders: () => d.leaseStatus(opts).live, deps: { ...d.processes, ...timers(opts) } };
+function jobsInput(d, opts, notes) {
+    return d.processes && { dir: opts.dir, notes, holders: () => d.leaseStatus(opts).live, deps: { ...d.processes, ...timers(opts) } };
 }
 /** Halts the queue, then freezes the running jobs; 1 when the record cannot be written or something that should be frozen is not. */
 async function halt(reason, d, opts) {
     // Under the halt lock, so that a resume in progress finishes first and does not lift this halt. Without the lock the halt is still written.
-    const lock = await acquireHaltLock(opts.dir, timers(opts)).catch(() => undefined);
+    const notes = lockNotes(d);
+    const lock = await acquireHaltLock(opts.dir, { ...d.processes, ...timers(opts) }, notes).catch(() => undefined);
     let written;
     try {
         written = await haltQueue(opts, reason);
@@ -197,14 +216,14 @@ async function halt(reason, d, opts) {
     const { halt, already } = written;
     const { ageSec } = haltView(halt, (opts.now ?? Date.now)());
     d.out(already ? `lease: already halted ${age(ageSec)} ago; keeping that halt (${halt.reason})\n` : `lease: halted (${halt.reason}); no heavy or simulator job starts until \`heavy-queue resume\`\n`);
-    const input = jobsInput(d, opts);
+    const input = jobsInput(d, opts, notes);
     if (!input)
         return 0;
     try {
         const report = await freezeJobs(input);
         for (const l of freezeLines(report))
             d.out(l);
-        return report.unfrozen.length > 0 ? 1 : 0;
+        return report.unfrozen.length > 0 || report.stuck ? 1 : 0;
     }
     catch (err) {
         d.err(`lease: halted, but could not freeze the running jobs: ${err.message}`);
@@ -216,8 +235,9 @@ async function halt(reason, d, opts) {
  * leaves the halt in place, or when a group no longer matches its record, which does not: only its owner can say what it is.
  */
 async function resume(d, opts) {
-    return withHaltLock(opts.dir, timers(opts), (lock) => {
-        const input = jobsInput(d, opts);
+    const notes = lockNotes(d);
+    return withHaltLock(opts.dir, { ...d.processes, ...timers(opts) }, (lock) => {
+        const input = jobsInput(d, opts, notes);
         const report = input !== undefined && hasHaltRecords(opts.dir) ? resumeJobs({ ...input, lock }) : undefined;
         if (report)
             for (const l of resumeLines(report))
@@ -229,6 +249,10 @@ async function resume(d, opts) {
             for (const f of report.failed)
                 d.err(`lease: could not continue ${oneLine(f.label)}, process group ${f.pgid}: ${f.why}`);
             d.err(readHalt(opts.dir) ? "lease: still halted; run `heavy-queue resume` again" : "lease: run `heavy-queue resume` again");
+            return 1;
+        }
+        if (lock && !lock.refresh()) {
+            d.err("lease: another halt or resume took over; still halted if it halted again; run `heavy-queue resume` again");
             return 1;
         }
         const halt = resumeQueue(opts);
@@ -243,7 +267,7 @@ async function resume(d, opts) {
             d.out(line("a fetch among them may have lost its connection while frozen; run it again"));
         }
         return report && report.unverified.length > 0 ? 1 : 0;
-    });
+    }, notes);
 }
 /** `halt` and `resume`; 0 when there is nothing to change, 78 on a misconfigured lease, 1 when the command could not finish. */
 async function runHalt(args, d) {

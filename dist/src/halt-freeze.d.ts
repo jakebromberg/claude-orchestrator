@@ -1,4 +1,4 @@
-import { type FileLock } from "./file-lock.js";
+import { tryLockOnce, type FileLock } from "./file-lock.js";
 import type { HolderInfo } from "./lease.js";
 /** How many scans a freeze makes at most while groups are still changing, and how long it goes on for, before it reports what is left. */
 export declare const FREEZE_MAX_PASSES = 20;
@@ -7,9 +7,10 @@ export declare const FREEZE_MAX_MS = 30000;
 export declare const START_TOLERANCE_MS = 2000;
 /** The `by` of every record a halt writes. */
 export declare const HALT_BY = "halt";
-/** The lock's file name in the lease directory, and how old an abandoned one must be to be taken over. */
+/** The lock's file name in the lease directory. */
 export declare const HALT_LOCK = ".halt.lock";
-export declare const HALT_LOCK_STALE_MS = 5000;
+/** How long a lock whose owner is alive must go without a refresh to be taken over; a dead owner's is taken at once. */
+export declare const HALT_LOCK_STALE_MS = 60000;
 /** The process side of a freeze or a resume, all of it injected. */
 export interface HaltProcessDeps {
     /** The output of `ps <args>` under `PS_START_ENV`; throws when it cannot be had. */
@@ -24,6 +25,17 @@ export interface HaltProcessDeps {
     pid: number;
     /** Undefined on a platform without uids, which skips the ownership check. */
     uid: number | undefined;
+    /** Whether a process exists (default `pidAlive`). */
+    alive?: (pid: number) => boolean;
+    /** Default `tryLockOnce`. */
+    tryLock?: typeof tryLockOnce;
+}
+/** What a halt or a resume says about its lock. */
+export interface HaltLockNotes {
+    /** Another run has held the lock for a while, and this one is waiting. */
+    waiting?: () => void;
+    /** The lock cannot be made, so this run goes on without it. */
+    unlocked?: (why: string) => void;
 }
 export interface HaltJobsInput {
     /** The lease directory. */
@@ -31,6 +43,7 @@ export interface HaltJobsInput {
     /** The live heavy holders, read afresh on each pass. */
     holders: () => HolderInfo[];
     deps: HaltProcessDeps;
+    notes?: HaltLockNotes;
     /** The halt lock the caller holds; a signal is not sent once it has been taken over. */
     lock?: FileLock;
 }
@@ -65,6 +78,8 @@ export interface FreezeReport {
     }[];
     /** The halt was lifted while this ran; what it had stopped was continued. */
     lifted?: true;
+    /** After a lifted halt, the groups that could not be continued. */
+    stuck?: ResumeReport["failed"];
 }
 export interface ResumeReport {
     continued: {
@@ -91,13 +106,17 @@ export interface ResumeReport {
         pgid: number;
     }[];
 }
+/** What the halt lock needs; without `ps` an owner's start time is neither written nor checked. */
+export type HaltLockDeps = Pick<HaltProcessDeps, "sleep" | "now"> & Partial<Pick<HaltProcessDeps, "ps" | "pid" | "stableStart" | "alive" | "tryLock">>;
 /**
- * Takes the lock that serializes halt and resume, waiting while another run holds it. A holder that died is taken over
- * after `HALT_LOCK_STALE_MS`. Throws when the lock cannot be made, or stays held.
+ * Takes the lock that serializes halt and resume, waiting while another run holds it. A dead owner's lock is taken over at
+ * once, a live one's after `HALT_LOCK_STALE_MS` without a refresh. `undefined` when the lock cannot be made at all (a full
+ * disk, say), which `notes.unlocked` is told: the caller goes on without it, since refusing would leave jobs stopped.
+ * Throws when another run keeps holding it.
  */
-export declare function acquireHaltLock(dir: string, { sleep, now }: Pick<HaltProcessDeps, "sleep" | "now">): Promise<FileLock>;
-/** Runs `fn` while holding the halt lock. */
-export declare function withHaltLock<T>(dir: string, deps: Pick<HaltProcessDeps, "sleep" | "now">, fn: (lock: FileLock) => T): Promise<T>;
+export declare function acquireHaltLock(dir: string, deps: HaltLockDeps, notes?: HaltLockNotes): Promise<FileLock | undefined>;
+/** Runs `fn` while holding the halt lock, or with none when it cannot be made (`acquireHaltLock`). */
+export declare function withHaltLock<T>(dir: string, deps: HaltLockDeps, fn: (lock: FileLock | undefined) => T, notes?: HaltLockNotes): Promise<T>;
 /**
  * Freezes every running heavy-queue job while the halt record stands. Each pass takes the halt lock, reads the holders and
  * the process table afresh, then records and stops every group of each job's tree, parents first, until a pass finds nothing
