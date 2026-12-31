@@ -45,6 +45,8 @@ export class FakeMachine {
   afterScan: () => void = () => {};
   /** A start source that no clock change shifts, as `/proc` is on Linux. */
   stableStart?: (pid: number) => number | undefined;
+  /** Runs before a lookup of one pid. */
+  beforeLookup: (pid: number) => void = () => {};
   /** The `ps` arguments of every call. */
   scans: string[][] = [];
 
@@ -77,6 +79,7 @@ export class FakeMachine {
         const only = args.includes("-p") ? Number(args[args.indexOf("-p") + 1]) : undefined;
         const commands = args.some((a) => a.includes("command="));
         if (only === undefined) this.beforeScan();
+        else this.beforeLookup(only);
         const rows = this.procs.filter((p) => only === undefined || p.pid === only);
         if (rows.length === 0) throw new Error("ps: no such process");
         const text = rows.map((p) => `${p.pid} ${p.ppid} ${p.pgid} ${p.uid ?? 501} ${p.stat ?? "S"} ${lstart(p.start ?? STARTED)}${commands ? `     ${p.command}` : ""}`).join("\n");
@@ -95,6 +98,7 @@ export class FakeMachine {
         this.now += ms;
       },
       now: () => this.now,
+      alive: (pid) => this.procs.some((p) => p.pid === pid),
       pid: CALLER.pid,
       uid: 501,
     };

@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -10,7 +10,7 @@ import { HALT_LOCK, HALT_LOCK_STALE_MS } from "../src/halt-freeze.js";
 import { renderQueue } from "../src/heavy-queue-watch.js";
 import { cliLeaseDeps, type LeaseCliDeps, type StatusView } from "../src/lease-run.js";
 import { suspensionOf, writeSuspension } from "../src/suspensions.js";
-import { CALLER, FakeMachine } from "./helpers/fake-machine.js";
+import { CALLER, FakeMachine, STARTED } from "./helpers/fake-machine.js";
 import { plantHolder, plantTicket, scriptedLease, unwritableLeaseDir, type ScriptedLease } from "./helpers/lease.js";
 
 /** `heavy-queue halt` and `resume`, and what `run`, `status` and `watch` say during a halt (#389). */
@@ -256,3 +256,77 @@ describe("halt and resume wait for each other", () => {
     expect(readHalt(lease.dir) !== undefined).toBe(!halted);
   });
 });
+
+describe("a halt or resume and the lock", () => {
+  const frozen = (): FakeMachine => {
+    const m = new FakeMachine();
+    m.add({ pid: 300, ppid: 1, pgid: 300, stat: "T", command: "make" });
+    writeHalt(lease.dir, "video call", lease.clock.ms);
+    const at = new Date(lease.clock.ms).toISOString();
+    writeSuspension(lease.dir, { pgid: 300, by: "halt", reason: "video call", at, remindAt: at, leader: null, job: "a", label: "s: tests", members: [{ pid: 300, start: STARTED }] });
+    return m;
+  };
+  const resume = (m: FakeMachine, over: Partial<NonNullable<LeaseCliDeps["processes"]>> = {}, more: Partial<LeaseCliDeps> = {}): Promise<number> => runHeavyQueue(["resume"], deps({ processes: { ...m.deps(), ...over }, ...more }));
+  const takeOver = (): void => writeFileSync(join(lease.dir, HALT_LOCK), "another");
+
+  it("leaves the halt and the records when the lock is taken over during the second scan", async () => {
+    const m = frozen();
+    let scans = 0;
+    m.beforeScan = () => {
+      if (++scans === 2) takeOver();
+    };
+    expect(await resume(m)).toBe(1);
+    expect(readHalt(lease.dir)).toBeDefined();
+    expect(suspensionOf(lease.dir, 300)).toBeDefined();
+  });
+
+  it("does not lift the halt when the lock is taken over after the records are gone", async () => {
+    const m = frozen();
+    const out = (text: string): void => {
+      if (text.includes("continued:")) takeOver();
+    };
+    expect(await resume(m, {}, { out })).toBe(1);
+    expect(readHalt(lease.dir)).toBeDefined();
+    expect(err.join("\n")).toContain("took over");
+  });
+
+  it("resumes without the lock when it cannot be made, and says so", async () => {
+    const m = frozen();
+    const tryLock = (): never => {
+      throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+    };
+    expect(await resume(m, { tryLock })).toBe(0);
+    expect(m.stopped()).toEqual([]);
+    expect(readHalt(lease.dir)).toBeUndefined();
+    expect(err.join("\n")).toContain("ENOSPC");
+  });
+
+  it.each([["halt", "--reason", "x"], ["resume"]])("`%s` says after 2 s that it waits for another", async (...argv) => {
+    mkdirSync(lease.dir, { recursive: true, mode: 0o700 });
+    const lock = tryLockOnce(join(lease.dir, HALT_LOCK), { staleAfterMs: HALT_LOCK_STALE_MS })!;
+    const from = lease.clock.ms;
+    const saidAt: number[] = [];
+    const sleep = async (ms: number): Promise<void> => {
+      lease.clock.ms += ms;
+      if (err.some((l) => l.includes("waiting for another"))) saidAt.push(lease.clock.ms - from);
+      if (lease.clock.ms - from >= 3_000) lock.release();
+    };
+    await runHeavyQueue(argv, deps({ leaseOptions: () => lease.opts({ sleep }) }));
+    expect(saidAt[0]).toBeGreaterThanOrEqual(2_000);
+    expect(err.filter((l) => l.includes("waiting for another"))).toHaveLength(1);
+  });
+
+  it("exits 1 and names a group left stopped by a halt lifted while freezing", async () => {
+    const m = new FakeMachine();
+    lease.alive.add(150);
+    m.add({ pid: 150, ppid: CALLER.shell, pgid: 150, command: "node cli-heavy-queue.js run" }, { pid: 200, ppid: 150, pgid: 200, command: "make" });
+    plantHolder(lease, "a", { pid: 150, childPid: 200, pgid: 200, command: "s: tests" });
+    m.beforeSignal = (_pid, signal) => {
+      if (signal === "SIGCONT") throw Object.assign(new Error("kill EPERM"), { code: "EPERM" });
+      rmSync(join(lease.dir, "halt.json"));
+    };
+    expect(await runHeavyQueue(["halt", "--reason", "x"], deps({ processes: m.deps() }))).toBe(1);
+    expect(printed()).toContain("still stopped: s: tests, process group 200: kill EPERM");
+  });
+});
+
