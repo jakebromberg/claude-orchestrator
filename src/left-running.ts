@@ -11,8 +11,9 @@ const SERVICE_TOOLS = new Set(["xcodebuild", "simctl", "docker", "docker-compose
  * The executable's directory (an app bundle's may hold spaces), its basename, and the rest of the command line. The
  * directory never runs past a space that follows a file in a `bin` or `Contents/MacOS` folder: that file is the
  * executable, and a later `.app/Contents/` path is one of its arguments.
+ * The space is matched before the lookbehind, which would otherwise run at every character of a long argument.
  */
-const PROGRAM = /^(?:\/(?:(?! [-/])(?!(?<=\/(?:s?bin|Contents\/MacOS)\/[^ /]+) ).)*\.app\/Contents\/)?(?:[^ ]*\/)?([^ /]+)(?: +(.*))?$/;
+const PROGRAM = /^(?:\/(?:(?! [-/])(?! (?<=\/(?:s?bin|Contents\/MacOS)\/[^ /]+ )).)*\.app\/Contents\/)?(?:[^ ]*\/)?([^ /]+)(?: +(.*))?$/;
 /** `ssh ... git-upload-pack '<repo>'`: the far end of a fetch, which changes nothing there. */
 const FETCH = /\sgit-upload-pack\s+('[^']*'|[^\s;&|]+)\s*$/;
 /** Options of `git`, `gh` and `xcrun` whose value is the next word. */
